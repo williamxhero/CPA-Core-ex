@@ -112,12 +112,22 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	var reporter *helps.UsageReporter
 	if !execOptions.InternalSource {
 		reporter = helps.NewUsageReporter(execCtx, executorPluginID, modelName, nil)
+		reporter.ApplyPluginExecutorAttribution(executorPluginID, nil)
 		reporter.SetTranslatedReasoningEffort(req.Payload, entryProtocol)
 		reporter.StartResponseTTFT()
 	}
 	execCtx = h.AuthManager.BindPluginInferenceBudget(execCtx, executorPluginID, req, opts)
 	coreauth.RecordExternalExecutorRouting(execCtx, "")
-	streamResult, errStream := host.ExecutePluginExecutorStream(execCtx, executorPluginID, req, opts)
+	var (
+		streamResult *coreexecutor.StreamResult
+		attribution  *pluginapi.UsageAttribution
+		errStream    error
+	)
+	if attrHost, ok := host.(pluginExecutorAttributionHost); ok && attrHost != nil {
+		streamResult, attribution, errStream = attrHost.ExecutePluginExecutorStreamWithAttribution(execCtx, executorPluginID, req, opts)
+	} else {
+		streamResult, errStream = host.ExecutePluginExecutorStream(execCtx, executorPluginID, req, opts)
+	}
 	if errStream != nil {
 		if reporter != nil && !nestedTracker.hasNestedExecution() {
 			reporter.PublishFailure(execCtx, errStream)
@@ -139,6 +149,9 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		errChan <- errMsg
 		close(errChan)
 		return nil, nil, errChan
+	}
+	if reporter != nil && !nestedTracker.hasNestedExecution() {
+		reporter.ApplyPluginExecutorAttribution(executorPluginID, attribution)
 	}
 
 	passthroughHeadersEnabled := executionPassthroughHeaders(h.CurrentConfig(), execOptions.InternalSource)
@@ -581,7 +594,12 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 
 	bootstrapEligible := func(err error) bool {
-		if coreauth.IsContinuityTerminatedError(err) {
+		if coreauth.IsContinuityTerminatedError(err) ||
+			coreauth.IsRequestStopError(err) ||
+			coreauth.IsTOSViolationError(err) {
+			return false
+		}
+		if coreauth.IsAntigravityValidationRequiredError(err) && !coreauth.IsRequestScopedContinueError(err) {
 			return false
 		}
 		// Stream recovery already advanced past hold-buffer overflow inside the
