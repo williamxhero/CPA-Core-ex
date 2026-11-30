@@ -380,6 +380,11 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 				err = fmt.Errorf("qwen CLI cache receipt is not current")
 			}
 			obs = qwenCLIObservation(q.Binding, source, response, handled, err)
+			if handled && obs.QueryStatus != "success" {
+				if diagnostic, ok := h.qwenCLIFailureDiagnostic(ctx, a, err); ok {
+					obs.QueryStatus, obs.ErrorCode = diagnostic.Status, diagnostic.Code
+				}
+			}
 		} else {
 			// Both in-process and compiled plugins use this invocation-scoped bridge.
 			// It records only this selected quota request, with no generic HTTP fallback.
@@ -437,7 +442,15 @@ func qwenCLIObservation(binding resource.Binding, source resource.QuotaSource, r
 	if singleMonthly {
 		age = 45 * time.Minute
 	}
-	if now.Sub(time.UnixMilli(response.ObservedAtMS)) > age || (!singleMonthly && len(buckets) != 3) {
+	if now.Sub(time.UnixMilli(response.ObservedAtMS)) > age {
+		// A stale reading is a freshness/configuration fact, not a network fault.
+		obs.QueryStatus = "needs_configuration"
+		obs.ErrorCode = "stale_cache"
+		return obs
+	}
+	if !singleMonthly && len(buckets) != 3 {
+		obs.QueryStatus = "parse_error"
+		obs.ErrorCode = "invalid_cache"
 		return obs
 	}
 	seen := map[string]bool{}
@@ -449,18 +462,11 @@ func qwenCLIObservation(binding resource.Binding, source resource.QuotaSource, r
 	obs.Complete = true
 	obs.RecoveryEligible = true
 	for _, bucket := range response.Groups[0].Buckets {
-		if bucket.Window == "" || seen[bucket.Window] || bucket.RemainingFraction < 0 || bucket.RemainingFraction > 1 || math.IsNaN(bucket.RemainingFraction) || math.IsInf(bucket.RemainingFraction, 0) {
+		name := map[string]string{"5h": "rolling", "week": "weekly", "billing_month": "monthly", "1month": "monthly"}[bucket.Window]
+		reset, errReset := time.Parse(time.RFC3339Nano, bucket.ResetTime)
+		if name == "" || bucket.Window == "" || seen[bucket.Window] || bucket.RemainingFraction < 0 || bucket.RemainingFraction > 1 || math.IsNaN(bucket.RemainingFraction) || math.IsInf(bucket.RemainingFraction, 0) || errReset != nil || !reset.After(now) {
 			obs.QueryStatus = "parse_error"
-			obs.ErrorCode = "INVALID_QWEN_QUOTA_WINDOWS"
-			obs.Windows = nil
-			obs.Complete = false
-			obs.RecoveryEligible = false
-			return obs
-		}
-		reset, err := time.Parse(time.RFC3339Nano, bucket.ResetTime)
-		if err != nil || !reset.After(now) {
-			obs.QueryStatus = "parse_error"
-			obs.ErrorCode = "INVALID_QWEN_QUOTA_WINDOWS"
+			obs.ErrorCode = "invalid_cache"
 			obs.Windows = nil
 			obs.Complete = false
 			obs.RecoveryEligible = false
@@ -472,15 +478,6 @@ func qwenCLIObservation(binding resource.Binding, source resource.QuotaSource, r
 			status = "rate-limited"
 			obs.RecoveryEligible = false
 		}
-		name := map[string]string{"5h": "rolling", "week": "weekly", "billing_month": "monthly", "1month": "monthly"}[bucket.Window]
-		if name == "" {
-			obs.QueryStatus = "parse_error"
-			obs.ErrorCode = "INVALID_QWEN_QUOTA_WINDOWS"
-			obs.Windows = nil
-			obs.Complete = false
-			obs.RecoveryEligible = false
-			return obs
-		}
 		obs.Windows = append(obs.Windows, resource.QuotaWindow{Name: name, UsedPercent: (1 - bucket.RemainingFraction) * 100, RemainingFraction: bucket.RemainingFraction, ResetAt: bucket.ResetTime, SourceStatus: status})
 	}
 	if singleMonthly {
@@ -490,7 +487,7 @@ func qwenCLIObservation(binding resource.Binding, source resource.QuotaSource, r
 	}
 	if !seen["5h"] || !seen["week"] || !seen["billing_month"] {
 		obs.QueryStatus = "parse_error"
-		obs.ErrorCode = "INVALID_QWEN_QUOTA_WINDOWS"
+		obs.ErrorCode = "invalid_cache"
 		obs.Windows = nil
 		obs.Complete = false
 		obs.RecoveryEligible = false
@@ -501,13 +498,63 @@ func qwenCLIObservation(binding resource.Binding, source resource.QuotaSource, r
 type qwenCLIAttemptReceipt struct {
 	Version     int    `json:"version"`
 	State       string `json:"state"`
+	StartedAt   string `json:"startedAt"`
+	CompletedAt string `json:"completedAt"`
 	ObservedAt  string `json:"observedAt"`
 	CacheSHA256 string `json:"cacheSHA256"`
+	ErrorCode   string `json:"errorCode"`
+}
+
+// qwenCLIDiagnostic is a stable failure mapping for the configured CLI lane. It
+// carries no helper text and never grants policy authority.
+type qwenCLIDiagnostic struct {
+	Status string
+	Code   string
+}
+
+var qwenCLIDiagnostics = map[string]qwenCLIDiagnostic{
+	"not_logged_in":       {Status: "auth_error", Code: "not_logged_in"},
+	"timeout":             {Status: "network_error", Code: "timeout"},
+	"invalid_cache":       {Status: "parse_error", Code: "invalid_cache"},
+	"invalid_quota":       {Status: "parse_error", Code: "invalid_quota"},
+	"invalid_response":    {Status: "parse_error", Code: "invalid_response"},
+	"stale_cache":         {Status: "needs_configuration", Code: "stale_cache"},
+	"cache_missing":       {Status: "needs_configuration", Code: "cache_missing"},
+	"needs_configuration": {Status: "needs_configuration", Code: "needs_configuration"},
+}
+
+// qwenCLIReceiptErrorCodes is the fixed enum a terminal failed receipt may
+// carry. The cache parse codes above remain plugin-error-only.
+var qwenCLIReceiptErrorCodes = map[string]bool{
+	"not_logged_in":       true,
+	"timeout":             true,
+	"invalid_quota":       true,
+	"invalid_response":    true,
+	"needs_configuration": true,
+}
+
+// qwenCLIDiagnosticFor matches only an exact, allowlisted leading code from the
+// sanitized plugin error (`code: message`, or a bare code). Any other text is
+// ignored rather than relayed.
+func qwenCLIDiagnosticFor(message string) (qwenCLIDiagnostic, bool) {
+	code := strings.TrimSpace(message)
+	if code == "" {
+		return qwenCLIDiagnostic{}, false
+	}
+	if index := strings.IndexByte(code, ':'); index >= 0 {
+		code = strings.TrimSpace(code[:index])
+	}
+	diagnostic, ok := qwenCLIDiagnostics[code]
+	return diagnostic, ok
 }
 
 const (
 	qwenCLICacheMaxBytes   = 4 << 20
 	qwenCLIReceiptMaxBytes = 16 << 10
+
+	// qwenCLIReceiptMaxAge bounds how old a failed attempt receipt may be before
+	// its classification stops describing the current failure.
+	qwenCLIReceiptMaxAge = 5 * time.Minute
 )
 
 func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
@@ -558,6 +605,52 @@ func (h *Handler) qwenCLIReceiptValid(a *coreauth.Auth, response pluginapi.Quota
 	}
 	observed, err := time.Parse(time.RFC3339Nano, receipt.ObservedAt)
 	return err == nil && observed.UnixMilli() == response.ObservedAtMS && response.TimestampProvenance == "local_cli_acquisition_time" && response.Protocol == "qwen-coding-plan-v1" && response.AccountProvenance == "configured_cli_profile" && qwenCacheMatchesResponse(cache, response)
+}
+
+// qwenCLIFailureDiagnostic resolves the current invocation first (sanitized
+// plugin error, then a Core budget timeout) and only then the configured cache's
+// latest failed attempt receipt. It never returns success and never changes
+// windows, Complete or recovery eligibility.
+func (h *Handler) qwenCLIFailureDiagnostic(ctx context.Context, a *coreauth.Auth, fetchErr error) (qwenCLIDiagnostic, bool) {
+	if fetchErr != nil {
+		if diagnostic, ok := qwenCLIDiagnosticFor(fetchErr.Error()); ok {
+			return diagnostic, true
+		}
+	}
+	if ctx.Err() != nil {
+		return qwenCLIDiagnostics["timeout"], true
+	}
+	diagnostic, ok := qwenCLIDiagnostics[h.qwenCLIFailedReceiptCode(a, time.Now())]
+	return diagnostic, ok
+}
+
+// qwenCLIFailedReceiptCode reads the exact configured cache's latest attempt
+// receipt. A code is returned only for a well-formed, fresh, ordered terminal
+// failure that carries no success observation or cache hash. Old, malformed,
+// running and success receipts are ignored so they cannot spoof a login or
+// configuration state.
+func (h *Handler) qwenCLIFailedReceiptCode(a *coreauth.Auth, now time.Time) string {
+	cacheFile, ok := h.qwenCLICacheFile(a)
+	if !ok {
+		return ""
+	}
+	body, err := readBoundedFile(cacheFile+".attempt.json", qwenCLIReceiptMaxBytes)
+	if err != nil {
+		return ""
+	}
+	var receipt qwenCLIAttemptReceipt
+	if json.Unmarshal(body, &receipt) != nil || receipt.Version != 1 || receipt.State != "failed" || receipt.ObservedAt != "" || receipt.CacheSHA256 != "" || !qwenCLIReceiptErrorCodes[receipt.ErrorCode] {
+		return ""
+	}
+	started, errStarted := time.Parse(time.RFC3339Nano, receipt.StartedAt)
+	completed, errCompleted := time.Parse(time.RFC3339Nano, receipt.CompletedAt)
+	if errStarted != nil || errCompleted != nil || completed.Before(started) || completed.Sub(started) > qwenCLIReceiptMaxAge {
+		return ""
+	}
+	if completed.After(now.Add(time.Minute)) || now.Sub(completed) > qwenCLIReceiptMaxAge {
+		return ""
+	}
+	return receipt.ErrorCode
 }
 
 func qwenMonthlyCacheMatches(cache []byte, response pluginapi.QuotaFetchResponse) bool {
