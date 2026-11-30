@@ -607,21 +607,39 @@ func (h *Handler) qwenCLIReceiptValid(a *coreauth.Auth, response pluginapi.Quota
 	return err == nil && observed.UnixMilli() == response.ObservedAtMS && response.TimestampProvenance == "local_cli_acquisition_time" && response.Protocol == "qwen-coding-plan-v1" && response.AccountProvenance == "configured_cli_profile" && qwenCacheMatchesResponse(cache, response)
 }
 
-// qwenCLIFailureDiagnostic resolves the current invocation first (sanitized
-// plugin error, then a Core budget timeout) and only then the configured cache's
-// latest failed attempt receipt. It never returns success and never changes
-// windows, Complete or recovery eligibility.
+// qwenCLIDerivativeCacheCodes are the plugin codes that only describe the
+// local snapshot the deployed `--cache-only` reader was given. They are a
+// consequence of a failed producer run, not an answer about this invocation's
+// transport or credentials.
+var qwenCLIDerivativeCacheCodes = map[string]bool{
+	"invalid_cache": true,
+	"stale_cache":   true,
+	"cache_missing": true,
+}
+
+// qwenCLIFailureDiagnostic resolves the current invocation first. A direct
+// plugin transport/auth/timeout code and a Core budget timeout describe this
+// invocation, so they keep priority. A derivative cache code only describes the
+// local snapshot, so the configured cache's fresh failed producer receipt is
+// read first: that receipt explains why no current data exists, and without it
+// the real cache error is still reported. It never returns success and never
+// changes windows, Complete or recovery eligibility.
 func (h *Handler) qwenCLIFailureDiagnostic(ctx context.Context, a *coreauth.Auth, fetchErr error) (qwenCLIDiagnostic, bool) {
+	var pluginDiagnostic qwenCLIDiagnostic
+	pluginOK := false
 	if fetchErr != nil {
-		if diagnostic, ok := qwenCLIDiagnosticFor(fetchErr.Error()); ok {
-			return diagnostic, true
-		}
+		pluginDiagnostic, pluginOK = qwenCLIDiagnosticFor(fetchErr.Error())
+	}
+	if pluginOK && !qwenCLIDerivativeCacheCodes[pluginDiagnostic.Code] {
+		return pluginDiagnostic, true
 	}
 	if ctx.Err() != nil {
 		return qwenCLIDiagnostics["timeout"], true
 	}
-	diagnostic, ok := qwenCLIDiagnostics[h.qwenCLIFailedReceiptCode(a, time.Now())]
-	return diagnostic, ok
+	if diagnostic, ok := qwenCLIDiagnostics[h.qwenCLIFailedReceiptCode(a, time.Now())]; ok {
+		return diagnostic, true
+	}
+	return pluginDiagnostic, pluginOK
 }
 
 // qwenCLIFailedReceiptCode reads the exact configured cache's latest attempt

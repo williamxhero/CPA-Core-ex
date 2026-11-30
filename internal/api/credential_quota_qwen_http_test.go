@@ -338,3 +338,73 @@ func TestQwenCLIHTTPEnrollmentPreservesCurrentCredentialGenerations(t *testing.T
 		}
 	}
 }
+
+// TestQwenCLIHTTPDerivativeCacheErrorDefersToFreshFailedReceipt keeps the
+// deployed --cache-only reader honest. When the local snapshot is unusable the
+// plugin can only report a derivative cache code, but the producer's own fresh
+// failed receipt explains why no current data exists, so a login failure is not
+// masked by an old/missing/stale cache. A receipt that is absent, old, running
+// or malformed must still leave the real cache error in place, and a direct
+// plugin transport/auth answer keeps priority over the receipt.
+func TestQwenCLIHTTPDerivativeCacheErrorDefersToFreshFailedReceipt(t *testing.T) {
+	fresh := func(now time.Time, state, code string, startedOffset, completedOffset time.Duration) map[string]any {
+		return map[string]any{"version": 1, "state": state, "startedAt": now.Add(startedOffset).Format(time.RFC3339Nano), "completedAt": now.Add(completedOffset).Format(time.RFC3339Nano), "errorCode": code}
+	}
+	for _, tc := range []struct {
+		name       string
+		errText    string
+		receipt    func(now time.Time) (map[string]any, string)
+		wantStatus string
+		wantCode   string
+	}{
+		{name: "invalid_cache_with_fresh_login_failure", errText: "invalid_cache: quota cache contains an invalid window", receipt: func(now time.Time) (map[string]any, string) {
+			return fresh(now, "failed", "not_logged_in", -30*time.Second, -20*time.Second), ""
+		}, wantStatus: "auth_error", wantCode: "not_logged_in"},
+		{name: "stale_cache_with_fresh_login_failure", errText: "stale_cache: quota cache exceeds --max-age", receipt: func(now time.Time) (map[string]any, string) {
+			return fresh(now, "failed", "not_logged_in", -30*time.Second, -20*time.Second), ""
+		}, wantStatus: "auth_error", wantCode: "not_logged_in"},
+		{name: "cache_missing_with_fresh_login_failure", errText: "cache_missing", receipt: func(now time.Time) (map[string]any, string) {
+			return fresh(now, "failed", "not_logged_in", -30*time.Second, -20*time.Second), ""
+		}, wantStatus: "auth_error", wantCode: "not_logged_in"},
+		{name: "invalid_cache_with_fresh_timeout_receipt", errText: "invalid_cache: quota cache contains an invalid window", receipt: func(now time.Time) (map[string]any, string) {
+			return fresh(now, "failed", "timeout", -30*time.Second, -20*time.Second), ""
+		}, wantStatus: "network_error", wantCode: "timeout"},
+		{name: "invalid_cache_without_receipt", errText: "invalid_cache: quota cache contains an invalid window", wantStatus: "parse_error", wantCode: "invalid_cache"},
+		{name: "stale_cache_without_receipt", errText: "stale_cache: quota cache exceeds --max-age", wantStatus: "needs_configuration", wantCode: "stale_cache"},
+		{name: "invalid_cache_with_old_login_receipt", errText: "invalid_cache: quota cache contains an invalid window", receipt: func(now time.Time) (map[string]any, string) {
+			return fresh(now, "failed", "not_logged_in", -3*time.Hour, -3*time.Hour+time.Second), ""
+		}, wantStatus: "parse_error", wantCode: "invalid_cache"},
+		{name: "stale_cache_with_running_receipt", errText: "stale_cache: quota cache exceeds --max-age", receipt: func(now time.Time) (map[string]any, string) {
+			return fresh(now, "running", "not_logged_in", -30*time.Second, -20*time.Second), ""
+		}, wantStatus: "needs_configuration", wantCode: "stale_cache"},
+		{name: "cache_missing_with_malformed_receipt", errText: "cache_missing", receipt: func(time.Time) (map[string]any, string) {
+			return nil, "{not-json"
+		}, wantStatus: "needs_configuration", wantCode: "cache_missing"},
+		{name: "direct_plugin_auth_outranks_receipt", errText: "not_logged_in: synthetic-login-secret", receipt: func(now time.Time) (map[string]any, string) {
+			return fresh(now, "failed", "timeout", -30*time.Second, -20*time.Second), ""
+		}, wantStatus: "auth_error", wantCode: "not_logged_in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := pluginInventoryFixture(t)
+			cache := filepath.Join(t.TempDir(), "quota.json")
+			source := qwenHTTPConfiguredSource(t, f, cache, &qwenHTTPQuotaProducer{err: fmt.Errorf("%s", tc.errText)})
+			if tc.receipt != nil {
+				fields, raw := tc.receipt(time.Now().UTC())
+				if raw != "" {
+					if err := os.WriteFile(cache+".attempt.json", []byte(raw), 0600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					qwenHTTPWriteReceipt(t, cache, fields)
+				}
+			}
+			obs := queryQuota(t, f, resource.QuotaQuery{Binding: source.Binding, AuthIndex: source.AuthIndex, SourceVersion: source.SourceVersion}, http.StatusOK)
+			if obs.QueryStatus != tc.wantStatus || obs.ErrorCode != tc.wantCode || len(obs.Windows) != 0 || obs.Complete || obs.RecoveryEligible || len(obs.ClearedQuotaWindows) != 0 {
+				t.Fatalf("derivative cache diagnostics = %s/%s, want %s/%s: %+v", obs.QueryStatus, obs.ErrorCode, tc.wantStatus, tc.wantCode, obs)
+			}
+			if body := fmt.Sprintf("%+v", obs); strings.Contains(body, "synthetic-login-secret") {
+				t.Fatalf("sanitized helper text leaked: %s", body)
+			}
+		})
+	}
+}
