@@ -70,18 +70,20 @@ type QuotaObservation struct {
 	Binding
 	// StandardOnlyNoCredits requires explicit upstream shape and exact zero.
 	// It is host-internal and omitted from the observation response.
-	StandardOnlyNoCredits bool          `json:"-"`
-	StandardPaidFunding   bool          `json:"-"`
-	SourceVersion         string        `json:"sourceVersion"`
-	ProtocolVersion       int           `json:"protocolVersion"`
-	TimestampProvenance   string        `json:"timestampProvenance"`
-	ReceivedAtMS          int64         `json:"receivedAtMs"`
-	Protocol              string        `json:"protocol"`
-	QueryStatus           string        `json:"queryStatus"`
-	ErrorCode             string        `json:"errorCode,omitempty"`
-	ObservedAtMS          int64         `json:"observedAtMs"`
-	Windows               []QuotaWindow `json:"windows,omitempty"`
-	Credits               *QuotaCredits `json:"credits,omitempty"`
+	StandardOnlyNoCredits bool   `json:"-"`
+	StandardPaidFunding   bool   `json:"-"`
+	SourceVersion         string `json:"sourceVersion"`
+	ProtocolVersion       int    `json:"protocolVersion"`
+	TimestampProvenance   string `json:"timestampProvenance"`
+	ReceivedAtMS          int64  `json:"receivedAtMs"`
+	Protocol              string `json:"protocol"`
+	QueryStatus           string `json:"queryStatus"`
+	ErrorCode             string `json:"errorCode,omitempty"`
+	ObservedAtMS          int64  `json:"observedAtMs"`
+	// PlanType is explicit Codex WHAM evidence from this same observation.
+	PlanType string        `json:"planType,omitempty"`
+	Windows  []QuotaWindow `json:"windows,omitempty"`
+	Credits  *QuotaCredits `json:"credits,omitempty"`
 	// ResetCredits is Codex-only and absent when the usage read omitted it.
 	ResetCredits        *QuotaResetCredits  `json:"resetCredits,omitempty"`
 	Complete            bool                `json:"complete"`

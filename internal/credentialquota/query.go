@@ -186,14 +186,21 @@ func codexUsageWindows(obs resource.QuotaObservation, data []byte) resource.Quot
 	} else {
 		// Prolite can explicitly report one weekly window and no other limits.
 		var shape struct {
-			Plan       string          `json:"plan_type"`
+			Plan       json.RawMessage `json:"plan_type"`
 			Additional json.RawMessage `json:"additional_rate_limits"`
 			Rate       struct {
 				Secondary json.RawMessage `json:"secondary_window"`
 			} `json:"rate_limit"`
 		}
 		_ = json.Unmarshal(data, &shape)
-		single := shape.Plan == "prolite" && string(shape.Rate.Secondary) == "null" && (string(shape.Additional) == "null" || string(shape.Additional) == "[]") && len(obs.Windows) == 1 && obs.Windows[0].Name == "primary" && obs.Windows[0].LimitWindowSeconds == 604800
+		var plan string
+		if len(shape.Plan) <= 64 && json.Unmarshal(shape.Plan, &plan) == nil && obs.AccountProvenance == "selected_oauth_account" {
+			switch plan {
+			case "free", "plus", "prolite", "pro", "team", "business", "enterprise", "edu":
+				obs.PlanType = plan
+			}
+		}
+		single := plan == "prolite" && string(shape.Rate.Secondary) == "null" && (string(shape.Additional) == "null" || string(shape.Additional) == "[]") && len(obs.Windows) == 1 && obs.Windows[0].Name == "primary" && obs.Windows[0].LimitWindowSeconds == 604800
 		if single {
 			obs.Complete = true
 		}

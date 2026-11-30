@@ -99,10 +99,14 @@ func TestCredentialQuotaProcessFixture(t *testing.T) {
 	if err := os.MkdirAll(auth, 0700); err != nil {
 		t.Fatal(err)
 	}
+	codexOnly := os.Getenv("QUOTA_FIXTURE_CODEX_ONLY") == "1"
 	for name, body := range map[string]string{
 		"codex.json":    `{"type":"codex","access_token":"QUOTA-SECRET-CANARY","account_id":"synthetic-account","disabled":true}`,
 		"opencode.json": `{"type":"opencode-go","api_key":"PLUGIN-SECRET-CANARY","disabled":true}`,
 	} {
+		if codexOnly && name != "codex.json" {
+			continue
+		}
 		mode := os.Getenv("QUOTA_FIXTURE_ENDPOINT_MODE")
 		if name == "opencode.json" && strings.HasPrefix(mode, "file-explicit-") {
 			base := "https://opencode.ai/inference/go/v1"
@@ -118,6 +122,9 @@ func TestCredentialQuotaProcessFixture(t *testing.T) {
 		}
 	}
 	text := fmt.Sprintf("server: {port: 0}\nmanagement: {secret-key: test-password}\noauth: {auth-dir: %q}\nresource-catalog: {enabled: true}\napi-keys:\n  codex: [{name: intermediary, base-url: https://synthetic.invalid/v1, keys: [{api-key: API-KEY-CANARY}]}]\nplugins:\n  enabled: true\n  dir: %q\n  configs:\n    cpa-credential-opencode:\n      enabled: true\n      base-url: https://opencode.ai/zen/go/v1\n      api-keys: [{name: test, value: PLUGIN-SECRET-CANARY}]\n", filepath.ToSlash(auth), filepath.ToSlash(os.Getenv("QUOTA_FIXTURE_PLUGIN_DIR")))
+	if codexOnly {
+		text = strings.SplitN(text, "plugins:\n", 2)[0]
+	}
 	if os.Getenv("QUOTA_FIXTURE_ENDPOINT_MODE") != "" {
 		text = strings.Replace(text, "      base-url: https://opencode.ai/zen/go/v1\n", "", 1)
 	}
@@ -140,7 +147,7 @@ func TestCredentialQuotaProcessFixture(t *testing.T) {
 	cfg.ProxyURL = "http://127.0.0.1:1"
 	host.ApplyConfig(pluginhost.WithQuotaHTTPClient(context.Background(), fixtureDenyHTTP{}), cfg)
 	t.Cleanup(host.ShutdownAll)
-	if !host.HasQuotaProviderForPlugin("cpa-credential-opencode") {
+	if !codexOnly && !host.HasQuotaProviderForPlugin("cpa-credential-opencode") {
 		t.Fatal("real compiled existing plugin was not loaded")
 	}
 	sdkAuth.RegisterPluginAuthParser(host)
@@ -273,6 +280,7 @@ func queryQuota(t *testing.T, f *inventoryHarness, q resource.QuotaQuery, want i
 	return obs
 }
 func TestCredentialQuotaSelectedOAuthAndFailure(t *testing.T) {
+	date := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 	var calls atomic.Int64
 	var mode atomic.Int64
 	_, n := quotaTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -283,6 +291,12 @@ func TestCredentialQuotaSelectedOAuthAndFailure(t *testing.T) {
 		if mode.Load() == 1 {
 			w.WriteHeader(401)
 			fmt.Fprint(w, "QUOTA-SECRET-CANARY")
+			return
+		}
+		if mode.Load() >= 2 {
+			plan := []string{`"free"`, `"plus"`, `""`, `"future-tier"`, `{"tier":"plus"}`, `null`}[mode.Load()-2]
+			w.Header().Set("Date", date.Format(http.TimeFormat))
+			fmt.Fprintf(w, `{"plan_type":%s,"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":25,"reset_at":%d,"limit_window_seconds":18000}}}`, plan, date.Add(time.Hour).Unix())
 			return
 		}
 		reset := time.Now().Add(time.Hour).Unix()
@@ -316,10 +330,25 @@ func TestCredentialQuotaSelectedOAuthAndFailure(t *testing.T) {
 	q.TimeoutMS = 60001
 	queryQuota(t, f, q, 400)
 	q.TimeoutMS = 0
+	q.Targets = append(q.Targets[:0:0], q.Targets...)
 	q.Targets[0].CredentialVersion++
 	queryQuota(t, f, q, 409)
 	if calls.Load() != 2 {
 		t.Fatal("stale target contacted upstream")
+	}
+	for i, want := range []string{"free", "plus", "", "", "", ""} {
+		mode.Store(int64(i + 2))
+		obs := queryQuota(t, f, resource.QuotaQuery{Binding: s.Binding, AuthIndex: s.AuthIndex, SourceVersion: s.SourceVersion}, 200)
+		if obs.QueryStatus != "success" || obs.Complete || obs.RecoveryEligible || len(obs.Windows) != 1 || obs.ObservedAtMS != date.UnixMilli() {
+			t.Fatalf("plan case %d changed windows or upstream observation time: %+v", i, obs)
+		}
+		doc, _ := json.Marshal(obs)
+		var published map[string]any
+		_ = json.Unmarshal(doc, &published)
+		got, present := published["planType"]
+		if want == "" && present || want != "" && got != want {
+			t.Fatalf("plan case %d: published plan = %v (present %t), want %q", i, got, present, want)
+		}
 	}
 }
 
