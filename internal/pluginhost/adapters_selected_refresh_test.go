@@ -69,6 +69,53 @@ func TestModelsForAuthRefreshRequiresDeclaredCapabilityAndFlagsRefresh(t *testin
 	}
 }
 
+func TestModelsForAuthEnsureRequiresDeclaredCapability(t *testing.T) {
+	const provider = "ensure-provider"
+	type flags struct{ refresh, ensure bool }
+	seen := make([]flags, 0, 4)
+	providerPlugin := modelProviderFunc{modelsForAuth: func(_ context.Context, req pluginapi.AuthModelRequest) (pluginapi.ModelResponse, error) {
+		seen = append(seen, flags{refresh: req.Refresh, ensure: req.Ensure})
+		return pluginapi.ModelResponse{Provider: provider, Models: []pluginapi.ModelInfo{{ID: "model"}}}, nil
+	}}
+	auth := &coreauth.Auth{ID: "ensure-auth", Provider: provider}
+	ctx := context.Background()
+
+	declared := newHostWithRecords(capabilityRecord{id: "declared-ensure", plugin: pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			AuthProvider:         fakeAuthProvider{identifier: provider},
+			ModelProvider:        providerPlugin,
+			SelectedModelRefresh: true,
+		},
+	}})
+	// A passive lookup (management catalog fallback) must not ask for ensure.
+	declared.ModelsForAuth(ctx, auth)
+	// Ordinary registration asks the declared plugin to ensure a catalog.
+	declared.ModelsForAuthEnsure(ctx, auth)
+	// The operator refresh keeps its forced-refresh contract without ensure.
+	declared.ModelsForAuthRefresh(ctx, auth)
+	want := []flags{{}, {ensure: true}, {refresh: true}}
+	if len(seen) != len(want) {
+		t.Fatalf("requests = %#v, want %#v", seen, want)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Fatalf("request %d = %#v, want %#v", i, seen[i], want[i])
+		}
+	}
+
+	seen = seen[:0]
+	undeclared := newHostWithRecords(capabilityRecord{id: "undeclared-ensure", plugin: pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			AuthProvider:  fakeAuthProvider{identifier: provider},
+			ModelProvider: providerPlugin,
+		},
+	}})
+	undeclared.ModelsForAuthEnsure(ctx, auth)
+	if len(seen) != 1 || seen[0] != (flags{}) {
+		t.Fatalf("undeclared ensure requests = %#v, want one unchanged passive lookup", seen)
+	}
+}
+
 func TestModelsForAuthRefreshRejectsReplacedPluginInstance(t *testing.T) {
 	const provider = "selected-refresh-replaced-provider"
 	const pluginID = "replaced-refresh"

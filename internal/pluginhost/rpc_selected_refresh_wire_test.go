@@ -2,6 +2,8 @@ package pluginhost
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -67,5 +69,28 @@ func TestRPCRegistrationDecodesSelectedModelRefreshCapability(t *testing.T) {
 	}})
 	if !roundTrip.SelectedModelRefresh || !roundTrip.ModelProvider {
 		t.Fatalf("rpc capabilities = %#v, want model_provider and selected_model_refresh", roundTrip)
+	}
+}
+
+// TestRPCModelForAuthEnsureWireName pins the exact request field the plugin SDK
+// must decode for the cold-start contract; older plugins simply never see it.
+func TestRPCModelForAuthEnsureWireName(t *testing.T) {
+	raw, errMarshal := json.Marshal(rpcAuthModelRequest{AuthModelRequest: pluginapi.AuthModelRequest{AuthID: "ensure-auth", Ensure: true}})
+	if errMarshal != nil {
+		t.Fatalf("marshal ensured request: %v", errMarshal)
+	}
+	if !strings.Contains(string(raw), `"ensure":true`) {
+		t.Fatalf("ensured wire payload = %s, want \"ensure\":true", raw)
+	}
+	if strings.Contains(string(raw), `"refresh"`) {
+		t.Fatalf("ensured wire payload = %s, want no forced refresh hint", raw)
+	}
+
+	passive, errMarshal := json.Marshal(rpcAuthModelRequest{AuthModelRequest: pluginapi.AuthModelRequest{AuthID: "passive-auth"}})
+	if errMarshal != nil {
+		t.Fatalf("marshal passive request: %v", errMarshal)
+	}
+	if strings.Contains(string(passive), `"ensure"`) || strings.Contains(string(passive), `"refresh"`) {
+		t.Fatalf("passive wire payload = %s, want the unchanged request", passive)
 	}
 }

@@ -28,6 +28,13 @@ type selectedRefreshIntegrationPlugin struct {
 	requests     []pluginapi.AuthModelRequest
 	onRefresh    func()
 	refreshError error
+	// cold models a credential whose catalog was never cached by this plugin
+	// instance (the Qwen cold-start case): a passive lookup without the ensure
+	// hint answers empty instead of discovering, while an ensured lookup
+	// discovers the catalog under the credential supplied in the request.
+	cold        bool
+	ensureError error
+	onEnsure    func()
 }
 
 func (p *selectedRefreshIntegrationPlugin) Identifier() string { return p.provider }
@@ -55,12 +62,25 @@ func (p *selectedRefreshIntegrationPlugin) StaticModels(context.Context, plugina
 func (p *selectedRefreshIntegrationPlugin) ModelsForAuth(_ context.Context, req pluginapi.AuthModelRequest) (pluginapi.ModelResponse, error) {
 	p.requests = append(p.requests, req)
 	ids := p.cached
-	if req.Refresh {
+	switch {
+	case req.Refresh:
 		if p.refreshError != nil {
 			return pluginapi.ModelResponse{}, p.refreshError
 		}
 		if p.onRefresh != nil {
 			p.onRefresh()
+		}
+		ids = p.fresh
+	case p.cold:
+		if !req.Ensure {
+			ids = nil
+			break
+		}
+		if p.ensureError != nil {
+			return pluginapi.ModelResponse{}, p.ensureError
+		}
+		if p.onEnsure != nil {
+			p.onEnsure()
 		}
 		ids = p.fresh
 	}
