@@ -401,6 +401,10 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 					modelStatus = "unsupported"
 				} else if source.AccountProvenance != "selected_oauth_account" {
 					modelStatus = "auth_error"
+				} else if obs.QueryStatus != "success" {
+					modelStatus = obs.QueryStatus
+				} else if obs.PlanType == "" {
+					modelStatus = "parse_error"
 				} else {
 					modelIDs, modelStatus = credentialquota.CodexModels(ctx, a.Metadata, obs.PlanType, n)
 				}
