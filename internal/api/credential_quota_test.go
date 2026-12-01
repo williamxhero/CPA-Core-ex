@@ -279,6 +279,49 @@ func queryQuota(t *testing.T, f *inventoryHarness, q resource.QuotaQuery, want i
 	_ = json.Unmarshal(w.Body.Bytes(), &obs)
 	return obs
 }
+func TestCodexSelectedWindowInventoryEvidence(t *testing.T) {
+	reset := time.Now().Add(time.Hour).Unix()
+	var mode atomic.Int64
+	_, n := quotaTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/backend-api/wham/usage" || r.Header.Get("Chatgpt-Account-Id") != "synthetic-account" {
+			t.Error("unexpected selected account request")
+		}
+		secondary := `,"secondary_window":null`
+		var additional string
+		switch mode.Load() {
+		case 1:
+			additional = `,"additional_rate_limits":[]`
+		case 2:
+			secondary = ""
+		case 3:
+			additional = `,"additional_rate_limits":[{"limit_name":"other","metered_feature":"other","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null}}]`
+		case 4:
+			additional = `,"additional_rate_limits":{}`
+		case 5:
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintf(w, `{"plan_type":"free","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":25,"reset_at":%d,"limit_window_seconds":2592000}%s}%s}`, reset, secondary, additional)
+	}))
+	f := quotaOAuthFixture(t, n)
+	s := quotaSourceFor(t, f, "codex-oauth-wham")
+	q := resource.QuotaQuery{Binding: s.Binding, AuthIndex: s.AuthIndex, SourceVersion: s.SourceVersion}
+	for i, wantStatus := range []string{"success", "success", "success", "success", "parse_error", "auth_error"} {
+		mode.Store(int64(i))
+		obs := queryQuota(t, f, q, 200)
+		wire, err := json.Marshal(obs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(wire), `"windowInventoryComplete":true`); got != (i < 2) {
+			t.Errorf("case %d: inventory evidence = %v, observation: %s", i, got, wire)
+		}
+		if obs.QueryStatus != wantStatus || obs.Complete || obs.RecoveryEligible {
+			t.Errorf("case %d: inventory changed quota/gate semantics: %+v", i, obs)
+		}
+	}
+}
+
 func TestCredentialQuotaSelectedOAuthAndFailure(t *testing.T) {
 	date := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 	var calls atomic.Int64

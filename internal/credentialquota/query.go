@@ -46,7 +46,18 @@ func read(ctx context.Context, endpoint, token, account string, n NetworkOptions
 	if !AllowedEndpoint(endpoint) {
 		return nil, "needs_configuration", time.Time{}
 	}
-	req, _ := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	return readSelected(ctx, endpoint, token, account, n)
+}
+
+func readSelected(ctx context.Context, endpoint, token, account string, n NetworkOptions) ([]byte, string, time.Time) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, "network_error", time.Time{}
+	}
+	if endpoint == codexModelsEndpoint {
+		req.Header.Set("Originator", "codex_cli_rs")
+		req.Header.Set("User-Agent", "codex_cli_rs/0.159.0")
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	if account != "" {
@@ -204,6 +215,7 @@ func codexUsageWindows(obs resource.QuotaObservation, data []byte) resource.Quot
 		if single {
 			obs.Complete = true
 		}
+		obs.WindowInventoryComplete = obs.AccountProvenance == "selected_oauth_account" && codexWindowInventoryComplete(data, obs.PlanType)
 		obs.StandardOnlyNoCredits = codexStandardOnlyNoCredits(data, single)
 		obs.StandardPaidFunding = codexStandardPaidFunding(data, single)
 		obs.Credits = codexCreditsFromUsage(data)

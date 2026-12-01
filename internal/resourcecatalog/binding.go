@@ -147,6 +147,14 @@ func (c *Catalog) bindAuthsLocked(path string, data []byte, auths []*coreauth.Au
 	return nil
 }
 
+// PublishIfBindingCurrent fences a short local publication against the complete
+// selected binding; it never holds the catalog lock across upstream I/O.
+func (c *Catalog) PublishIfBindingCurrent(b *resource.Binding, publish func() bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return publish != nil && c.currentLocked() && c.bindingLocked(b) && publish()
+}
+
 // BindingCurrent checks every lifecycle target; copied runtime claims cannot
 // survive a source replacement or a different instance/boot.
 func (c *Catalog) BindingCurrent(b *resource.Binding) bool {

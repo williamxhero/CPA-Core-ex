@@ -381,6 +381,9 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 		if m.OwnedBy != "" {
 			entry["owned_by"] = m.OwnedBy
 		}
+		if m.CatalogSource != "" {
+			entry["catalog_source"] = m.CatalogSource
+		}
 		result = append(result, entry)
 	}
 

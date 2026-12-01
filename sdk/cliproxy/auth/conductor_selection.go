@@ -2171,6 +2171,32 @@ func (m *Manager) PublishIfRegistrationCurrent(id string, registrationEpoch uint
 	return publish()
 }
 
+// PublishIfCredentialRegistrationCurrent also fences observations tied to an
+// upstream grant. Request results may change Generation without changing this
+// authority. The callback follows the same non-reentrancy rule as publication
+// of ordinary model registrations.
+func (m *Manager) PublishIfCredentialRegistrationCurrent(ctx context.Context, base *Auth, publish func() bool) bool {
+	if m == nil || base == nil || base.ID == "" || publish == nil {
+		return false
+	}
+	release, err := m.lockAuthMutationContext(ctx, base.ID)
+	if err != nil {
+		return false
+	}
+	defer release()
+	m.mu.RLock()
+	current := m.auths[base.ID]
+	account, _ := base.Metadata["account_id"].(string)
+	currentAccount := ""
+	if current != nil {
+		currentAccount, _ = current.Metadata["account_id"].(string)
+	}
+	matches := current != nil && modelRegistrationInputsMatch(current, base.RegistrationEpoch, base.Prefix, base.Provider, base.Disabled || base.Status == StatusDisabled, base.AuthKind(), base.Attributes) &&
+		current.CredentialVersion == base.CredentialVersion && !CredentialsChanged(current, base) && currentAccount == account
+	m.mu.RUnlock()
+	return matches && ctx.Err() == nil && publish()
+}
+
 // UpdateIfRegistrationCurrent applies a plugin-returned auth update only
 // while the manager still holds the exact registration inputs the plugin
 // computation started from. It prevents an old plugin result from adopting

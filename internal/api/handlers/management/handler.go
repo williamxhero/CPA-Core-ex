@@ -40,6 +40,7 @@ const attemptMaxIdleTime = 2 * time.Hour
 // Handler aggregates config reference, persistence path and helpers.
 type Handler struct {
 	quotaNetwork            credentialquota.NetworkOptions
+	codexCatalogPublisher   CodexCatalogPublisher
 	quotaSlots              chan struct{}
 	resourceCatalog         *resourcecatalog.Catalog
 	resourceCatalogReason   string

@@ -662,6 +662,9 @@ func (s *Service) applyCoreAuthRemoval(ctx context.Context, id string) {
 	GlobalModelRegistry().UnregisterClient(id)
 	s.cancelStaleAntigravityProbes(id)
 	if strings.EqualFold(provider, "codex") {
+		s.codexCatalogMu.Lock()
+		delete(s.codexCatalogs, id)
+		s.codexCatalogMu.Unlock()
 		executor.CloseCodexWebsocketSessionsForAuthID(id, "auth_removed")
 	}
 	if strings.EqualFold(provider, "xai") {

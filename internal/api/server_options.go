@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	management "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -27,6 +29,8 @@ type serverOptionConfig struct {
 	postAuthPersistHook   auth.PostAuthHook
 	pluginHost            *pluginhost.Host
 	configReloadHook      func(context.Context, *config.Config)
+	quotaNetwork          credentialquota.NetworkOptions
+	codexCatalogPublisher management.CodexCatalogPublisher
 	exampleAPIKeySafeMode bool
 }
 
@@ -138,6 +142,16 @@ func WithConfigReloadHook(hook func(context.Context, *config.Config)) ServerOpti
 	return func(cfg *serverOptionConfig) {
 		cfg.configReloadHook = hook
 	}
+}
+
+// WithCodexCatalogPublisher connects selected management reads to Service registration.
+func WithCodexCatalogPublisher(publisher management.CodexCatalogPublisher) ServerOption {
+	return func(cfg *serverOptionConfig) { cfg.codexCatalogPublisher = publisher }
+}
+
+// WithCredentialQuotaNetwork installs the transport dependencies for isolated host integration tests.
+func WithCredentialQuotaNetwork(network credentialquota.NetworkOptions) ServerOption {
+	return func(cfg *serverOptionConfig) { cfg.quotaNetwork = network }
 }
 
 // WithExampleAPIKeySafeMode blocks proxy API endpoints while template API keys remain configured.

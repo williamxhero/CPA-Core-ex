@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/resource"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -29,6 +30,16 @@ func (h *Handler) SetQuotaNetwork(n credentialquota.NetworkOptions) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.quotaNetwork = n
+}
+
+// CodexCatalogPublisher consumes verified public model IDs, never the response body.
+// The final closure must hold the selected source binding through publication.
+type CodexCatalogPublisher func(context.Context, *coreauth.Auth, uint64, []string, func(func() bool) bool) bool
+
+func (h *Handler) SetCodexCatalogPublisher(publisher CodexCatalogPublisher) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.codexCatalogPublisher = publisher
 }
 
 func (h *Handler) quotaSource(ctx context.Context, a *coreauth.Auth) resource.QuotaSource {
@@ -315,14 +326,20 @@ func (h *Handler) CredentialQuotaSources(c *gin.Context) {
 }
 
 func (h *Handler) selectedQuota(q resource.QuotaQuery) (*coreauth.Auth, bool) {
+	a, _ := h.selectedQuotaSnapshots(q)
+	return a, a != nil
+}
+
+func (h *Handler) selectedQuotaSnapshots(q resource.QuotaQuery) (bound, runtime *coreauth.Auth) {
 	if h.resourceCatalog == nil || h.resourceModeReason() != "" || q.AuthIndex == "" || len(q.Targets) == 0 || len(q.Targets) > 64 {
-		return nil, false
+		return nil, nil
 	}
-	a := h.currentRuntimeSource(h.authByIndex(q.AuthIndex))
-	if a == nil || !reflect.DeepEqual(*a.ResourceIdentity, q.Binding) {
-		return nil, false
+	runtime = h.authByIndex(q.AuthIndex)
+	bound = h.currentRuntimeSource(runtime)
+	if bound == nil || !reflect.DeepEqual(*bound.ResourceIdentity, q.Binding) {
+		return nil, nil
 	}
-	return a, true
+	return bound, runtime
 }
 
 func (h *Handler) QueryCredentialQuota(c *gin.Context) {
@@ -341,8 +358,8 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), budget)
 	defer cancel()
-	a, ok := h.selectedQuota(q)
-	if !ok {
+	a, runtime := h.selectedQuotaSnapshots(q)
+	if a == nil {
 		c.JSON(409, gin.H{"error": "identity_changed"})
 		return
 	}
@@ -353,6 +370,7 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 	slots := h.quotaSlots
 	n := h.quotaNetwork
 	host := h.pluginHost
+	publishCatalog := h.codexCatalogPublisher
 	h.mu.Unlock()
 	select {
 	case slots <- struct{}{}:
@@ -367,10 +385,26 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 		return
 	}
 	queryStarted := time.Now()
+	var modelIDs []string
+	var modelStatus string
+	var modelEpoch uint64
+	wantModels := q.RefreshModels && source.State == "ready" && source.Protocol == "codex-oauth-wham"
+	if wantModels {
+		modelEpoch = registry.GetGlobalRegistry().ClientRegistrationEpoch(a.ID)
+	}
 	obs := resource.QuotaObservation{Binding: q.Binding, Protocol: source.Protocol, QueryStatus: source.State, ErrorCode: source.Reason, ObservedAtMS: time.Now().UnixMilli(), AccountProvenance: source.AccountProvenance}
 	if source.State == "ready" {
 		if source.Protocol == "codex-oauth-wham" {
 			obs = credentialquota.Codex(ctx, q.Binding, a.Metadata, n)
+			if wantModels {
+				if publishCatalog == nil || a.Disabled || a.Status == coreauth.StatusDisabled {
+					modelStatus = "unsupported"
+				} else if source.AccountProvenance != "selected_oauth_account" {
+					modelStatus = "auth_error"
+				} else {
+					modelIDs, modelStatus = credentialquota.CodexModels(ctx, a.Metadata, obs.PlanType, n)
+				}
+			}
 		} else if source.Protocol == credentialquota.AntigravityProtocol {
 			obs = credentialquota.Antigravity(ctx, q.Binding, a.Metadata, n)
 		} else if source.Protocol == "qwen-coding-plan-cli" {
@@ -422,6 +456,15 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 			h.authManager.NotifyInferenceAdmissionChanged()
 		}
 	}
+	if modelStatus == "success" {
+		holdBinding := func(publish func() bool) bool {
+			return h.resourceCatalog.PublishIfBindingCurrent(&q.Binding, publish)
+		}
+		if !publishCatalog(ctx, runtime, modelEpoch, modelIDs, holdBinding) {
+			modelStatus = "source_changed"
+		}
+	}
+	obs.ModelQueryStatus = modelStatus
 	c.JSON(200, obs)
 }
 

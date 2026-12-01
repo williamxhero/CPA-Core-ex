@@ -166,6 +166,11 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			break
 		}
 
+		if observed := s.cachedCodexCatalog(a); len(observed) != 0 {
+			models = codexCatalogModels(observed)
+			models = applyExcludedModels(models, excluded)
+			break
+		}
 		codexPlanType := ""
 		if a.Attributes != nil {
 			codexPlanType = strings.TrimSpace(a.Attributes["plan_type"])

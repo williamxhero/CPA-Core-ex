@@ -21,6 +21,7 @@ type QuotaQuery struct {
 	SubjectID     string `json:"subjectId"`
 	AuthIndex     string `json:"auth_index"`
 	TimeoutMS     int64  `json:"timeoutMs,omitempty"`
+	RefreshModels bool   `json:"refreshModels,omitempty"`
 }
 
 // CodexWindowUsage records the exact relationship to the native 100% limit.
@@ -85,9 +86,13 @@ type QuotaObservation struct {
 	Windows  []QuotaWindow `json:"windows,omitempty"`
 	Credits  *QuotaCredits `json:"credits,omitempty"`
 	// ResetCredits is Codex-only and absent when the usage read omitted it.
-	ResetCredits        *QuotaResetCredits  `json:"resetCredits,omitempty"`
-	Complete            bool                `json:"complete"`
-	AccountProvenance   string              `json:"accountProvenance"`
-	RecoveryEligible    bool                `json:"recoveryEligible"`
-	ClearedQuotaWindows []QuotaGateEvidence `json:"clearedQuotaWindows,omitempty"`
+	ResetCredits *QuotaResetCredits `json:"resetCredits,omitempty"`
+	// ModelQueryStatus is independent of quota status and carries no catalog IDs.
+	ModelQueryStatus string `json:"modelQueryStatus,omitempty"`
+	// WindowInventoryComplete is selected upstream inventory evidence, not a gate ACK.
+	WindowInventoryComplete bool                `json:"windowInventoryComplete,omitempty"`
+	Complete                bool                `json:"complete"`
+	AccountProvenance       string              `json:"accountProvenance"`
+	RecoveryEligible        bool                `json:"recoveryEligible"`
+	ClearedQuotaWindows     []QuotaGateEvidence `json:"clearedQuotaWindows,omitempty"`
 }
