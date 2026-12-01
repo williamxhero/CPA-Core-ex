@@ -17,14 +17,23 @@ import (
 )
 
 const (
-	unverifiable   = "unverifiable"
+	unverifiable  = "unverifiable"
+	codingProduct = "coding-plan"
+	tokenProduct  = "token-plan"
+
 	codingBase     = "https://coding.dashscope.aliyuncs.com/v1"
 	codingIntlBase = "https://coding-intl.dashscope.aliyuncs.com/v1"
 	tokenBase      = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 )
 
+// configFile mirrors only the declared fields this proof reads. The Config the
+// host parses declares a flat auth-dir, while the v8 file layout nests the same
+// value under oauth.auth-dir; a snapshot may use either one.
 type configFile struct {
 	AuthDir string `yaml:"auth-dir"`
+	OAuth   struct {
+		AuthDir string `yaml:"auth-dir"`
+	} `yaml:"oauth"`
 	Plugins struct {
 		Enabled bool `yaml:"enabled"`
 		Configs map[string]struct {
@@ -71,6 +80,55 @@ func sameObservation(a, b observation) bool {
 	return true
 }
 
+// authDirPath returns the single declared auth-dir. Two declarations are only
+// accepted when they agree, so a snapshot cannot present two different stores.
+func (c configFile) authDirPath() (string, bool) {
+	flat, nested := strings.TrimSpace(c.AuthDir), strings.TrimSpace(c.OAuth.AuthDir)
+	switch {
+	case flat != "" && nested != "":
+		if flat != nested {
+			return "", false
+		}
+		return flat, true
+	case flat != "":
+		return flat, true
+	case nested != "":
+		return nested, true
+	}
+	return "", false
+}
+
+func normalizeEndpoint(base string) string {
+	return strings.TrimRight(strings.TrimSpace(base), "/")
+}
+
+// productForEndpoint maps an official endpoint to the single product it serves.
+// Endpoints outside this table are not attributed to any product.
+func productForEndpoint(base string) (string, bool) {
+	switch normalizeEndpoint(base) {
+	case codingBase, codingIntlBase:
+		return codingProduct, true
+	case tokenBase:
+		return tokenProduct, true
+	}
+	return "", false
+}
+
+// keyProduct reports the product the old plugin attributed to a key prefix. Keys
+// without a known prefix carry no product claim of their own.
+func keyProduct(key string) string {
+	if key != "sk-sp-" && strings.HasPrefix(key, "sk-sp-") {
+		return codingProduct
+	}
+	return ""
+}
+
+// literal reports whether a value is a literal this proof can compare. Values
+// referencing the environment or carrying control characters are outside it.
+func literal(value string) bool {
+	return !strings.ContainsAny(value, "$\r\n\x00")
+}
+
 func observe(path string) observation {
 	result := observation{status: unverifiable, files: make(map[string][sha256.Size]byte)}
 	read := func(path string) ([]byte, error) {
@@ -99,7 +157,8 @@ func observe(path string) observation {
 		result.status = "no_legacy_keys"
 		return result
 	}
-	if !cfg.Plugins.Enabled || !qwen.Enabled || !filepath.IsAbs(cfg.AuthDir) {
+	authDir, resolved := cfg.authDirPath()
+	if !resolved || !filepath.IsAbs(authDir) || !cfg.Plugins.Enabled || !qwen.Enabled {
 		return result
 	}
 	if len(qwen.Keys) != 1 {
@@ -107,19 +166,25 @@ func observe(path string) observation {
 		return result
 	}
 	key := strings.TrimSpace(qwen.Keys[0].Value)
-	// The old plugin identifies Coding Plan by this prefix. Other products and
-	// environment expansion are outside this proof, not inferred from the host.
-	if !strings.HasPrefix(key, "sk-sp-") || key == "sk-sp-" || strings.ContainsAny(key, "$\r\n\x00") {
+	if key == "" || key == "sk-sp-" || !literal(key) {
 		return result
 	}
-	base := tokenBase
-	if qwen.Base != nil {
-		base = strings.TrimRight(*qwen.Base, "/")
-	}
-	if base != codingBase && base != codingIntlBase && base != tokenBase {
+	// A declared legacy endpoint is required: the proof compares the exact
+	// product and endpoint pair instead of assuming a plugin default.
+	if qwen.Base == nil {
 		return result
 	}
-	root := filepath.Clean(cfg.AuthDir)
+	legacyBase := normalizeEndpoint(*qwen.Base)
+	legacyProduct, official := productForEndpoint(legacyBase)
+	if !official {
+		return result
+	}
+	// A known Coding Plan key on a Token Plan endpoint is a contradiction, not
+	// a duplicate.
+	if product := keyProduct(key); product != "" && product != legacyProduct {
+		return result
+	}
+	root := filepath.Clean(authDir)
 	dir, err := os.Lstat(root)
 	if err != nil || !dir.IsDir() {
 		return result
@@ -148,25 +213,54 @@ func observe(path string) observation {
 		if !valid || !validProvider {
 			return fs.ErrInvalid
 		}
-		if !strings.EqualFold(strings.TrimSpace(kind), "qwen") && !strings.EqualFold(strings.TrimSpace(provider), "qwen") {
+		typeQwen := strings.EqualFold(strings.TrimSpace(kind), "qwen")
+		providerQwen := strings.EqualFold(strings.TrimSpace(provider), "qwen")
+		if !typeQwen && !providerQwen {
 			return nil
 		}
 		actual, valid := stringField(row, "api_key")
 		endpoint, validBase := stringField(row, "base_url")
 		product, validProduct := stringField(row, "product")
-		if !valid || actual == "" || !validBase || !validProduct {
+		// Other product or endpoint rows still own the key, so their shape must
+		// be readable before they can be counted.
+		if !valid || actual == "" || !validBase || !validProduct || !literal(actual) {
 			return fs.ErrInvalid
 		}
-		if strings.TrimSpace(actual) != key {
+		if actual != key {
 			return nil
 		}
 		owners++
-		if product != "" && product != "coding-plan" {
+		rowBase := normalizeEndpoint(endpoint)
+		rowProduct := ""
+		if product != "" {
+			// An explicit durable product is authoritative only when the row's
+			// endpoint is the official endpoint for it.
+			if product != codingProduct && product != tokenProduct {
+				return fs.ErrInvalid
+			}
+			if expected, official := productForEndpoint(rowBase); !official || expected != product {
+				return fs.ErrInvalid
+			}
+			rowProduct = product
+		}
+		if product := keyProduct(key); product != "" {
+			if rowProduct != "" && rowProduct != product {
+				return fs.ErrInvalid
+			}
+			if rowProduct == "" && rowBase == tokenBase {
+				return fs.ErrInvalid
+			}
+		}
+		if !typeQwen || (provider != "" && !providerQwen) {
+			return nil
+		}
+		if rowBase != legacyBase {
+			return nil
+		}
+		if rowProduct != "" && rowProduct != legacyProduct {
 			return fs.ErrInvalid
 		}
-		if kind == "qwen" && (provider == "" || provider == "qwen") && actual == key && strings.TrimRight(endpoint, "/") == base {
-			matches++
-		}
+		matches++
 		return nil
 	})
 	if err != nil {
