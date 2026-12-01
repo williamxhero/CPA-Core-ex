@@ -16,22 +16,23 @@ import (
 )
 
 type serverOptionConfig struct {
-	pluginInterceptorHost handlers.PluginInterceptorHost
-	extraMiddleware       []gin.HandlerFunc
-	engineConfigurator    func(*gin.Engine)
-	routerConfigurator    func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
-	requestLoggerFactory  func(*config.Config, string) logging.RequestLogger
-	localPassword         string
-	keepAliveEnabled      bool
-	keepAliveTimeout      time.Duration
-	keepAliveOnTimeout    func()
-	postAuthHook          auth.PostAuthHook
-	postAuthPersistHook   auth.PostAuthHook
-	pluginHost            *pluginhost.Host
-	configReloadHook      func(context.Context, *config.Config)
-	quotaNetwork          credentialquota.NetworkOptions
-	codexCatalogPublisher management.CodexCatalogPublisher
-	exampleAPIKeySafeMode bool
+	pluginInterceptorHost  handlers.PluginInterceptorHost
+	extraMiddleware        []gin.HandlerFunc
+	engineConfigurator     func(*gin.Engine)
+	routerConfigurator     func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
+	requestLoggerFactory   func(*config.Config, string) logging.RequestLogger
+	localPassword          string
+	keepAliveEnabled       bool
+	keepAliveTimeout       time.Duration
+	keepAliveOnTimeout     func()
+	postAuthHook           auth.PostAuthHook
+	postAuthPersistHook    auth.PostAuthHook
+	pluginHost             *pluginhost.Host
+	configReloadHook       func(context.Context, *config.Config)
+	quotaNetwork           credentialquota.NetworkOptions
+	codexCatalogPublisher  management.CodexCatalogPublisher
+	selectedModelRefresher management.SelectedModelRefresher
+	exampleAPIKeySafeMode  bool
 }
 
 // ServerOption customises HTTP server construction.
@@ -147,6 +148,12 @@ func WithConfigReloadHook(hook func(context.Context, *config.Config)) ServerOpti
 // WithCodexCatalogPublisher connects selected management reads to Service registration.
 func WithCodexCatalogPublisher(publisher management.CodexCatalogPublisher) ServerOption {
 	return func(cfg *serverOptionConfig) { cfg.codexCatalogPublisher = publisher }
+}
+
+// WithSelectedModelRefresher connects the selected-auth model refresh POST to
+// Service registration. Without it the endpoint reports unavailable.
+func WithSelectedModelRefresher(refresher management.SelectedModelRefresher) ServerOption {
+	return func(cfg *serverOptionConfig) { cfg.selectedModelRefresher = refresher }
 }
 
 // WithCredentialQuotaNetwork installs the transport dependencies for isolated host integration tests.

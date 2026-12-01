@@ -148,6 +148,9 @@ func registerRPCPlugin(ctx context.Context, host *Host, id string, client plugin
 			ExecutorModelScope:            resp.Capabilities.ExecutorModelScope,
 			ExecutorInputFormats:          append([]string(nil), resp.Capabilities.ExecutorInputFormats...),
 			ExecutorOutputFormats:         append([]string(nil), resp.Capabilities.ExecutorOutputFormats...),
+			// A refresh path is only negotiated for a plugin that also serves
+			// per-auth model discovery; the flag alone is not a contract.
+			SelectedModelRefresh: resp.Capabilities.ModelProvider && resp.Capabilities.SelectedModelRefresh,
 		},
 	}
 	if resp.Capabilities.ModelRegistrar {

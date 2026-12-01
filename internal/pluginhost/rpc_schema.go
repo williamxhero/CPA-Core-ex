@@ -22,6 +22,7 @@ type rpcRegistration struct {
 type rpcCapabilities struct {
 	ModelRegistrar                    bool                         `json:"model_registrar"`
 	ModelProvider                     bool                         `json:"model_provider"`
+	SelectedModelRefresh              bool                         `json:"selected_model_refresh,omitempty"`
 	AuthProvider                      bool                         `json:"auth_provider"`
 	FrontendAuthProvider              bool                         `json:"frontend_auth_provider"`
 	FrontendAuthProviderExclusive     bool                         `json:"frontend_auth_provider_exclusive"`
@@ -230,6 +231,7 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 	return rpcCapabilities{
 		ModelRegistrar:                    caps.ModelRegistrar != nil,
 		ModelProvider:                     caps.ModelProvider != nil,
+		SelectedModelRefresh:              caps.SelectedModelRefresh,
 		AuthProvider:                      hasAuthProviderCap(caps),
 		FrontendAuthProvider:              caps.FrontendAuthProvider != nil,
 		FrontendAuthProviderExclusive:     caps.FrontendAuthProvider != nil && caps.FrontendAuthProviderExclusive,

@@ -79,6 +79,12 @@ type Capabilities struct {
 	ModelRegistrar ModelRegistrar
 	// ModelProvider contributes provider-native static and per-auth model metadata.
 	ModelProvider ModelProvider
+	// SelectedModelRefresh reports that ModelProvider can re-discover the model
+	// catalog for one operator-selected auth when AuthModelRequest.Refresh is set,
+	// instead of answering from its cached catalog. Plugins declare it as
+	// "selected_model_refresh" in their registration capabilities; the host never
+	// forces a refresh for a plugin that does not declare it.
+	SelectedModelRefresh bool
 	// AuthProvider lets the host parse, login, poll, and refresh plugin provider auths.
 	AuthProvider AuthProvider
 	// AuthProviders lets a plugin register multiple provider auth entries (for example,
@@ -515,6 +521,11 @@ type AuthModelRequest struct {
 	Host HostConfigSummary
 	// HTTPClient executes upstream HTTP requests through host transport policy.
 	HTTPClient HostHTTPClient `json:"-"`
+	// Refresh asks the plugin to re-discover this credential's models from the
+	// provider instead of returning its cached catalog. Plugins that did not
+	// declare Capabilities.SelectedModelRefresh may ignore it; the host only sets
+	// it for the operator-triggered selected-auth refresh path.
+	Refresh bool `json:"refresh,omitempty"`
 }
 
 // ModelResponse returns provider and model metadata discovered by a plugin.

@@ -41,6 +41,7 @@ const attemptMaxIdleTime = 2 * time.Hour
 type Handler struct {
 	quotaNetwork            credentialquota.NetworkOptions
 	codexCatalogPublisher   CodexCatalogPublisher
+	selectedModelRefresher  SelectedModelRefresher
 	quotaSlots              chan struct{}
 	resourceCatalog         *resourcecatalog.Catalog
 	resourceCatalogReason   string
