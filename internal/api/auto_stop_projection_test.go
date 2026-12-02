@@ -2,19 +2,14 @@ package api
 
 import (
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/resource"
 	"gopkg.in/yaml.v3"
 )
@@ -254,81 +249,6 @@ api-keys:
 
 // A real upstream balance denial publishes a timestamped pause that the
 // projection reports and that survives a restart unchanged.
-func TestAutoStopProjectionRealBalancePauseSurvivesRestart(t *testing.T) {
-	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer SOLO-BALANCE-CANARY" {
-			t.Errorf("unexpected credential %q", r.Header.Get("Authorization"))
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(402)
-		fmt.Fprint(w, `{"error":{"code":"insufficient_balance","message":"account rejected"}}`)
-	}))
-	t.Cleanup(upstream.Close)
-	dir := t.TempDir()
-	cfg := fmt.Sprintf(`server: {port: 0}
-management: {secret-key: test-password}
-oauth: {auth-dir: %q}
-resource-catalog: {enabled: true}
-api-keys:
-  openai-compatibility:
-    - name: solo-pool
-      base-url: %q
-      models: [{name: solo-primary}]
-      keys: [{api-key: SOLO-BALANCE-CANARY}]
-`, filepath.ToSlash(filepath.Join(dir, "auth")), upstream.URL+"/v1")
-	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0600); err != nil {
-		t.Fatal(err)
-	}
-	open := func() *inventoryHarness {
-		f := newInventoryHarness(t, dir)
-		f.manager.SetConfig(f.server.cfg)
-		f.manager.SetRoundTripperProvider(scopedQuotaTransport{upstream.Client().Transport})
-		for _, a := range f.manager.List() {
-			f.manager.RegisterExecutor(runtimeexecutor.NewOpenAICompatExecutor(a.Provider, f.server.cfg))
-			registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: "solo-primary"}})
-			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
-		}
-		return f
-	}
-	f := open()
-	h := openai.NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&f.server.cfg.SDKConfig, f.manager))
-	f.server.engine.POST("/v1/chat/completions", h.ChatCompletions)
-	if w := balanceInference(f, "solo-primary"); w.Code != 402 {
-		t.Fatalf("fixture did not reach the upstream balance denial: status=%d body=%s", w.Code, w.Body)
-	}
-	if gates := readBalanceGates(t, f); len(gates.Gates) != 1 || gates.Gates[0].Owner != "core.upstream-balance.v1" {
-		t.Fatalf("balance denial did not publish the core pause: %+v", gates)
-	}
-	before, rawBefore := readAutoStop(t, f)
-	if len(before.Providers) != 1 {
-		t.Fatalf("projection lost the single access: %s", rawBefore)
-	}
-	provider := before.Providers[0]
-	if provider.State != "auto_paused" || provider.MemberCount != 1 || provider.PausedCount != 1 {
-		t.Fatalf("real balance pause not projected: %+v", provider)
-	}
-	if len(provider.Reasons) != 1 {
-		t.Fatalf("expected exactly one pause reason: %+v", provider.Reasons)
-	}
-	reason := provider.Reasons[0]
-	now := time.Now().UnixMilli()
-	if reason.Owner != "core.upstream-balance.v1" || reason.Reason != "upstream_balance_exhausted" || reason.ObservedAtMS <= 0 || reason.ObservedAtMS > now || now-reason.ObservedAtMS > 10*60*1000 {
-		t.Fatalf("pause reason lacks a real observation time: %+v (now=%d)", reason, now)
-	}
-	if provider.Members[0].ResourceID != reason.ResourceID || provider.Members[0].State != "paused" {
-		t.Fatalf("member detail does not match the pause: %+v", provider.Members)
-	}
-
-	f.close()
-	f = open()
-	after, rawAfter := readAutoStop(t, f)
-	if after.Providers[0].State != "auto_paused" || rawAfter != rawBefore {
-		t.Fatalf("restart changed the projection:\nbefore %s\nafter  %s", rawBefore, rawAfter)
-	}
-}
-
-// An unreadable or disabled ledger is an explicit unavailability, never an
-// empty "all available" answer.
 func TestAutoStopProjectionReportsUnavailableLedger(t *testing.T) {
 	for _, tc := range []struct {
 		name string

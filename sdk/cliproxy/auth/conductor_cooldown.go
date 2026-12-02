@@ -1095,18 +1095,6 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	return m.resetQuota(ctx, authID, nil, nil)
 }
 
-// ResetUpstreamBalanceCooldown uses the same routing reset as ResetQuota,
-// restricted to balance-derived state on the selected credential lifecycle.
-func (m *Manager) ResetUpstreamBalanceCooldown(ctx context.Context, selected *Auth, through time.Time) error {
-	if selected == nil {
-		return nil
-	}
-	_, _, err := m.resetQuota(ctx, selected.ID, selected, func(auth *Auth, now time.Time) bool {
-		return clearUpstreamBalanceCooldown(auth, now, through)
-	})
-	return err
-}
-
 func (m *Manager) resetQuota(ctx context.Context, authID string, selected *Auth, clear func(*Auth, time.Time) bool) (*Auth, []string, error) {
 	if m == nil {
 		return nil, nil, nil
@@ -2323,9 +2311,6 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 	m.mu.Unlock()
 	releaseMutation()
 	m.observeQuotaExhaustion(ctx, authSnapshot, result)
-	if !result.Success && isUpstreamBalanceError(result.Error) {
-		m.observeUpstreamBalanceExhaustion(authSnapshot, observedAt)
-	}
 	if authSnapshot != nil {
 		m.providerSchedulingWake.signal()
 	}

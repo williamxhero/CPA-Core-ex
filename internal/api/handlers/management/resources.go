@@ -24,9 +24,6 @@ func (h *Handler) initializeResourceCatalog() {
 			}
 			current := h.currentRuntimeSource(a)
 			if current == nil || current.ResourceIdentity == nil {
-				if a.Attributes[coreauth.AttributeLegacyFundingHold] == "true" {
-					return nil, resourcecatalog.ErrGateDenied
-				}
 				return nil, h.resourceCatalog.AdmitInference(nil, model)
 			}
 			if inspect {
@@ -57,7 +54,6 @@ func (h *Handler) initializeResourceCatalog() {
 	h.authManager.SetSchedulingInventory(catalog.Snapshot)
 	h.authManager.SetPluginQuotaRejectionObserver(h.observePluginQuotaRejection)
 	h.authManager.SetQuotaExhaustionObserver(h.observeQuotaExhaustion)
-	h.authManager.SetUpstreamBalanceExhaustionObserver(h.observeUpstreamBalanceExhaustion)
 	h.authManager.SetCodexQuotaRejectionObserver(h.observeCodexQuotaRejection)
 	h.authManager.SetSourceIdentityOwnedSave(catalog)
 	if store, ok := h.authManager.Storage().(*sdkAuth.FileTokenStore); ok {

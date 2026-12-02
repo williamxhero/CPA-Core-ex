@@ -135,20 +135,13 @@ func (m *Manager) pickNextMixedForInference(ctx context.Context, providers []str
 			report(nil)
 			return a, executor, provider, nil
 		}
-		historical := a.Attributes[AttributeLegacyFundingHold] == "true"
-		boundNative := a.ResourceIdentity != nil && a.Attributes[AttributeNativeFunding] == "true"
 		boundSubscription := a.ResourceIdentity != nil && (a.Provider == "codex" || a.SourcePluginID == "cpa-credential-opencode" || a.SourcePluginID == "cpa-credential-qwen")
-		if !historical && !boundNative && !boundSubscription {
+		if !boundSubscription {
 			report(a)
 			return a, executor, provider, nil
 		}
 		authority := m.inferenceAdmission.Load()
-		if authority == nil {
-			if !historical {
-				report(a)
-				return a, executor, provider, nil
-			}
-		} else if authority.check(ctx, a, model) == nil {
+		if authority == nil || authority.check(ctx, a, model) == nil {
 			report(a)
 			return a, executor, provider, nil
 		}

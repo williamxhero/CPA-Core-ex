@@ -111,11 +111,7 @@ func WriteConfig(path string, data []byte) error {
 		}
 	}
 	data = config.NormalizeCommentIndentation(data)
-	if before, errRead := os.ReadFile(path); errRead == nil {
-		if err := nativeFundingBytesGuard(before, data); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(errRead) {
+	if _, errRead := os.Stat(path); errRead != nil && !os.IsNotExist(errRead) {
 		return errRead
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)

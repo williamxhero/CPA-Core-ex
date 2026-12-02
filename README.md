@@ -7,7 +7,7 @@
 Core 负责请求路由、协议转换、接入调度与推理门禁。配合 CPA-Manager-Plus-ex 管理配置，配合 CPA-Usage-Keeper-ex 保存用量。
 
 - 配置入口：[config.example.yaml](config.example.yaml)。完整上游说明见 [README-source.md](README-source.md)。
-- 已确认的额度或余额耗尽由 Core 自动暂停：只阻断证据覆盖的接入、模型或钱包成员；后台拿到同一范围的最新有效证据才恢复。普通限流和运营低余额保护仍分别处理。
+- Core 仍按已确认的原生凭证额度保护接入或模型；仅对应额度窗口的新鲜恢复证据可解除保护。付费接入余额不再触发自动暂停或恢复。
 - 同一模型有多个接入时，可在配置的 `routing.provider-scheduling` 按模型或调用方启用统一调度。可先设 `shadow` 对照决策，再设 `enforce` 启用；默认关闭。
 - 流已交付文本或工具调用，或无法确认可以安全重放时，不再透明切换接入。
 - `routing.provider-scheduling.persistent-retry-models: [gpt-6.2-sol]` 是默认关闭的本机试点。它只在 `mode: enforce` 且请求符合调度范围时生效，覆盖通过 Codex HTTP SSE 执行的 `/v1/chat/completions` 和 `/v1/responses` 流式请求。移除该列表即可恢复原策略。请求如携带或被注入可能在上游执行的工具，失败后不会透明重放。
@@ -39,9 +39,9 @@ go build -o cli-proxy-api.exe ./cmd/server
 本页只列相对上游 router-for-me/CLIProxyAPI 的主要功能。上游已经提供代理、账号轮换和协议转换，但资源身份、额度证据和上游异常恢复仍容易在边界处丢失；本 fork 将这些能力放进 Core 的统一门禁和运行时。
 
 - **资源目录与身份围栏**：上游缺少一套贯穿资源发现、凭证主体和实际请求的身份绑定。本 fork 建立资源目录、能力协商和身份围栏，让额度查询、刷新和请求都只能使用当前已登记的真实来源。对应 [issue #23](https://github.com/williamxhero/CPA-Core-ex/issues/23)。
-- **Provider 推理门禁与成员密钥核对**：上游对“哪个成员、哪把密钥、哪个 Provider”之间的对应关系验证不足。本 fork 在运行前校验成员与密钥匹配，并以门禁和路由权威阻止未确认的推理来源进入请求链。
-- **原生凭证额度与 Credits 观测**：上游额度接口难以稳定表达选定凭证的滚动/周期窗口。本 fork 提供选定凭证的额度查询，接入 Qwen Coding Plan 的真实月度窗口，并把 Codex Credits 随同额度观测返回，避免用缺失窗口伪造零值。
-- **按实际范围保护可用额度和余额**：已验证的 Codex 窗口和充值额度、DeepSeek 精确余额、DeepInfra 已验证的共享钱包分别按证据范围暂停。新鲜正向结果只解除对应原因；未覆盖的来源保留原有显示和保护，不用推理试余额。对应父项目 [#58](https://github.com/williamxhero/CPA/issues/58)。
+- **Provider 推理门禁**：保留按当前资源绑定的手动门禁及路由校验；付费余额使用的密钥核对接口已退役。
+- **原生凭证额度**：提供选定凭证的真实滚动/周期额度与保护，包含 Codex 窗口及 Qwen Coding Plan 月度窗口。充值余额不再发布，也不能解除额度暂停。
+- **升级注意**：保留历史门禁、回执与配置。当前生命周期的旧余额暂停仍阻断，旧 `auto-held` 标记仍生效；升级不会批量解除暂停或更改手动禁用。曾靠正余额回执绕过 `auto-held` 的配置升级后可能重新被阻断，因为该绕过机制已退役。升级前盘点这些接入并单独决定如何处置；不要直接修改签名账本。
 - **官方 OpenAI 路由与模型参数兼容**：上游官方 API provider 可能因错误 executor、过期资源身份和较低优先级而根本没有被请求；`gpt-6.1-sol` 也要求 `max_completion_tokens` 而不是 `max_tokens`。本 fork 将 `api-wxh` 纳入 OpenAI-compatible 路由、重建有效资源身份并修正最终参数。参数兼容对应 [issue #24](https://github.com/williamxhero/CPA-Core-ex/issues/24)，资源身份问题由本节第一条归档。
 - **reasoning effort 可追溯用量**：上游用量记录无法区分“客户端未指定 effort”和“数据在翻译阶段丢失”。本 fork 用 `auto` 表示未指定、保留 `none` 和具体 effort，并防止上游响应覆盖客户端已选值。对应 [issue #25](https://github.com/williamxhero/CPA-Core-ex/issues/25)。
 - **容量错误与未完成流的内部恢复**：上游遇到容量错误或流在传输中断时通常直接把失败交给客户端。本 fork 在 Core 内对可重试的容量失败和未完成流进行有界重试，同时保留顺序、取消和最终错误语义。对应 [issue #1](https://github.com/williamxhero/CPA-Core-ex/issues/1)、[#26](https://github.com/williamxhero/CPA-Core-ex/issues/26)、[#27](https://github.com/williamxhero/CPA-Core-ex/issues/27) 和 [#29](https://github.com/williamxhero/CPA-Core-ex/issues/29)。

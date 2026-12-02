@@ -544,7 +544,7 @@ func TestProviderSchedulingPersistentPilotCanceledProbeTeardown(t *testing.T) {
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			defer transport.CloseIdleConnections()
 			var trips atomic.Int32
-			f.manager.SetRoundTripperProvider(gateFixedTransport{rt: nativeFundingTestTransport(func(r *http.Request) (*http.Response, error) {
+			f.manager.SetRoundTripperProvider(gateFixedTransport{rt: testRoundTripper(func(r *http.Request) (*http.Response, error) {
 				n := trips.Add(1)
 				resp, err := transport.RoundTrip(r)
 				if n == 2 {

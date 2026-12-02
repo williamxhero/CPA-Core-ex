@@ -203,7 +203,7 @@ func TestProviderSchedulingPersistentPilotCleanupCapture(t *testing.T) {
 	}))
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	t.Cleanup(transport.CloseIdleConnections)
-	f.manager.SetRoundTripperProvider(gateFixedTransport{rt: nativeFundingTestTransport(func(r *http.Request) (*http.Response, error) {
+	f.manager.SetRoundTripperProvider(gateFixedTransport{rt: testRoundTripper(func(r *http.Request) (*http.Response, error) {
 		resp, errRoundTrip := transport.RoundTrip(r)
 		if errRoundTrip == nil {
 			resp.Body = pilotCloseErrorBody{resp.Body}
@@ -1054,7 +1054,7 @@ func TestProviderSchedulingPersistentPilotRefreshLogsOpaqueCredential(t *testing
 	registry.GetGlobalRegistry().RegisterClient(file, "codex", []*registry.ModelInfo{{ID: persistentPilotModel}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(file) })
 	transport := http.DefaultTransport
-	http.DefaultTransport = nativeFundingTestTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = testRoundTripper(func(r *http.Request) (*http.Response, error) {
 		resp, err := transport.RoundTrip(r)
 		if err == nil && r.URL.Path == "/oauth/token" {
 			resp.Body = pilotCloseErrorBody{resp.Body}

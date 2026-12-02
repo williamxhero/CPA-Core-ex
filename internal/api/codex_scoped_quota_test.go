@@ -451,15 +451,15 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 		gateWrite("test.manual", "pause", gate.Revision, "5e12bc2e-130c-416f-ac31-6a8defef8322", 200)
 	}
 	if whole {
-		for _, rejected := range []int32{9, 10, 11, 13} {
+		for _, rejected := range []int32{9, 10, 11, 12, 13} {
 			mode.Store(rejected)
 			queryQuota(t, f, q, 200)
 			raw := f.request("inference-gates", 200)
 			if !strings.Contains(string(raw), "quota_windows_exhausted") {
-				t.Fatalf("credits with zero, a spend limit, or unsupported payer cleared the native pause: %s", raw)
+				t.Fatalf("wallet readings alone cleared the native quota pause: %s", raw)
 			}
 		}
-		mode.Store(12) // Paid credits can fund standard Codex while the identical windows stay exhausted.
+		mode.Store(4) // Only fresh recovery of the quota window clears the pause.
 	} else {
 		for _, unproven := range []int32{14, 15} {
 			mode.Store(unproven)

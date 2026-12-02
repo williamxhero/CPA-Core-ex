@@ -217,8 +217,6 @@ func codexUsageWindows(obs resource.QuotaObservation, data []byte) resource.Quot
 		}
 		obs.WindowInventoryComplete = obs.AccountProvenance == "selected_oauth_account" && codexWindowInventoryComplete(data, obs.PlanType)
 		obs.StandardOnlyNoCredits = codexStandardOnlyNoCredits(data, single)
-		obs.StandardPaidFunding = codexStandardPaidFunding(data, single)
-		obs.Credits = codexCreditsFromUsage(data)
 		obs.ResetCredits = codexResetCreditsFromUsage(data)
 	}
 	freshWindows(&obs)
@@ -267,32 +265,6 @@ func codexResetCreditsFromUsage(data []byte) *resource.QuotaResetCredits {
 		value := int(*applicable)
 		out.ApplicableAvailableCount = &value
 	}
-	return out
-}
-
-func codexCreditsFromUsage(data []byte) *resource.QuotaCredits {
-	var root struct {
-		Credits *struct {
-			HasCredits *bool           `json:"has_credits"`
-			Unlimited  *bool           `json:"unlimited"`
-			Balance    json.RawMessage `json:"balance"`
-			Overage    *bool           `json:"overage_limit_reached"`
-		} `json:"credits"`
-	}
-	if json.Unmarshal(data, &root) != nil || root.Credits == nil {
-		return nil
-	}
-	out := &resource.QuotaCredits{}
-	if root.Credits.HasCredits != nil {
-		out.HasCredits = *root.Credits.HasCredits
-	}
-	if root.Credits.Unlimited != nil {
-		out.Unlimited = *root.Credits.Unlimited
-	}
-	if root.Credits.Overage != nil {
-		out.OverageLimitReached = *root.Credits.Overage
-	}
-	out.Balance = creditBalanceText(root.Credits.Balance)
 	return out
 }
 

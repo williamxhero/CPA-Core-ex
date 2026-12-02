@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"time"
 )
 
 type pluginRejectionObserver struct {
@@ -37,25 +36,5 @@ func (m *Manager) observeQuotaExhaustion(ctx context.Context, a *Auth, result Re
 	}
 	if observer := m.quotaExhaustion.Load(); observer != nil {
 		observer.observe(ctx, a, result)
-	}
-}
-
-type upstreamBalanceExhaustionHolder struct {
-	observe func(*Auth, time.Time)
-}
-
-// SetUpstreamBalanceExhaustionObserver installs the synchronous, policy-free
-// authority for explicit upstream balance denials.
-func (m *Manager) SetUpstreamBalanceExhaustionObserver(observe func(*Auth, time.Time)) {
-	if observe == nil {
-		m.upstreamBalanceExhaustion.Store(nil)
-		return
-	}
-	m.upstreamBalanceExhaustion.Store(&upstreamBalanceExhaustionHolder{observe: observe})
-}
-
-func (m *Manager) observeUpstreamBalanceExhaustion(a *Auth, observedAt time.Time) {
-	if observer := m.upstreamBalanceExhaustion.Load(); a != nil && observer != nil {
-		observer.observe(a, observedAt)
 	}
 }

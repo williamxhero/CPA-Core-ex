@@ -316,11 +316,7 @@ func (m *Manager) scheduledCandidates(ctx context.Context, providers []string, m
 		if selectorExcludesZeroWeight(selector) && authWeight(a) <= 0 {
 			c.reasons = append(c.reasons, "zero_weight")
 		}
-		if authority == nil {
-			if a.Attributes[AttributeLegacyFundingHold] == "true" {
-				c.reasons = appendSchedulingReason(c.reasons, "inference_admission_blocked")
-			}
-		} else {
+		if authority != nil {
 			var err error
 			if authority.inspect != nil && (persistent || wantsSchedulingDecision(ctx)) {
 				var evidence *resource.QuotaGateEvidence

@@ -407,11 +407,7 @@ func (c *Catalog) reconcileLocked() error {
 		}
 		snapshot.Version.Revision = state.Revision
 	}
-	gatesChanged, err := c.materializeLegacyFundingGuards(&state, snapshot, files, rows)
-	if err != nil {
-		return err
-	}
-	if state.SourceSeal != c.state.SourceSeal || recordsChanged || gatesChanged {
+	if state.SourceSeal != c.state.SourceSeal || recordsChanged {
 		if err = c.publish(&state, files, rows, values); err != nil {
 			return err
 		}

@@ -143,7 +143,7 @@ func (c *Catalog) ObserveQuotaExhaustion(b resource.Binding, authIndex, sourceVe
 	for i := range c.quotaAutoStops {
 		entry := c.quotaAutoStops[i]
 		p := entry.Policy
-		if !p.Enabled || !c.quotaPolicyMatchesLocked(p, b) {
+		if !p.Enabled || IsCoreAdmissionGateOwner(p.Owner) || !c.quotaPolicyMatchesLocked(p, b) {
 			continue
 		}
 		// Persist the failure fence before the gate. An interrupted publication
