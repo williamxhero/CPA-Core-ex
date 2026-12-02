@@ -310,8 +310,18 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	if errWrite := h.writeAuthFileBytes(dst, data, auth); errWrite != nil {
 		return fmt.Errorf("failed to write file: %w", errWrite)
 	}
-	if err := h.upsertAuthRecord(ctx, auth); err != nil {
+	upsertCtx := ctx
+	isCodex := coreauth.IsCodexAuthRecord(auth)
+	if isCodex {
+		// The upload already wrote this file in place. Saving the freshly built,
+		// not-yet-bound runtime record could replace it outside catalog ownership.
+		upsertCtx = coreauth.WithSkipPersist(ctx)
+	}
+	if err := h.upsertAuthRecord(upsertCtx, auth); err != nil {
 		return err
+	}
+	if isCodex {
+		h.persistUploadedAuthFile(ctx, dst)
 	}
 	if h.postAuthPersistHook != nil {
 		if errHook := h.postAuthPersistHook(ctx, auth); errHook != nil {
@@ -1008,16 +1018,18 @@ func (h *Handler) reconcileV8UploadedAuths(ctx context.Context, dst string, auth
 			h.removeAuthAndUnregister(skipPersistCtx, existing.ID)
 		}
 	}
-	if store := h.tokenStoreWithBaseDir(); store != nil {
-		if persister, ok := store.(interface {
-			PersistAuthFiles(context.Context, string, ...string) error
-		}); ok {
-			if errPersist := persister.PersistAuthFiles(ctx, fmt.Sprintf("Upload auth %s", filepath.Base(dst)), dst); errPersist != nil {
-				log.WithError(errPersist).Warnf("failed to persist uploaded auth file %s to backing store", filepath.Base(dst))
-			}
+	h.persistUploadedAuthFile(ctx, dst)
+	return nil
+}
+
+func (h *Handler) persistUploadedAuthFile(ctx context.Context, dst string) {
+	if persister, ok := h.tokenStoreWithBaseDir().(interface {
+		PersistAuthFiles(context.Context, string, ...string) error
+	}); ok {
+		if errPersist := persister.PersistAuthFiles(ctx, fmt.Sprintf("Upload auth %s", filepath.Base(dst)), dst); errPersist != nil {
+			log.WithError(errPersist).Warnf("failed to persist uploaded auth file %s to backing store", filepath.Base(dst))
 		}
 	}
-	return nil
 }
 
 func (h *Handler) reconcileRemovedV8SourceAuths(ctx context.Context, targetPath, resolvedTargetPath, fallbackID string) {
