@@ -15,6 +15,74 @@ import (
 	"testing"
 )
 
+func TestNewUtlsHTTPClientChatGPTReplaySafety(t *testing.T) {
+	const endpoint = "https://chatgpt.com/backend-api/codex/responses"
+	const payload = `{"prompt":"synthetic"}`
+	for _, tc := range []struct {
+		name string
+		body func() io.Reader
+		mode string
+	}{
+		{"replayable", func() io.Reader { return strings.NewReader(payload) }, "replay"},
+		{"one-shot", func() io.Reader { return &oneShotBody{Reader: strings.NewReader(payload)} }, "unreplayable"},
+		{"received-response", func() io.Reader { return strings.NewReader(payload) }, "response"},
+		{"caller-canceled", func() io.Reader { return strings.NewReader(payload) }, "canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// The injected network boundary stands in for both transports. This
+			// observes HTTP client replay, not the fingerprints or their order.
+			transport := utlsClientRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				attempts++
+				defer req.Body.Close()
+				got, err := io.ReadAll(req.Body)
+				if err != nil || string(got) != payload {
+					t.Errorf("attempt %d body = %q, err = %v; want %q", attempts, got, err, payload)
+				}
+				if attempts == 1 {
+					switch tc.mode {
+					case "response":
+						return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody, Request: req}, nil
+					case "canceled":
+						cancel()
+					}
+					return nil, io.ErrUnexpectedEOF
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+			})
+			ctx = context.WithValue(ctx, "cliproxy.roundtripper", transport)
+			client := NewUtlsHTTPClient(ctx, nil, nil, 0)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, tc.body())
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if resp != nil {
+				defer resp.Body.Close()
+			}
+			switch tc.mode {
+			case "replay":
+				if err != nil || resp == nil || resp.StatusCode != http.StatusOK || attempts != 2 {
+					t.Fatalf("response=%v error=%v attempts=%d; want 200 after two attempts", resp, err, attempts)
+				}
+			case "response":
+				if err != nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable || attempts != 1 {
+					t.Fatalf("response=%v error=%v attempts=%d; want original 503 and no replay", resp, err, attempts)
+				}
+			case "unreplayable", "canceled":
+				if err == nil || resp != nil || attempts != 1 {
+					t.Fatalf("response=%v error=%v attempts=%d; want primary failure and no replay", resp, err, attempts)
+				}
+				if tc.mode == "unreplayable" && !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("one-shot request error = %v, want original EOF", err)
+				}
+			}
+		})
+	}
+}
+
 func TestUtlsChatGPTFallbackReplaysBodyAfterTransientTransportFailure(t *testing.T) {
 	var primaryCalls atomic.Int32
 	var fallbackCalls atomic.Int32

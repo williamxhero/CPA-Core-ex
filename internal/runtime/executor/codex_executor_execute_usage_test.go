@@ -156,6 +156,76 @@ func TestCodexExecutorExecuteRecordsFinalizedPayloadOverrideReasoningEffort(t *t
 	}
 }
 
+func TestCodexExecutorExecuteRecordsRequestEffortNotResponseEffort(t *testing.T) {
+	const model = "gpt-5.6-luna"
+	for _, tc := range []struct {
+		name, requestEffort, override, wantWire, wantUsage string
+		filterEffort                                       bool
+	}{
+		{name: "omitted", wantUsage: "auto"},
+		{name: "explicit-none-filtered-from-wire", requestEffort: "none", filterEffort: true, wantUsage: "none"},
+		{name: "explicit-high", requestEffort: "high", wantWire: "high", wantUsage: "high"},
+		{name: "finalized-override", requestEffort: "low", override: "high", wantWire: "high", wantUsage: "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			if tc.override != "" {
+				cfg.Payload.Override = []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: model, Protocol: "codex"}},
+					Params: map[string]any{"reasoning.effort": tc.override},
+				}}
+			}
+			if tc.filterEffort {
+				cfg.Payload.Filter = []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{Name: model, Protocol: "codex"}},
+					Params: []string{"reasoning.effort"},
+				}}
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read upstream request: %v", err)
+				}
+				effort := ojson.GetBytes(body, "reasoning.effort")
+				if effort.String() != tc.wantWire || effort.Exists() != (tc.wantWire != "") {
+					t.Errorf("upstream request reasoning.effort = %q (present: %t), want %q", effort.String(), effort.Exists(), tc.wantWire)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_effort","object":"response","status":"completed","model":"gpt-5.6-luna","reasoning":{"effort":"medium"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}`+"\n\n")
+			}))
+			t.Cleanup(server.Close)
+
+			alias := t.Name()
+			capture := &codexResponseModelUsageCapture{alias: alias, records: make(chan coreusage.Record, 1)}
+			coreusage.RegisterNamedPlugin(alias, capture)
+			t.Cleanup(func() { coreusage.RegisterNamedPlugin(alias, codexResponseModelNoopUsagePlugin{}) })
+
+			payload := ojson.NewDocString(`{"model":"gpt-5.6-luna","input":"hello"}`)
+			if tc.requestEffort != "" {
+				if err := payload.Set("reasoning.effort", tc.requestEffort); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := coreusage.WithRequestedModelAlias(t.Context(), alias)
+			// The SDK carries request effort into the executor even if the target payload omits it.
+			ctx = coreusage.WithReasoningEffort(ctx, tc.requestEffort)
+			resp, err := NewCodexExecutor(cfg).Execute(ctx, codexOAuthTestAuth(server.URL), cliproxyexecutor.Request{
+				Model: model, Payload: payload.Bytes(),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse})
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if got := ojson.GetBytes(resp.Payload, "reasoning.effort").String(); got != "medium" {
+				t.Fatalf("response reasoning.effort = %q, want the conflicting upstream value medium", got)
+			}
+			record := capture.await(t)
+			if record.Failed || record.Detail.TotalTokens != 30 || record.ReasoningEffort != tc.wantUsage {
+				t.Fatalf("usage record: failed=%t totalTokens=%d reasoningEffort=%q, want successful usage of 30 tokens with %q effort", record.Failed, record.Detail.TotalTokens, record.ReasoningEffort, tc.wantUsage)
+			}
+		})
+	}
+}
+
 func TestCodexExecutorExecuteStreamRecordsFinalizedPayloadOverrideReasoningEffort(t *testing.T) {
 	cfg := &config.Config{
 		Payload: config.PayloadConfig{

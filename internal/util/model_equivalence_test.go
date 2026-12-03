@@ -46,6 +46,25 @@ func TestResolveRegisteredModelMaps1017ToFlash(t *testing.T) {
 	}
 }
 
+func TestResolveRegisteredModelPrefersExactDeepSeekRegistration(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(t.Name()+"/flash", "opencode-go", []*registry.ModelInfo{{ID: "deepseek-v4.1-flash"}})
+	reg.RegisterClient(t.Name()+"/1017", "qwen", []*registry.ModelInfo{{ID: "deepseek-v4.1-flash-1017"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(t.Name() + "/flash")
+		reg.UnregisterClient(t.Name() + "/1017")
+	})
+	for _, tc := range []struct{ model, provider string }{
+		{"deepseek-v4.1-flash", "opencode-go"},
+		{"deepseek-v4.1-flash-1017", "qwen"},
+	} {
+		got, providers := ResolveRegisteredModel(tc.model)
+		if got != tc.model || !reflect.DeepEqual(providers, []string{tc.provider}) {
+			t.Errorf("ResolveRegisteredModel(%q) = (%q, %v), want exact registration (%q, [%s])", tc.model, got, providers, tc.model, tc.provider)
+		}
+	}
+}
+
 func TestResolveRegisteredModelMapsFlashTo1017(t *testing.T) {
 	reg := registry.GetGlobalRegistry()
 	clientID := "test-deepseek-equiv-qwen"

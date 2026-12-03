@@ -28,13 +28,13 @@
       "id": "CORE-03",
       "title": "Current-binding inference admission",
       "priority": "P1",
-      "contract": "Current credential bindings govern administrative inference gates and route eligibility. Gate decisions fence unknown ownership under active external authority, do not invent route coverage, and do not let stale lifecycle rows block independent current bindings.",
-      "surface": ["POST /v8/management/inference-gates/operations", "POST /v8/management/inference-gates/providers/eligibility", "inference dispatch"],
-      "files": ["internal/api/server_management_v8.go", "internal/api/handlers/management/inference_gate.go", "internal/api/handlers/management/provider_inference_gate.go", "internal/resourcecatalog/gate.go", "internal/resourcecatalog/provider_gate.go"],
-      "tests": ["./internal/api::TestInferenceGateActualNativeHTTPAndSSE", "./internal/api::TestInferenceGateEligibilityNeverInventsRouteCoverage", "./internal/api::TestInferenceGateOrphanAStillAllowsIndependentBReconciliation"],
+      "contract": "Current source and whole-provider bindings govern administrative inference gates and route eligibility. Eligibility does not invent route coverage; an active external pause fences requests with no current source attribution without blocking independent current bindings.",
+      "surface": ["POST /v8/management/inference-gates/operations", "POST /v8/management/inference-gates/eligibility", "POST /v8/management/inference-gates/providers/eligibility", "POST /v1/responses", "Catalog.AdmitInference"],
+      "files": ["internal/api/server_management_v8.go", "internal/api/handlers/management/inference_gate.go", "internal/api/handlers/management/provider_inference_gate.go", "internal/api/handlers/management/resources.go", "internal/resourcecatalog/gate.go", "internal/resourcecatalog/provider_gate.go", "internal/resourcecatalog/codex_quota_gate.go"],
+      "tests": ["./internal/api::TestInferenceGateActualNativeHTTPAndSSE", "./internal/api::TestInferenceGateEligibilityNeverInventsRouteCoverage", "./internal/api::TestProviderGateEligibilityUsesWholeCurrentProvider", "./internal/api::TestProviderGateSafeAuthorityAndAdminBoundary", "./internal/resourcecatalog::TestAdmitInferenceFencesUnknownAttributionDuringExternalPause", "./internal/api::TestInferenceGateOrphanAStillAllowsIndependentBReconciliation"],
       "forbid": [],
       "guard": {},
-      "notes": "Does not include the member key-match or paid funding APIs removed by 86abf841d."
+      "notes": "Source eligibility and provider eligibility are distinct routes. The provider checks reject partial or forged groups and do not infer coverage without working routes. At the exported admission boundary, absent and stale bindings are accepted before an external pause and after its clear, rejected while it is active; an independent current binding stays admitted. This is not an end-to-end unattributed HTTP dispatch test. Native quota evidence alone does not extend the unknown-attribution fence. Member key-match and paid funding APIs removed by 86abf841d are out of scope."
     },
     {
       "id": "CORE-04",
@@ -113,12 +113,12 @@
       "title": "Safe ChatGPT/Codex TLS fallback",
       "priority": "P1",
       "contract": "ChatGPT/Codex uses Chrome uTLS first and allows one standard TLS fallback after an eligible transport failure. An already received response, cancellation, or an unreplayable body must not cause fallback.",
-      "surface": ["ChatGPT/Codex outbound HTTP transport"],
+      "surface": ["ChatGPT/Codex outbound HTTP via NewUtlsHTTPClient"],
       "files": ["internal/runtime/executor/helps/utls_client.go"],
-      "tests": ["./internal/runtime/executor/helps::TestUtlsChatGPTFallbackReplaysBodyAfterTransientTransportFailure", "./internal/runtime/executor/helps::TestUtlsChatGPTFallbackDoesNotReplayWithoutBodyFactory", "./internal/runtime/executor/helps::TestUtlsChatGPTFallbackSkipsResponseAndCancellation"],
+      "tests": ["./internal/runtime/executor/helps::TestNewUtlsHTTPClientChatGPTReplaySafety"],
       "forbid": [],
       "guard": {},
-      "notes": "Host decision: #104 and the original stocktake describe the reverse order. NewUtlsHTTPClient wires chromeRT as primary and standard as fallback in ae6e2676, 86abf841d and 73acb8796. This is a source-contract discrepancy, not a new v8.1.0 behavior change; do not reverse it in this ticket."
+      "notes": "#104's wording (retry with uTLS on TLS failure) conflicts with delivered history. At ae6e26763b55^ (68f2337c20ce), ChatGPT HTTPS called Chrome uTLS directly, without a second ChatGPT transport. ae6e26763b55 wraps that same primary and adds one fallback to the standard Go transport via the same proxy/direct route. bf2399d5354e retains that order; the persistent pilot additionally requires a proven pre-HTTP primary failure. Proposed #104 wording: ChatGPT/Codex HTTPS uses Chrome uTLS first and may retry once with standard TLS after an eligible transport failure, without replaying an unreplayable request. The public client test injects one synthetic transport for both attempts; it verifies exact body replay and no replay for a one-shot body, an HTTP response, or cancellation, not TLS fingerprint/order. Private wrapper cases are supplemental, not order evidence."
     },
     {
       "id": "CORE-11",
@@ -148,37 +148,37 @@
       "id": "CORE-13",
       "title": "Reasoning effort in usage records",
       "priority": "P1",
-      "contract": "Usage records use auto when reasoning effort was not specified and retain none or a concrete request effort when the outbound payload omits it. Response metadata does not supply the request effort.",
-      "surface": ["Inference request metadata", "usage.Record.ReasoningEffort"],
-      "files": ["sdk/api/handlers/handlers.go", "sdk/cliproxy/usage/manager.go", "internal/runtime/executor/helps/usage_helpers.go"],
-      "tests": ["./internal/runtime/executor/helps::TestUsageReporterSetTranslatedReasoningEffortDefaultsToAuto", "./internal/runtime/executor/helps::TestUsageReporterSetTranslatedReasoningEffortPreservesRequestedEffortWhenTargetOmitsIt", "./internal/runtime/executor::TestCodexExecutorExecuteRecordsFinalizedPayloadOverrideReasoningEffort"],
+      "contract": "Usage records use the finalized outbound reasoning effort when present, otherwise the requested effort (including none), otherwise auto. Conflicting upstream response metadata does not change it.",
+      "surface": ["Inference request metadata", "CodexExecutor.Execute", "published usage.Record.ReasoningEffort"],
+      "files": ["sdk/api/handlers/handlers.go", "sdk/cliproxy/usage/manager.go", "internal/runtime/executor/codex_executor_execute.go", "internal/runtime/executor/helps/usage_helpers.go"],
+      "tests": ["./internal/runtime/executor::TestCodexExecutorExecuteRecordsRequestEffortNotResponseEffort"],
       "forbid": [],
       "guard": {},
-      "notes": "The finalized outbound request can supply effective effort (including configuration overrides); that is not an upstream response override. The same precedence is already present in bd31ffef and 86abf841d."
+      "notes": "The Codex Responses fixture visibly returns medium in each case, while the published usage event reports literal auto, explicit none retained when the target field is filtered out, explicit high, or the finalized high override. A configured outbound value is not an upstream response override. Proposed #104 clarification: record auto when neither the request nor the finalized outbound payload supplies an effort; the upstream response never sets it. This is not a claim about omissions on paths that supply a concrete outbound default."
     },
     {
       "id": "CORE-14",
       "title": "Hidden preamble recovery and DeepSeek equivalence",
       "priority": "P1",
-      "contract": "A hidden reasoning preamble does not commit the response, allowing safe retry. Registered DeepSeek Flash equivalents resolve to the same route and request identity.",
-      "surface": ["POST /v1/responses", "model resolution and request details"],
+      "contract": "A hidden reasoning preamble does not commit the response, allowing safe retry. DeepSeek Flash model lookup prefers the exact registration and may resolve to the registered peer when the requested ID is not registered.",
+      "surface": ["POST /v1/responses", "ResolveRegisteredModel"],
       "files": ["internal/util/responses_bootstrap.go", "internal/util/model_equivalence.go", "sdk/api/handlers/handlers_routing.go", "sdk/cliproxy/auth/conductor_stream.go"],
-      "tests": ["./sdk/api/handlers/openai::TestResponsesIncompletePreambleRetriesInsideCPA", "./sdk/api/handlers/openai::TestResponsesIncompletePreambleRetriesWithoutReplay", "./internal/util::TestResolveRegisteredModelMaps1017ToFlash", "./internal/util::TestResolveRegisteredModelMapsFlashTo1017"],
+      "tests": ["./sdk/api/handlers/openai::TestResponsesIncompletePreambleRetriesInsideCPA", "./sdk/api/handlers/openai::TestResponsesIncompletePreambleRetriesWithoutReplay", "./internal/util::TestResolveRegisteredModelMaps1017ToFlash", "./internal/util::TestResolveRegisteredModelMapsFlashTo1017", "./internal/util::TestResolveRegisteredModelPrefersExactDeepSeekRegistration"],
       "forbid": [],
       "guard": {},
-      "notes": "The route-resolution cases cover both registered names; they do not assert identical prices in Keeper."
+      "notes": "Unresolved #104 conflict: the issue calls for identical routing and billing identity. The delivered lookup (eab6f173a) is peer fallback in either direction; when both IDs are registered, each can select its own provider and resolved ID. The original requested alias can also remain distinct in usage. The tests do not establish a common wire request identity, credential, billing identity, or Keeper price. Proposed #104 wording: DeepSeek Flash and Flash-1017 fall back to one another for route lookup when the requested registration is absent; exact registrations take precedence. Confirm that wording or specify the intended cross-provider billing identity separately; do not treat it as satisfied."
     },
     {
       "id": "CORE-15",
       "title": "Offline-verifiable local Windows deployment rollback",
       "priority": "P0",
-      "contract": "Local Windows Core replacement backs up the old binary, replaces it, restarts the stack and requires readiness. A failure after replacement restores the verified old binary and restarts the old stack. Core supports embedded model catalogs for local startup.",
-      "surface": ["Hub ops/deploy-local-cpa-core.ps1", "GET /management.html", "Core --config and --local-model"],
-      "files": ["hub:ops/deploy-local-cpa-core.ps1", "hub:ops/tests/DeployLocalCpaCore.Tests.ps1", "cmd/server/main.go", "internal/api/server_routes.go", "internal/api/server_management.go", "internal/registry/catalog_sources.go", "internal/registry/model_updater.go", "internal/registry/models/models.json", "internal/registry/models/codex_client_models.json", "internal/registry/models/devin_models.json", ".github/scripts/refresh-model-catalogs.sh"],
-      "tests": ["hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:restores the old binary and restarts in order when replacement readiness fails", "./internal/registry::TestEmbeddedCodexClientModelsCatalogIsValid"],
+      "contract": "Local Windows Core replacement backs up the old binary, replaces it, restarts the stack and requires readiness. A failure after replacement restores the verified old binary and restarts the old stack.",
+      "surface": ["Hub ops/deploy-local-cpa-core.ps1", "GET /management.html (Core readiness)"],
+      "files": ["hub:ops/deploy-local-cpa-core.ps1", "hub:ops/tests/DeployLocalCpaCore.Tests.ps1", "cmd/server/main.go", "internal/api/server_routes.go", "internal/api/server_management.go", "sdk/cliproxy/service_lifecycle.go", "internal/registry/catalog_sources.go"],
+      "tests": ["hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:restores the old binary and restarts in order when replacement readiness fails"],
       "forbid": ["(?m)^[ \\t]*startModelCatalogUpdaters\\(localModel,[ \\t]*cfg\\.Home\\.Enabled\\)[ \\t]*\\r?\\n[ \\t]*cmd\\.StartServiceWithPluginHost\\("],
       "guard": {},
-      "notes": "Hub owns backup, sequencing, readiness and rollback; run ops/tests/run-tests.ps1 -Path ops/tests/DeployLocalCpaCore.Tests.ps1 in paired Hub commit 2af219abfb223ebcadfae27b8f2a1dcedd1cbff2 or a successor with that test. The Core-only forbid detects the v8.0.10 startup call pair that bypasses the current config/lifecycle-driven catalog policy (including explicit catalog overrides). Offline fixture does not contact Windows services or a real management panel; the pinned Core serves /management.html only when enabled and the panel asset is available."
+      "notes": "Hub owns backup, sequencing, readiness and rollback; run ops/tests/run-tests.ps1 -Path ops/tests/DeployLocalCpaCore.Tests.ps1 in integrated Hub c2fb20eba3134722f5ecf5a4e961c4dfb2887760 (which contains 2af219abfb223ebcadfae27b8f2a1dcedd1cbff2) or a successor with that test. The synthetic readiness failure and verified rollback do not contact real services or the panel. Core serves /management.html only when enabled and the asset is available. L1 requires a P0 forbid but scans only Core, not Hub: the retained v8.0.10 startup call-pair pattern guards against bypassing the config/lifecycle-driven model catalog policy, not a rollback regression in Hub. No mapped public startup --local-model policy test or live readiness claim. A rollback-specific static forbid would need an explicitly scoped Hub scan and a known prior rollback-losing form; the Pester node is the rollback behavior assertion, not a revert-proof receipt."
     },
     {
       "id": "CORE-16",
