@@ -1,5 +1,7 @@
 package util
 
+// fork-requirement: CORE-14
+
 import (
 	"reflect"
 	"testing"

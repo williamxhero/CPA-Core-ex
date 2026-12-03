@@ -1,5 +1,7 @@
 package responses
 
+// fork-requirement: CORE-09
+
 import (
 	"context"
 	"encoding/json"

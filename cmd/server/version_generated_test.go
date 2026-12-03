@@ -1,14 +1,31 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 )
 
-// The fork ships {source}+{ex}. Forgetting to re-run
-// ops/update-ex-versions.ps1 after a source merge must fail here instead of
-// leaking a stale or hand-edited identity.
+// fork-requirement: CORE-01
+func TestGeneratedVersionMatchesFile(t *testing.T) {
+	data, errRead := os.ReadFile(filepath.Join("..", "..", "VERSION"))
+	if errRead != nil {
+		t.Fatal(errRead)
+	}
+	want := strings.TrimSpace(string(data))
+	if generatedVersion != want {
+		t.Errorf("generatedVersion = %q, VERSION = %q; run ops/update-versions.ps1", generatedVersion, want)
+	}
+	if buildinfo.Version != want {
+		t.Errorf("ordinary build identity = %q, VERSION = %q", buildinfo.Version, want)
+	}
+}
+
+// The fork ships {source}+{ex}, not an upstream-only version.
 func TestGeneratedVersionShape(t *testing.T) {
 	parts := strings.Split(generatedVersion, "+")
 	if len(parts) != 2 {

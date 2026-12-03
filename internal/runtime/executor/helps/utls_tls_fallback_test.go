@@ -1,5 +1,7 @@
 package helps
 
+// fork-requirement: CORE-10
+
 import (
 	"context"
 	"crypto/x509"

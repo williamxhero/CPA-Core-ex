@@ -1,5 +1,7 @@
 package registry
 
+// fork-requirement: CORE-15
+
 import (
 	"context"
 	"net/http"

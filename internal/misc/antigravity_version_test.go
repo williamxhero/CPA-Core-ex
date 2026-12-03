@@ -1,5 +1,7 @@
 package misc
 
+// fork-requirement: CORE-11
+
 import (
 	"context"
 	"fmt"

@@ -1,5 +1,7 @@
 package helps
 
+// fork-requirement: CORE-13
+
 import (
 	"bufio"
 	"bytes"

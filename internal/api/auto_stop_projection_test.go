@@ -1,5 +1,7 @@
 package api
 
+// fork-requirement: CORE-05
+
 import (
 	"fmt"
 	"os"
