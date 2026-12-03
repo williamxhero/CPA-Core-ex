@@ -30,6 +30,14 @@ func nativeStoreGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func assertGitTreeBlobMode(t *testing.T, dir, ref, path, wantMode string) {
+	t.Helper()
+	entry := nativeStoreGit(t, dir, "ls-tree", ref, "--", path)
+	if !strings.HasPrefix(entry, wantMode+" blob ") {
+		t.Fatalf("%s:%s tree entry = %q, want mode %s and type blob", ref, path, entry, wantMode)
+	}
+}
+
 func gitWorkspacePair(t *testing.T) (string, *GitTokenStore, *GitTokenStore) {
 	t.Helper()
 	root := t.TempDir()
@@ -143,15 +151,22 @@ func TestGitPushLeaseIsPinnedBeforeIndependentFetch(t *testing.T) {
 func TestGitFastForwardPreservesModesLinksAndUnrelatedEdits(t *testing.T) {
 	remote, a, b := gitWorkspacePair(t)
 	adir, bdir := a.repoDirSnapshot(), b.repoDirSnapshot()
-	writeSeedTestFile(t, filepath.Join(bdir, "script"), "#!/bin/sh\n")
-	if errMode := os.Chmod(filepath.Join(bdir, "script"), 0o755); errMode != nil {
-		t.Fatal(errMode)
+	const script, regular = "#!/bin/sh\n", "read me\n"
+	writeSeedTestFile(t, filepath.Join(bdir, "script"), script)
+	if runtime.GOOS != "windows" {
+		if errMode := os.Chmod(filepath.Join(bdir, "script"), 0o755); errMode != nil {
+			t.Fatal(errMode)
+		}
 	}
 	if errLink := os.Symlink("script", filepath.Join(bdir, "shortcut")); errLink != nil {
 		t.Skipf("symlinks unavailable: %v", errLink)
 	}
-	writeSeedTestFile(t, filepath.Join(bdir, "regular"), "read me\n")
-	nativeStoreGit(t, bdir, "add", "script", "shortcut", "regular")
+	writeSeedTestFile(t, filepath.Join(bdir, "regular"), regular)
+	nativeStoreGit(t, bdir, "-c", "core.symlinks=true", "add", "script", "shortcut", "regular")
+	if runtime.GOOS == "windows" {
+		// Windows cannot stage the executable bit from the worktree.
+		nativeStoreGit(t, bdir, "update-index", "--chmod=+x", "script")
+	}
 	nativeStoreGit(t, bdir, "commit", "-m", "Add modes")
 	nativeStoreGit(t, bdir, "push", "origin", "master")
 	writeSeedTestFile(t, filepath.Join(adir, "branch.txt"), "staged locally\n")
@@ -160,17 +175,39 @@ func TestGitFastForwardPreservesModesLinksAndUnrelatedEdits(t *testing.T) {
 	if errSync := a.EnsureRepository(); errSync != nil {
 		t.Fatal(errSync)
 	}
-	for name, executable := range map[string]bool{"script": true, "regular": false} {
-		info, errStat := os.Lstat(filepath.Join(adir, name))
-		if errStat != nil || !info.Mode().IsRegular() || (info.Mode().Perm()&0o111 != 0) != executable {
-			t.Fatalf("%s: %v, %v", name, info, errStat)
+	for _, file := range []struct{ name, mode, contents string }{
+		{"script", "100755", script},
+		{"regular", "100644", regular},
+	} {
+		path := filepath.Join(adir, file.name)
+		info, errStat := os.Lstat(path)
+		if errStat != nil || !info.Mode().IsRegular() {
+			t.Fatalf("%s must be a regular file: %v, %v", file.name, info, errStat)
 		}
+		if runtime.GOOS == "windows" {
+			assertGitTreeBlobMode(t, adir, "HEAD", file.name, file.mode)
+			assertRemoteFileContents(t, adir, "master", file.name, file.contents)
+			if entry := nativeStoreGit(t, adir, "ls-files", "--stage", "--", file.name); !strings.HasPrefix(entry, file.mode+" ") {
+				t.Fatalf("%s index entry = %q, want mode %s", file.name, entry, file.mode)
+			}
+		} else if (info.Mode().Perm()&0o111 != 0) != (file.mode == "100755") {
+			t.Fatalf("%s has wrong worktree mode: %v", file.name, info.Mode())
+		}
+		assertLocalFileContents(t, path, file.contents)
 	}
 	if target, errLink := os.Readlink(filepath.Join(adir, "shortcut")); errLink != nil || target != "script" {
 		t.Fatalf("shortcut = %q, %v", target, errLink)
 	}
-	if status := nativeStoreGit(t, adir, "status", "--porcelain"); status != "MM branch.txt" {
+	statusArgs := []string{"status", "--porcelain"}
+	if runtime.GOOS == "windows" {
+		// The index/tree mode was checked above; Windows worktree modes cannot represent it.
+		statusArgs = append([]string{"-c", "core.filemode=false"}, statusArgs...)
+	}
+	if status := nativeStoreGit(t, adir, statusArgs...); status != "MM branch.txt" {
 		t.Fatalf("status = %q", status)
+	}
+	if staged := nativeStoreGit(t, adir, "show", ":branch.txt"); staged != "staged locally" {
+		t.Fatalf("staged contents = %q", staged)
 	}
 	assertLocalFileContents(t, filepath.Join(adir, "branch.txt"), "unstaged locally\n")
 	assertRemoteFileContents(t, remote, "master", "branch.txt", "base\n")
@@ -427,7 +464,7 @@ func TestGitRejectsConfigLinksInWorktreeAndOriginalTree(t *testing.T) {
 					t.Skipf("symlinks unavailable: %v", errLink)
 				}
 				if where == "tree" {
-					nativeStoreGit(t, dir, "add", path)
+					nativeStoreGit(t, dir, "-c", "core.symlinks=true", "add", path)
 					nativeStoreGit(t, dir, "commit", "-m", "Commit config symlink")
 					nativeStoreGit(t, dir, "push", "origin", "master")
 				}
@@ -438,10 +475,13 @@ func TestGitRejectsConfigLinksInWorktreeAndOriginalTree(t *testing.T) {
 					t.Fatal("PersistPreparedConfig accepted a config symlink")
 				}
 				assertLocalFileContents(t, outsideFile, original)
+				if where == "tree" {
+					assertGitTreeBlobMode(t, remote, "master", path, "120000")
+					// Git stores Windows symlink targets in slash form in the blob.
+					assertRemoteFileContents(t, remote, "master", path, filepath.ToSlash(target))
+				}
 				if where == "local" || path == "config" {
 					assertRemoteTreePath(t, remote, "master", gitConfigPath, false)
-				} else {
-					assertRemoteFileContents(t, remote, "master", gitConfigPath, target)
 				}
 			})
 		}

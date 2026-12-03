@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -413,10 +414,19 @@ func TestResponsesHandlerRejectsStreamClosedBeforeFirstPayload(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
-	if recorder.Code == http.StatusOK {
-		t.Fatalf("empty upstream stream returned HTTP 200: %q", recorder.Body.String())
+	if recorder.Code < 500 || recorder.Code >= 600 {
+		t.Fatalf("empty upstream stream did not return a 5xx error: status=%d body=%q", recorder.Code, recorder.Body.String())
 	}
-	if !strings.Contains(recorder.Body.String(), "closed before first payload") {
+	if recorder.Flushed || strings.HasPrefix(recorder.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("empty upstream stream committed SSE: headers=%v body=%q", recorder.Header(), recorder.Body.String())
+	}
+	var response struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil ||
+		!strings.Contains(response.Error.Message, "upstream stream") || !strings.Contains(response.Error.Message, "before first payload") {
 		t.Fatalf("empty upstream stream error is unclear: status=%d body=%q", recorder.Code, recorder.Body.String())
 	}
 }
