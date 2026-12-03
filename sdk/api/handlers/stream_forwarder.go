@@ -156,7 +156,10 @@ func (h *BaseAPIHandler) ExecuteStreamWithPreFTKeepAlive(
 	keepAliveC <-chan time.Time,
 	writeKeepAlive func() bool,
 ) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage, bool) {
-	waitOnlyKeepAlive := keepAliveC == nil && alt == "" && writeKeepAlive != nil && h != nil && h.HasSchedulerContinuity()
+	// Native persistent recovery and plugin scheduler continuity both notify
+	// the observer. Install it before routing; only an actual wait starts a
+	// ticker and can commit SSE headers.
+	waitOnlyKeepAlive := keepAliveC == nil && alt == "" && writeKeepAlive != nil && h != nil
 	if keepAliveC == nil && !waitOnlyKeepAlive {
 		dataChan, upstreamHeaders, errChan := h.ExecuteStreamWithAuthManager(cliCtx, handlerType, modelName, rawJSON, alt)
 		return dataChan, upstreamHeaders, errChan, true
