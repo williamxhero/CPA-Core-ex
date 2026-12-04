@@ -103,6 +103,8 @@ api-keys:
 	}
 	policy := fmt.Sprintf(`
 routing:
+  retry:
+    provider-transient-retries: 0
   provider-scheduling:
     mode: enforce
     resources:

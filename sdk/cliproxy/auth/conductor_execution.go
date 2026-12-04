@@ -308,6 +308,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx, opts = m.setupRequestBudget(ctx, req, opts)
+	ctx = m.withFrozenProviderRetries(ctx)
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
@@ -525,6 +526,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	ctx = m.withFrozenProviderRetries(ctx)
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -1171,11 +1173,25 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	var lastErr error
 	var upstreamErr error
 	var routeReservation *routeReservation
+	gate := m.newProviderRetrySweep(ctx)
+	var retryModel string
 	defer func() { routeReservation.release() }()
 	for {
 		routeReservation.release()
 		routeReservation = nil
-		if roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) {
+		if !gate.consumeBypass() && roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) {
+			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+				return cliproxyexecutor.Response{}, errRearm
+			} else if again {
+				continue
+			}
+			if lastErr != nil {
+				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
+			}
+			return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
+		}
+		pickProviders := gate.Narrow(providers)
+		if len(pickProviders) == 0 {
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
 			}
@@ -1188,12 +1204,21 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixedForInference(ctx, providers, routeModel, pickOpts, tried)
+		if pin := gate.pinnedAuth(); pin != "" {
+			pickOpts = pinProviderRetryAuth(pickOpts, pin)
+		}
+		auth, executor, provider, errPick := m.pickNextMixedForInference(ctx, pickProviders, routeModel, pickOpts, tried)
 		if errPick == nil {
 			routeReservation = takeRouteReservation(pickOpts)
 			updateInFlightScopeProvider(ctx, provider)
+			gate.clearPin()
 		}
 		if errPick != nil {
+			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+				return cliproxyexecutor.Response{}, errRearm
+			} else if again {
+				continue
+			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -1335,7 +1360,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(action, okAction, &result)
-				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
+				neutralResult := isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error)
+				if neutralResult {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
 					m.MarkResult(execCtx, result)
@@ -1344,6 +1370,13 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				if !budgetCanRepeat(execCtx) {
 					return cliproxyexecutor.Response{}, preferredExecutionAttemptError(errExec, upstreamErr)
+				}
+				if !neutralResult {
+					retryModel = resultModel
+					if gate.Observe(provider, auth.ID, errExec) {
+						authErr = errExec
+						break
+					}
 				}
 				if okAction {
 					if isRequestScopedStop(action, okAction) {
@@ -1420,11 +1453,25 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	var lastErr error
 	var upstreamErr error
 	var routeReservation *routeReservation
+	gate := m.newProviderRetrySweep(ctx)
+	var retryModel string
 	defer func() { routeReservation.release() }()
 	for {
 		routeReservation.release()
 		routeReservation = nil
-		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
+		if !gate.consumeBypass() && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
+			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+				return cliproxyexecutor.Response{}, errRearm
+			} else if again {
+				continue
+			}
+			if lastErr != nil {
+				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
+			}
+			return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
+		}
+		pickProviders := gate.Narrow(providers)
+		if len(pickProviders) == 0 {
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
 			}
@@ -1437,12 +1484,21 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixedForInference(ctx, providers, routeModel, pickOpts, tried)
+		if pin := gate.pinnedAuth(); pin != "" {
+			pickOpts = pinProviderRetryAuth(pickOpts, pin)
+		}
+		auth, executor, provider, errPick := m.pickNextMixedForInference(ctx, pickProviders, routeModel, pickOpts, tried)
 		if errPick == nil {
 			routeReservation = takeRouteReservation(pickOpts)
 			updateInFlightScopeProvider(ctx, provider)
+			gate.clearPin()
 		}
 		if errPick != nil {
+			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+				return cliproxyexecutor.Response{}, errRearm
+			} else if again {
+				continue
+			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -1574,7 +1630,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				// explicit 501 / unsupported-capability error. Record the failure
 				// for hooks and metrics without suspending a model that remains
 				// usable through the messages endpoint.
-				if isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
+				neutralResult := isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown)
+				if neutralResult {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
 					if isCredentialScopedError(errExec) {
@@ -1583,6 +1640,13 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					m.MarkResult(execCtx, result)
 					errExec = annotateTrustedRetryAfterByHint(errExec)
 					syncPreferredUpstreamError(&upstreamErr, errExec)
+				}
+				if !neutralResult {
+					retryModel = resultModel
+					if gate.Observe(provider, auth.ID, errExec) {
+						authErr = errExec
+						break
+					}
 				}
 				if okAction {
 					if isRequestScopedStop(action, okAction) {

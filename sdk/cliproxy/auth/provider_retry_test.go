@@ -1,0 +1,640 @@
+package auth
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+type providerRetryLog struct {
+	mu    sync.Mutex
+	order []string
+}
+
+func (l *providerRetryLog) add(id string) {
+	l.mu.Lock()
+	l.order = append(l.order, id)
+	l.mu.Unlock()
+}
+
+func (l *providerRetryLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.order))
+	copy(out, l.order)
+	return out
+}
+
+// providerRetryScriptExecutor records credential order. A positive remaining
+// failure count returns 502; onCall, when set, decides the error instead.
+type providerRetryScriptExecutor struct {
+	provider string
+	log      *providerRetryLog
+
+	mu            sync.Mutex
+	failRemaining map[string]int
+	calls         map[string]int
+	onCall        func(authID string, call int) error
+}
+
+func (e *providerRetryScriptExecutor) Identifier() string { return e.provider }
+
+func (e *providerRetryScriptExecutor) Execute(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return e.next(auth)
+}
+
+func (e *providerRetryScriptExecutor) ExecuteStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, &Error{HTTPStatus: 500, Message: "not used"}
+}
+
+func (e *providerRetryScriptExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, error) {
+	return auth, nil
+}
+
+func (e *providerRetryScriptExecutor) CountTokens(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return e.next(auth)
+}
+
+func (e *providerRetryScriptExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func (e *providerRetryScriptExecutor) next(auth *Auth) (cliproxyexecutor.Response, error) {
+	e.mu.Lock()
+	if e.calls == nil {
+		e.calls = make(map[string]int)
+	}
+	e.calls[auth.ID]++
+	call := e.calls[auth.ID]
+	onCall := e.onCall
+	remaining := e.failRemaining[auth.ID]
+	if remaining > 0 {
+		e.failRemaining[auth.ID]--
+	}
+	e.mu.Unlock()
+	if e.log != nil {
+		e.log.add(auth.ID)
+	}
+	if onCall != nil {
+		if err := onCall(auth.ID, call); err != nil {
+			return cliproxyexecutor.Response{}, err
+		}
+		return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+	}
+	if remaining > 0 {
+		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
+	}
+	return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+}
+
+func disableTransientCooldown(t *testing.T) {
+	t.Helper()
+	prev := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(-1)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prev) })
+}
+
+func setTransientCooldownSeconds(t *testing.T, seconds int) {
+	t.Helper()
+	prev := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(seconds)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prev) })
+}
+
+func registerProviderRetryAuth(t *testing.T, manager *Manager, auth *Auth, model string) {
+	t.Helper()
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register %s: %v", auth.ID, err)
+	}
+}
+
+func requireCallOrder(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("calls = %v, want %v", got, want)
+		}
+	}
+}
+
+func repeatIDs(id string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = id
+	}
+	return out
+}
+
+func newProviderRetryManager(n, upstreamLimit, maxCredentials int, maxInterval time.Duration) *Manager {
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetConfig(&internalconfig.Config{ProviderTransientRetries: n})
+	manager.SetUpstreamErrorRetryLimit(upstreamLimit)
+	manager.SetRetryConfig(0, maxInterval, maxCredentials)
+	return manager
+}
+
+func TestExecuteProviderRetry_N2Limit0_SucceedsOnThirdCallWithoutNextProvider(t *testing.T) {
+	const model = "provider-retry-n2-early-success"
+	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	disableTransientCooldown(t)
+
+	providerA := "provider-retry-a"
+	providerB := "provider-retry-b"
+	authA := &Auth{ID: "auth-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	authB := &Auth{ID: "auth-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	for _, auth := range []*Auth{authA, authB} {
+		registerProviderRetryAuth(t, manager, auth, model)
+	}
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, failRemaining: map[string]int{authA.ID: 2}})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log, failRemaining: map[string]int{}})
+
+	resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if got := string(resp.Payload); got != authA.ID {
+		t.Fatalf("payload = %q, want %q", got, authA.ID)
+	}
+	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID, authA.ID})
+}
+
+func TestProviderRetryExampleTable(t *testing.T) {
+	type entry struct {
+		name string
+		call func(*Manager, context.Context, []string, cliproxyexecutor.Request) (cliproxyexecutor.Response, error)
+	}
+	entries := []entry{
+		{name: "execute", call: func(m *Manager, ctx context.Context, providers []string, req cliproxyexecutor.Request) (cliproxyexecutor.Response, error) {
+			return m.Execute(ctx, providers, req, cliproxyexecutor.Options{})
+		}},
+		{name: "count", call: func(m *Manager, ctx context.Context, providers []string, req cliproxyexecutor.Request) (cliproxyexecutor.Response, error) {
+			return m.ExecuteCount(ctx, providers, req, cliproxyexecutor.Options{})
+		}},
+	}
+	cases := []struct {
+		name    string
+		n       int
+		limit   int
+		single  bool
+		failA   int
+		failB   int
+		sweeps  int
+		perA    int
+		perB    int
+		wantErr bool
+		parsed  bool
+	}{
+		{name: "n0-limit0", n: 0, limit: 0, failA: 5, failB: 5, sweeps: 1, perA: 1, perB: 1, wantErr: true},
+		{name: "n2-limit0", n: 2, limit: 0, failA: 9, failB: 9, sweeps: 1, perA: 3, perB: 3, wantErr: true},
+		{name: "n2-limit1", n: 2, limit: 1, failA: 9, failB: 9, sweeps: 2, perA: 3, perB: 3, wantErr: true},
+		{name: "n0-limit1", n: 0, limit: 1, failA: 9, failB: 9, sweeps: 2, perA: 1, perB: 1, wantErr: true},
+		{name: "single-n2-limit0", n: 2, limit: 0, single: true, failA: 9, sweeps: 1, perA: 3, wantErr: true},
+		{name: "default-n6-limit0", limit: 0, failA: 20, failB: 20, sweeps: 1, perA: 7, perB: 7, wantErr: true, parsed: true},
+	}
+	for _, entry := range entries {
+		t.Run(entry.name, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					disableTransientCooldown(t)
+					model := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+					var manager *Manager
+					if tc.parsed {
+						cfg, err := internalconfig.ParseConfigBytes([]byte("port: 8317\n"))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if cfg.ProviderTransientRetries != 6 {
+							t.Fatalf("parsed default = %d, want 6", cfg.ProviderTransientRetries)
+						}
+						manager = NewManager(nil, &FillFirstSelector{}, nil)
+						manager.SetConfig(cfg)
+						manager.SetUpstreamErrorRetryLimit(tc.limit)
+						manager.SetRetryConfig(0, time.Hour, 0)
+					} else {
+						manager = newProviderRetryManager(tc.n, tc.limit, 0, time.Hour)
+					}
+					providerA := model + "-a"
+					providerB := model + "-b"
+					authA := &Auth{ID: model + "-auth-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+					authB := &Auth{ID: model + "-auth-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+					registerProviderRetryAuth(t, manager, authA, model)
+					log := &providerRetryLog{}
+					manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, failRemaining: map[string]int{authA.ID: tc.failA}})
+					providers := []string{providerA}
+					if !tc.single {
+						registerProviderRetryAuth(t, manager, authB, model)
+						manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log, failRemaining: map[string]int{authB.ID: tc.failB}})
+						providers = append(providers, providerB)
+					}
+					_, err := entry.call(manager, context.Background(), providers, cliproxyexecutor.Request{Model: model})
+					if tc.wantErr && err == nil {
+						t.Fatal("expected terminal error")
+					}
+					if !tc.wantErr && err != nil {
+						t.Fatal(err)
+					}
+					var want []string
+					for sweep := 0; sweep < tc.sweeps; sweep++ {
+						want = append(want, repeatIDs(authA.ID, tc.perA)...)
+						if !tc.single {
+							want = append(want, repeatIDs(authB.ID, tc.perB)...)
+						}
+					}
+					requireCallOrder(t, log.snapshot(), want)
+				})
+			}
+		})
+	}
+}
+
+func TestExecuteProviderRetry_SameCredentialWaitsCooldownOrRetryAfter(t *testing.T) {
+	cases := []struct {
+		name     string
+		cooldown int
+		hint     time.Duration
+		maxWait  time.Duration
+		wantWait []time.Duration
+		wantB    bool
+	}{
+		{name: "configured-cooldown", cooldown: 5, maxWait: time.Hour, wantWait: []time.Duration{5 * time.Second}},
+		{name: "default-minute-when-unset", cooldown: 0, maxWait: time.Hour, wantWait: []time.Duration{time.Minute}},
+		{name: "retry-after-overrides-cooldown", cooldown: 5, hint: 2 * time.Second, maxWait: time.Hour, wantWait: []time.Duration{2 * time.Second}},
+		{name: "retry-after-equal-to-ceiling-waits", cooldown: 5, hint: 3 * time.Second, maxWait: 3 * time.Second, wantWait: []time.Duration{3 * time.Second}},
+		{name: "retry-after-above-ceiling-switches", cooldown: 5, hint: 10 * time.Second, maxWait: 3 * time.Second, wantB: true},
+		{name: "cooling-disabled-does-not-wait", cooldown: -1, maxWait: time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setTransientCooldownSeconds(t, tc.cooldown)
+			clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
+			model := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+			manager := newProviderRetryManager(1, 0, 0, tc.maxWait)
+			manager.SetContinuityClockForTest(clock)
+			providerA := model + "-a"
+			providerB := model + "-b"
+			authA := &Auth{ID: model + "-auth-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+			authB := &Auth{ID: model + "-auth-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+			registerProviderRetryAuth(t, manager, authA, model)
+			registerProviderRetryAuth(t, manager, authB, model)
+			log := &providerRetryLog{}
+			fail := func(string, int) error {
+				if tc.hint > 0 {
+					return &retryAfterStatusError{status: http.StatusBadGateway, message: "bad gateway", retryAfter: tc.hint}
+				}
+				return &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
+			}
+			var callsA int
+			manager.RegisterExecutor(&providerRetryScriptExecutor{
+				provider: providerA,
+				log:      log,
+				onCall: func(id string, call int) error {
+					callsA = call
+					if tc.wantB || call == 1 {
+						return fail(id, call)
+					}
+					return nil
+				},
+			})
+			manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+			resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if tc.wantB {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(resp.Payload) != authB.ID {
+					t.Fatalf("payload = %q, want %s", resp.Payload, authB.ID)
+				}
+				requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID})
+				for _, wait := range clock.waits() {
+					if wait >= tc.hint {
+						t.Fatalf("waited %s for Retry-After %s above %s", wait, tc.hint, tc.maxWait)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Execute() error = %v after %d calls %v", err, callsA, log.snapshot())
+			}
+			if string(resp.Payload) != authA.ID {
+				t.Fatalf("payload = %q, want %s", resp.Payload, authA.ID)
+			}
+			requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID})
+			got := clock.waits()
+			if len(got) != len(tc.wantWait) {
+				t.Fatalf("waits = %v, want %v", got, tc.wantWait)
+			}
+			for i := range tc.wantWait {
+				if got[i] != tc.wantWait[i] {
+					t.Fatalf("waits = %v, want %v", got, tc.wantWait)
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteProviderRetry_DifferentCredentialDoesNotWait(t *testing.T) {
+	setTransientCooldownSeconds(t, 30)
+	clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
+	model := "provider-retry-different-credential"
+	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	manager.SetContinuityClockForTest(clock)
+	provider := "provider-retry-siblings"
+	high := &Auth{ID: "sibling-high", Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	low := &Auth{ID: "sibling-low", Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, high, model)
+	registerProviderRetryAuth(t, manager, low, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{
+		provider:      provider,
+		log:           log,
+		failRemaining: map[string]int{high.ID: 1},
+	})
+	resp, err := manager.Execute(context.Background(), []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(resp.Payload) != low.ID {
+		t.Fatalf("payload = %q, want %s", resp.Payload, low.ID)
+	}
+	requireCallOrder(t, log.snapshot(), []string{high.ID, low.ID})
+	if waits := clock.waits(); len(waits) != 0 {
+		t.Fatalf("waits = %v, want none", waits)
+	}
+}
+
+func TestExecuteProviderRetry_NonTransientDoesNotConsume(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		wantB  bool
+		status int
+	}{
+		{name: "429", err: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "slow down"}, wantB: true},
+		{name: "quota", err: &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"code":"insufficient_quota","message":"no credits"}}`}, wantB: true},
+		{name: "401", err: &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}, wantB: true},
+		{name: "402", err: &Error{HTTPStatus: http.StatusPaymentRequired, Message: "payment required"}, wantB: true},
+		{name: "403", err: &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"}, wantB: true},
+		{name: "400-invalid", err: &Error{HTTPStatus: http.StatusBadRequest, Message: "bad input"}, status: http.StatusBadRequest},
+		{name: "scheduler-reject", err: wrapSchedulerRejectError(&Error{HTTPStatus: http.StatusBadGateway, Message: "rejected"}), wantB: true},
+		{name: "admission", err: &cliproxyexecutor.InferenceAdmissionError{}, wantB: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			disableTransientCooldown(t)
+			model := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+			manager := newProviderRetryManager(5, 0, 0, time.Hour)
+			providerA := model + "-a"
+			providerB := model + "-b"
+			authA := &Auth{ID: model + "-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+			authB := &Auth{ID: model + "-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+			registerProviderRetryAuth(t, manager, authA, model)
+			registerProviderRetryAuth(t, manager, authB, model)
+			log := &providerRetryLog{}
+			manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, onCall: func(string, int) error { return tc.err }})
+			manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+			resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			got := log.snapshot()
+			if !tc.wantB {
+				if err == nil || statusCodeFromError(err) != tc.status {
+					t.Fatalf("error = %v, want status %d", err, tc.status)
+				}
+				requireCallOrder(t, got, []string{authA.ID})
+				return
+			}
+			if err != nil {
+				t.Fatalf("Execute() error = %v, calls %v", err, got)
+			}
+			if string(resp.Payload) != authB.ID {
+				t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authB.ID, got)
+			}
+			requireCallOrder(t, got, []string{authA.ID, authB.ID})
+		})
+	}
+}
+
+func TestExecuteProviderRetry_CancelAndDisabledDoNotRetry(t *testing.T) {
+	t.Run("cancel", func(t *testing.T) {
+		disableTransientCooldown(t)
+		model := "provider-retry-cancel"
+		manager := newProviderRetryManager(5, 0, 0, time.Hour)
+		providerA := model + "-a"
+		providerB := model + "-b"
+		authA := &Auth{ID: model + "-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+		authB := &Auth{ID: model + "-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+		registerProviderRetryAuth(t, manager, authA, model)
+		registerProviderRetryAuth(t, manager, authB, model)
+		log := &providerRetryLog{}
+		ctx, cancel := context.WithCancel(context.Background())
+		manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, onCall: func(string, int) error {
+			cancel()
+			return &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
+		}})
+		manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+		_, err := manager.Execute(ctx, []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+		if err == nil {
+			t.Fatal("expected cancel")
+		}
+		requireCallOrder(t, log.snapshot(), []string{authA.ID})
+	})
+	t.Run("disabled", func(t *testing.T) {
+		disableTransientCooldown(t)
+		model := "provider-retry-disabled"
+		manager := newProviderRetryManager(5, 0, 0, time.Hour)
+		providerA := model + "-a"
+		providerB := model + "-b"
+		authA := &Auth{ID: model + "-a", Provider: providerA, Status: StatusDisabled, Disabled: true, Attributes: map[string]string{"priority": "100"}}
+		authB := &Auth{ID: model + "-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+		registerProviderRetryAuth(t, manager, authA, model)
+		registerProviderRetryAuth(t, manager, authB, model)
+		log := &providerRetryLog{}
+		manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, onCall: func(string, int) error {
+			return &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
+		}})
+		manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+		resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(resp.Payload) != authB.ID {
+			t.Fatalf("payload = %q, want %s", resp.Payload, authB.ID)
+		}
+		requireCallOrder(t, log.snapshot(), []string{authB.ID})
+	})
+}
+
+func TestExecuteProviderRetry_MaxCredentialsCountsDistinctOnly(t *testing.T) {
+	disableTransientCooldown(t)
+	model := "provider-retry-distinct-credentials"
+	manager := newProviderRetryManager(2, 0, 1, time.Hour)
+	provider := "provider-retry-distinct"
+	high := &Auth{ID: "distinct-high", Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	low := &Auth{ID: "distinct-low", Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, high, model)
+	registerProviderRetryAuth(t, manager, low, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: provider, log: log, failRemaining: map[string]int{high.ID: 9, low.ID: 9}})
+	_, err := manager.Execute(context.Background(), []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err == nil {
+		t.Fatal("expected terminal error")
+	}
+	requireCallOrder(t, log.snapshot(), repeatIDs(high.ID, 3))
+}
+
+func TestExecuteProviderRetry_RebindOnNeverStaysOnProvider(t *testing.T) {
+	disableTransientCooldown(t)
+	model := "provider-retry-rebind-never"
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{ProviderTransientRetries: 2})
+	manager.SetUpstreamErrorRetryLimit(0)
+	manager.SetRetryConfig(0, time.Hour, 0)
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+		TTL:      time.Hour,
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(affinity.Stop)
+	manager.SetSelector(affinity)
+	providerA := "provider-retry-rebind-a"
+	providerB := "provider-retry-rebind-b"
+	authA := &Auth{ID: "rebind-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	authB := &Auth{ID: "rebind-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, authA, model)
+	registerProviderRetryAuth(t, manager, authB, model)
+	log := &providerRetryLog{}
+	var armed bool
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, onCall: func(string, int) error {
+		if armed {
+			return &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
+		}
+		return nil
+	}})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+	opts := cliproxyexecutor.Options{Headers: http.Header{"Session-Id": []string{"rebind-never-session"}}}
+	resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, opts)
+	if err != nil || string(resp.Payload) != authA.ID {
+		t.Fatalf("bind = %q err=%v", resp.Payload, err)
+	}
+	armed = true
+	log.order = nil
+	_, err = manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, opts)
+	if err == nil {
+		t.Fatal("expected terminal error")
+	}
+	requireCallOrder(t, log.snapshot(), repeatIDs(authA.ID, 3))
+}
+
+func TestExecuteProviderRetry_InFlightKeepsStartingCount(t *testing.T) {
+	disableTransientCooldown(t)
+	model := "provider-retry-inflight"
+	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	providerA := "provider-retry-inflight-a"
+	providerB := "provider-retry-inflight-b"
+	authA := &Auth{ID: "inflight-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	authB := &Auth{ID: "inflight-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, authA, model)
+	registerProviderRetryAuth(t, manager, authB, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, onCall: func(_ string, call int) error {
+		if call == 1 {
+			manager.SetConfig(&internalconfig.Config{ProviderTransientRetries: 0})
+		}
+		if call < 3 {
+			return &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
+		}
+		return nil
+	}})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+	resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(resp.Payload) != authA.ID {
+		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authA.ID, log.snapshot())
+	}
+	requireCallOrder(t, log.snapshot(), repeatIDs(authA.ID, 3))
+	if got := manager.ProviderTransientRetries(); got != 0 {
+		t.Fatalf("later reader = %d, want 0", got)
+	}
+}
+
+func TestExecuteProviderRetry_EnforceMatchesLegacySweep(t *testing.T) {
+	disableTransientCooldown(t)
+	model := "provider-retry-enforce"
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	cfg := &internalconfig.Config{ProviderTransientRetries: 2}
+	cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingEnforce
+	manager.SetConfig(cfg)
+	manager.SetUpstreamErrorRetryLimit(0)
+	manager.SetRetryConfig(0, time.Hour, 0)
+	providerA := "provider-retry-enforce-a"
+	providerB := "provider-retry-enforce-b"
+	authA := &Auth{ID: "enforce-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	authB := &Auth{ID: "enforce-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, authA, model)
+	registerProviderRetryAuth(t, manager, authB, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, failRemaining: map[string]int{authA.ID: 2}})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+	resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatalf("Execute() error = %v calls %v", err, log.snapshot())
+	}
+	if string(resp.Payload) != authA.ID {
+		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authA.ID, log.snapshot())
+	}
+	requireCallOrder(t, log.snapshot(), repeatIDs(authA.ID, 3))
+}
+
+func TestExecuteProviderRetry_RequestRetryStillAddsSweepsWhenNIsZero(t *testing.T) {
+	disableTransientCooldown(t)
+	model := "provider-retry-request-retry"
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetConfig(&internalconfig.Config{ProviderTransientRetries: 0})
+	manager.SetRetryConfig(1, time.Hour, 0)
+	provider := "provider-retry-request-retry"
+	authA := &Auth{ID: "request-retry-a", Provider: provider, Status: StatusActive}
+	registerProviderRetryAuth(t, manager, authA, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: provider, log: log, failRemaining: map[string]int{authA.ID: 9}})
+	_, err := manager.Execute(context.Background(), []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err == nil {
+		t.Fatal("expected terminal error")
+	}
+	requireCallOrder(t, log.snapshot(), repeatIDs(authA.ID, 2))
+}
+
+type recordingContinuityClock struct {
+	base *fakeContinuityClock
+	mu   sync.Mutex
+	seen []time.Duration
+}
+
+func (c *recordingContinuityClock) Now() time.Time { return c.base.Now() }
+
+func (c *recordingContinuityClock) Wait(ctx context.Context, d time.Duration) error {
+	c.mu.Lock()
+	c.seen = append(c.seen, d)
+	c.mu.Unlock()
+	return c.base.Wait(ctx, d)
+}
+
+func (c *recordingContinuityClock) waits() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]time.Duration, len(c.seen))
+	copy(out, c.seen)
+	return out
+}
