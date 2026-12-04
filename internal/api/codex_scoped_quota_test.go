@@ -21,6 +21,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -340,6 +341,10 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool, schedu
 		f := newInventoryHarness(t, dir)
 		f.handler.SetQuotaNetwork(quotaNetwork)
 		f.manager.SetConfig(f.server.cfg)
+		if scheduling == "off" {
+			// Like the service builder, install a host even without an active scheduler.
+			f.manager.SetPluginScheduler(pluginhost.New())
+		}
 		f.manager.SetRetryConfig(4, time.Second, 0)
 		if whole && (mode.Load() == 5 || mode.Load() == 16) {
 			f.manager.SetCooldownStateStore(cooldowns)

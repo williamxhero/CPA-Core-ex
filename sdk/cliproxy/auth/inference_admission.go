@@ -125,13 +125,17 @@ func (m *Manager) codexFallbackModelReady(ctx context.Context, a *Auth, model st
 // Prove a ready alternative using the legacy mixed picker's local eligibility
 // and the final inference admission check, without advancing a selector.
 func (m *Manager) legacyCodexFallbackReady(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+	// Match the mixed picker: a host without an active scheduler does not pick routes.
+	if m.hasPluginScheduler() {
+		return false
+	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	providerSet := mixedProviderSet(providers)
 	reg := registry.GetGlobalRegistry()
 	now := time.Now()
 	m.mu.RLock()
 	selector := m.selector
-	if m.pluginScheduler != nil || !codexFallbackSelectorSupported(selector) {
+	if !codexFallbackSelectorSupported(selector) {
 		m.mu.RUnlock()
 		return false
 	}
