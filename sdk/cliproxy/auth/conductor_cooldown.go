@@ -3276,10 +3276,25 @@ func isConnectionLifecycleMessage(message string) bool {
 		return true
 	}
 	// Wrapped transport disconnects (e.g. "read tcp ...: unexpected EOF").
-	if strings.Contains(lower, "unexpected eof") || isHTTP2ClosedConnectionMessage(lower) {
+	// A bare "eof" substring is not enough: plugin executors flatten io.EOF to
+	// text such as `Post "https://example": EOF`, and only that Go/url.Error
+	// colon suffix is the same failure. Unrelated messages that mention EOF
+	// stay on the normal cooldown path.
+	if strings.Contains(lower, "unexpected eof") || wrappedTransportSuffix(lower, "eof") || isHTTP2ClosedConnectionMessage(lower) {
 		return true
 	}
 	return false
+}
+
+// wrappedTransportSuffix reports a Go error-chain suffix such as ": eof".
+// Matching the suffix, not a substring, keeps the plugin text form aligned
+// with errors.Is(err, io.EOF) without reclassifying unrelated EOF wording.
+func wrappedTransportSuffix(lower, token string) bool {
+	token = strings.TrimSpace(token)
+	if lower == "" || token == "" {
+		return false
+	}
+	return strings.HasSuffix(lower, ": "+token)
 }
 
 func isHTTP2ClosedConnectionMessage(lower string) bool {
@@ -3394,6 +3409,9 @@ func isTransientTransportMessage(message string) bool {
 		strings.Contains(lower, "connection aborted"),
 		strings.Contains(lower, "use of closed network connection"),
 		strings.Contains(lower, "unexpected eof"),
+		// Same colon suffix as isConnectionLifecycleMessage: native io.EOF is
+		// both a lifecycle drop and a transient transport error.
+		wrappedTransportSuffix(lower, "eof"),
 		isHTTP2ClosedConnectionMessage(lower):
 		return true
 	default:
