@@ -21,9 +21,9 @@ import (
 // the call was streaming, scheduled, or a token count.
 //
 // Same-credential wait: a positive Retry-After wins. Otherwise the wait is the
-// effective transient cooldown from recoverableFailureRetryAfterWithHint with
-// no hint — configured transient-error-cooldown-seconds, the default minute
-// when that setting is unset, or zero when cooling is disabled. A positive
+// effective transient cooldown from recoverableFailureRetryAfter — configured
+// transient-error-cooldown-seconds, the default minute when that setting is
+// unset, or zero when cooling is disabled. A positive
 // Retry-After that exceeds max-retry-interval (or any positive Retry-After
 // when the ceiling is non-positive) is not waited; the provider is exhausted
 // for the rest of the sweep. Selecting a different credential of the same
@@ -39,10 +39,9 @@ type providerRetryGate struct {
 	released         bool
 	bypassLimit      bool
 	onlyAuthID       string
-	// sweep is the 1-based index of this gate's pass. sweepSet stops a reused
-	// stream gate from adopting a nested replay's round number.
+	// sweep is the 1-based index of this gate's pass. A positive value stops a
+	// reused stream gate from adopting a nested replay's round number.
 	sweep        int
-	sweepSet     bool
 	switchReason string
 	// suppressed keeps today's immediate switch when a stream must not be
 	// replayed (output already committed is handled by the caller).
@@ -108,13 +107,7 @@ func providerRetryGateFromContext(ctx context.Context) *providerRetryGate {
 // streamSameProviderRetryAllowed reports whether a failed stream may stay on
 // its provider. Requests that cannot be replayed keep the immediate switch.
 func streamSameProviderRetryAllowed(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
-	if streamReplayForbidden(opts) {
-		return false
-	}
-	if requestMayRunHostedTools(req.Payload) || requestMayRunHostedTools(opts.OriginalRequest) {
-		return false
-	}
-	return true
+	return !replayUnsafeRequest(req, opts)
 }
 
 // suppressStay disables same-provider locking for this sweep. Counts already
@@ -132,29 +125,19 @@ func (g *providerRetryGate) suppressStay() {
 const providerSwitchRetriesExhausted = "provider_retries_exhausted"
 
 func (g *providerRetryGate) bindSweep(sweep int) {
-	if g == nil || g.sweepSet {
+	if g == nil || g.sweep > 0 {
 		return
 	}
 	if sweep < 1 {
 		sweep = 1
 	}
 	g.sweep = sweep
-	g.sweepSet = true
 }
 
 func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate {
-	if ctx != nil {
-		if frozen, ok := ctx.Value(frozenProviderRetriesKey{}).(frozenProviderRetries); ok {
-			return newProviderRetryGate(frozen.n, frozen.maxRetryInterval)
-		}
-	}
-	n := 0
-	var maxWait time.Duration
-	if m != nil {
-		n = m.ProviderTransientRetries()
-		_, _, maxWait = m.retrySettings()
-	}
-	return newProviderRetryGate(n, maxWait)
+	ctx = m.withFrozenProviderRetries(ctx)
+	frozen, _ := ctx.Value(frozenProviderRetriesKey{}).(frozenProviderRetries)
+	return newProviderRetryGate(frozen.n, frozen.maxRetryInterval)
 }
 
 // Observe records one real upstream failure. Transient failures consume the
@@ -344,7 +327,7 @@ func (m *Manager) transientRetryCooldown(auth *Auth) time.Duration {
 	if m != nil {
 		now = m.getContinuityClock().Now()
 	}
-	deadline := recoverableFailureRetryAfterWithHint(now, nil, disable)
+	deadline := recoverableFailureRetryAfter(now, disable)
 	if deadline.IsZero() || !deadline.After(now) {
 		return 0
 	}

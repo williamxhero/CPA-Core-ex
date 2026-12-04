@@ -374,6 +374,12 @@ func streamReplayForbidden(opts cliproxyexecutor.Options) bool {
 	return streamReplayForbiddenPayload(opts)
 }
 
+// replayUnsafeRequest reports a call that must not be repeated. Stream-replay
+// denial is checked before either payload is scanned for hosted tools.
+func replayUnsafeRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	return streamReplayForbidden(opts) || requestMayRunHostedTools(req.Payload) || requestMayRunHostedTools(opts.OriginalRequest)
+}
+
 func streamReplayForbiddenPayload(opts cliproxyexecutor.Options) bool {
 	payload := opts.OriginalRequest
 	if len(payload) == 0 {

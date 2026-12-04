@@ -276,7 +276,7 @@ func (m *Manager) BindPluginInferenceBudget(ctx context.Context, pluginID string
 
 func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity string, req executor.Request, opts executor.Options) context.Context {
 	b := requestBudgetFromContext(ctx)
-	unsafe := streamReplayForbidden(opts) || requestMayRunHostedTools(req.Payload) || requestMayRunHostedTools(opts.OriginalRequest)
+	unsafe := replayUnsafeRequest(req, opts)
 	return executor.WithBusinessAttemptRecorder(ctx, func(sendCtx context.Context) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()

@@ -1147,6 +1147,20 @@ func syncPreferredUpstreamError(upstreamErr *error, errExec error) {
 	*upstreamErr = errExec
 }
 
+// afterCredentialLimit is the shared tail after a credential-limit check.
+// again asks the sweep to pick once more. Callers inspect err before again:
+// a wait failure, the preferred attempt error, or auth_not_found.
+func (m *Manager) afterCredentialLimit(ctx context.Context, gate *providerRetryGate, tried map[string]struct{}, model string, lastErr, upstreamErr error) (again bool, err error) {
+	again, err = m.rearmSameProviderCredential(ctx, gate, tried, model)
+	if err != nil || again {
+		return again, err
+	}
+	if lastErr != nil {
+		return false, preferredExecutionAttemptError(lastErr, upstreamErr)
+	}
+	return false, &Error{Code: "auth_not_found", Message: "no auth available"}
+}
+
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
@@ -1183,15 +1197,11 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		routeReservation.release()
 		routeReservation = nil
 		if !gate.consumeBypass() && roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) {
-			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
-				return cliproxyexecutor.Response{}, errRearm
+			if again, errLimit := m.afterCredentialLimit(ctx, gate, tried, retryModel, lastErr, upstreamErr); errLimit != nil {
+				return cliproxyexecutor.Response{}, errLimit
 			} else if again {
 				continue
 			}
-			if lastErr != nil {
-				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
-			}
-			return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
 		pickProviders := gate.Narrow(providers)
 		if len(pickProviders) == 0 {
@@ -1467,15 +1477,11 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		routeReservation.release()
 		routeReservation = nil
 		if !gate.consumeBypass() && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
-			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
-				return cliproxyexecutor.Response{}, errRearm
+			if again, errLimit := m.afterCredentialLimit(ctx, gate, tried, retryModel, lastErr, upstreamErr); errLimit != nil {
+				return cliproxyexecutor.Response{}, errLimit
 			} else if again {
 				continue
 			}
-			if lastErr != nil {
-				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
-			}
-			return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
 		pickProviders := gate.Narrow(providers)
 		if len(pickProviders) == 0 {
@@ -1780,15 +1786,11 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 			}
 		} else if !gate.consumeBypass() && roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) {
-			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
-				return nil, errRearm
+			if again, errLimit := m.afterCredentialLimit(ctx, gate, tried, retryModel, lastErr, upstreamErr); errLimit != nil {
+				return nil, errLimit
 			} else if again {
 				continue
 			}
-			if lastErr != nil {
-				return nil, preferredExecutionAttemptError(lastErr, upstreamErr)
-			}
-			return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
 		opts.Metadata = cloneRequestMetadata(opts.Metadata)
 		pickOpts := opts

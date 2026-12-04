@@ -399,7 +399,7 @@ func recordPilotRecovery(t *routingTrace, view RoutingPilotRecovery) {
 // counts transient calls. It does not keep a second counter.
 func recordProviderRetryGate(ctx context.Context, gate *providerRetryGate) {
 	t := routingTraceFromContext(ctx)
-	if t == nil || !t.collect || gate == nil || !gate.sweepSet {
+	if t == nil || !t.collect || gate == nil || gate.sweep < 1 {
 		return
 	}
 	totals := make(map[string]int, len(gate.calls))
