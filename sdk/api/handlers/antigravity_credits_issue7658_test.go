@@ -291,6 +291,7 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredDoesN
 	}
 }
 
+// fork-requirement: CORE-11
 func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredContinueRuleRotates(t *testing.T) {
 	const model = "claude-sonnet-4-6-issue7658-handler-ssecont"
 	wantPayload := "data: {\"type\":\"response.completed\"}\n\n"
@@ -362,6 +363,7 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredConti
 	}
 }
 
+// fork-requirement: CORE-11
 func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeRequestScopedStopDoesNotReplay(t *testing.T) {
 	const model = "claude-sonnet-4-6-issue7658-handler-ssestop"
 	executor := &issue7658IncompleteSSEValidationExecutor{
@@ -439,6 +441,7 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeRequestScopedStopDoesNo
 	}
 }
 
+// fork-requirement: CORE-08
 func TestExecuteStreamWithAuthManager_AntigravityCreditsContinueDoesNotStartAnotherRound(t *testing.T) {
 	const model = "claude-sonnet-4-6-issue7658-handler-round"
 	const first, second = "ag-7658-round-1", "ag-7658-round-2"
@@ -509,6 +512,7 @@ func TestExecuteStreamWithAuthManager_AntigravityCreditsContinueDoesNotStartAnot
 	}
 }
 
+// fork-requirement: CORE-08
 func TestExecuteStreamWithAuthManager_AntigravityCreditsContinueDoesNotSpendAnotherBootstrapRetry(t *testing.T) {
 	const model = "claude-sonnet-4-6-issue7658-handler-budget"
 	const first, second = "ag-7658-handler-1", "ag-7658-handler-2"
@@ -593,6 +597,8 @@ func TestExecuteStreamWithAuthManager_AntigravityCreditsContinueDoesNotSpendAnot
 	}
 }
 
+// fork-requirement: CORE-08
+// fork-requirement: CORE-11
 func TestExecuteStreamWithAuthManager_AntigravityCreditsContinueReplayFences(t *testing.T) {
 	const model = "claude-sonnet-4-6-issue7658-handler-fences"
 	const first = "ag-7658-fences-1"
