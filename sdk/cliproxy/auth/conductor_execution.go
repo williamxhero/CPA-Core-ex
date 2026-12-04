@@ -1665,6 +1665,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			startExec := time.Now()
 			var preRefreshExecErr error
 			businessCtx := m.withBusinessInferenceBudget(execCtx, auth, execReq, execOpts, routeModel)
+			businessCtx = m.withCodexQuotaFallback(businessCtx, auth, providers, routeModel, req, pickOpts, tried, len(attempted), maxRetryCredentials)
 			resp, errExec := m.executeGateAttempt(businessCtx, executor, auth, execReq, execOpts)
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -1689,6 +1690,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					businessCtx = m.withBusinessInferenceBudget(execCtx, auth, execReq, execOpts, routeModel)
+					businessCtx = m.withCodexQuotaFallback(businessCtx, auth, providers, routeModel, req, pickOpts, tried, len(attempted), maxRetryCredentials)
 					resp, errExec = m.executeGateAttempt(businessCtx, executor, auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -1717,6 +1719,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, AccessToken: authAccessTokenForRequest(execCtx, auth, execOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
 				result.Error = resultErrorFromError(errExec)
+				if result.Error.Code == ErrorCodeUnconfirmedCodexQuota {
+					recordRequestRefusedAuth(execCtx, auth.ID)
+				}
 				if ra := retryAfterFromError(errExec); ra != nil {
 					result.RetryAfter = ra
 				}
@@ -2544,8 +2549,12 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		if routeReservation != nil && routeReservation.persistentRoute != "" {
 			execCtx = context.WithValue(execCtx, persistentReservationKey{}, routeReservation)
 		}
+		execCtx = m.withCodexQuotaFallback(execCtx, auth, providers, routeModel, execReq, pickOpts, tried, len(attempted), maxRetryCredentials)
 		streamResult, errStream := m.executeStreamWithModelPool(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil)
 		if errStream != nil {
+			if errorCodeFromError(errStream) == ErrorCodeUnconfirmedCodexQuota {
+				recordRequestRefusedAuth(ctx, auth.ID)
+			}
 			noteStreamReplayExcludedAuth(ctx, auth.ID)
 			if isCredentialTerminatedError(errStream) {
 				recordRequestRefusedAuth(ctx, auth.ID)

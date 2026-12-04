@@ -1359,21 +1359,22 @@ func openAICompatStreamDataError(payload []byte, eventName string) (statusErr, b
 }
 
 type statusErr struct {
-	code                int
-	msg                 string
-	cause               error
-	retryAfter          *time.Duration
-	requestScoped       bool
-	credentialScoped    bool
-	streamTruncated     bool
-	transientRateLimit  bool
-	transientTransport  bool
-	persistentQuotaGate bool
-	pilotCodexFailure   cliproxyauth.PilotCodexFailure
-	pilotUpstreamCode   string
-	tosViolation        bool
-	tosAppealURL        string
-	tosAppealURLText    string
+	code                  int
+	msg                   string
+	cause                 error
+	retryAfter            *time.Duration
+	requestScoped         bool
+	credentialScoped      bool
+	streamTruncated       bool
+	transientRateLimit    bool
+	transientTransport    bool
+	persistentQuotaGate   bool
+	unconfirmedCodexQuota bool
+	pilotCodexFailure     cliproxyauth.PilotCodexFailure
+	pilotUpstreamCode     string
+	tosViolation          bool
+	tosAppealURL          string
+	tosAppealURLText      string
 	// diagnostic is a content-free detail for logs only; it never reaches clients.
 	diagnostic string
 }
@@ -1437,6 +1438,9 @@ func (e statusErr) ErrorCode() string {
 	}
 	if e.persistentQuotaGate {
 		return cliproxyauth.ErrorCodePersistentQuotaGate
+	}
+	if e.unconfirmedCodexQuota {
+		return cliproxyauth.ErrorCodeUnconfirmedCodexQuota
 	}
 	if e.transientTransport {
 		return cliproxyauth.ErrorCodeTransientTransport

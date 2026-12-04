@@ -2419,6 +2419,30 @@ func (m *Manager) useSchedulerFastPath() bool {
 	return isBuiltInSelector(m.Selector())
 }
 
+// mixedNeedsLegacySelectionLocked is the mixed fast-path cutoff; model shards
+// cannot represent route aliases or request-dependent credential state.
+func (m *Manager) mixedNeedsLegacySelectionLocked(ctx context.Context, providers map[string]struct{}, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, eligibility authSelectionEligibility) bool {
+	_, hasCodex := providers["codex"]
+	if strings.TrimSpace(model) == "" && !hasCodex {
+		return false
+	}
+	for _, candidate := range m.auths {
+		if isAuthDisabled(candidate) || !eligibility.allows(candidate) {
+			continue
+		}
+		if _, ok := providers[canonicalSchedulingProvider(executorKeyFromAuth(candidate))]; !ok {
+			continue
+		}
+		if _, used := tried[candidate.ID]; used {
+			continue
+		}
+		if m.routeAwareSelectionRequired(candidate, model) || requestAwareCredSelectionRequired(ctx, candidate, opts.Headers) {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldRetrySchedulerPick(err error) bool {
 	if err == nil {
 		return false
@@ -2989,6 +3013,29 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 	return errAvailable == nil && len(available) > 0
 }
 
+func mixedProviderSet(providers []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(providers))
+	for _, provider := range providers {
+		if key := canonicalSchedulingProvider(provider); key != "" {
+			set[key] = struct{}{}
+		}
+	}
+	return set
+}
+
+// mixedCandidateEligibleLocked is the legacy mixed picker's common candidate filter.
+func (m *Manager) mixedCandidateEligibleLocked(a *Auth, providers map[string]struct{}, eligibility authSelectionEligibility, reg *registry.ModelRegistry, model string) bool {
+	if isAuthDisabled(a) || !eligibility.allows(a) {
+		return false
+	}
+	key := canonicalSchedulingProvider(executorKeyFromAuth(a))
+	if _, ok := providers[key]; !ok {
+		return false
+	}
+	_, registered := m.executorLocked(key)
+	return registered && m.authSupportsRouteModel(reg, a, model)
+}
+
 func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
 	if m.HomeEnabled() {
 		clearSchedulerSelectionID(opts.Metadata)
@@ -3002,14 +3049,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 
-	providerSet := make(map[string]struct{}, len(providers))
-	for _, provider := range providers {
-		p := canonicalSchedulingProvider(provider)
-		if p == "" {
-			continue
-		}
-		providerSet[p] = struct{}{}
-	}
+	providerSet := mixedProviderSet(providers)
 	if len(providerSet) == 0 {
 		return nil, nil, "", &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
@@ -3019,14 +3059,6 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	selector := m.selector
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
 	candidates := make([]*Auth, 0, len(m.auths))
-	modelKey := strings.TrimSpace(model)
-	// Always use base model name (without thinking suffix) for auth matching.
-	if modelKey != "" {
-		parsed := thinking.ParseSuffix(modelKey)
-		if parsed.ModelName != "" {
-			modelKey = strings.TrimSpace(parsed.ModelName)
-		}
-	}
 	registryRef := registry.GetGlobalRegistry()
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindOnNever)
@@ -3040,26 +3072,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		affinityCandidates = make([]*Auth, 0, len(m.auths))
 	}
 	for _, candidate := range m.auths {
-		if isAuthDisabled(candidate) {
+		if !m.mixedCandidateEligibleLocked(candidate, providerSet, eligibility, registryRef, model) {
 			continue
 		}
 		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
-			continue
-		}
-		if !eligibility.allows(candidate) {
-			continue
-		}
-		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(candidate))
-		if providerKey == "" {
-			continue
-		}
-		if _, ok := providerSet[providerKey]; !ok {
-			continue
-		}
-		if _, ok := m.executorLocked(providerKey); !ok {
-			continue
-		}
-		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
 		_, used := tried[candidate.ID]
@@ -3240,28 +3256,11 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	for _, providerKey := range eligibleProviders {
 		providerSet[providerKey] = struct{}{}
 	}
-	_, hasCodex := providerSet["codex"]
-	if strings.TrimSpace(model) != "" || hasCodex {
-		m.mu.RLock()
-		for _, candidate := range m.auths {
-			if isAuthDisabled(candidate) {
-				continue
-			}
-			if _, ok := providerSet[canonicalSchedulingProvider(executorKeyFromAuth(candidate))]; !ok {
-				continue
-			}
-			if !eligibility.allows(candidate) {
-				continue
-			}
-			if _, used := tried[candidate.ID]; used {
-				continue
-			}
-			if m.routeAwareSelectionRequired(candidate, model) || requestAwareCredSelectionRequired(ctx, candidate, opts.Headers) {
-				m.mu.RUnlock()
-				return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
-			}
-		}
-		m.mu.RUnlock()
+	m.mu.RLock()
+	legacy := m.mixedNeedsLegacySelectionLocked(ctx, providerSet, model, opts, tried, eligibility)
+	m.mu.RUnlock()
+	if legacy {
+		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 
 	beforeVer := m.syncedVersion.Load()
