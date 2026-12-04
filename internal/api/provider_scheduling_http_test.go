@@ -51,6 +51,11 @@ type schedulingHTTPFixture struct {
 
 func newSchedulingHTTPFixture(t *testing.T, reply func(http.ResponseWriter, *http.Request, string)) *schedulingHTTPFixture {
 	t.Helper()
+	return newSchedulingHTTPFixtureConfigured(t, 0, reply)
+}
+
+func newSchedulingHTTPFixtureConfigured(t *testing.T, providerTransientRetries int, reply func(http.ResponseWriter, *http.Request, string)) *schedulingHTTPFixture {
+	t.Helper()
 	fixture := &schedulingHTTPFixture{ids: map[string]string{}, auths: map[string]*coreauth.Auth{}}
 	trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -104,7 +109,7 @@ api-keys:
 	policy := fmt.Sprintf(`
 routing:
   retry:
-    provider-transient-retries: 0
+    provider-transient-retries: %d
   provider-scheduling:
     mode: enforce
     resources:
@@ -112,7 +117,7 @@ routing:
       %q: {funding: prepaid, max-concurrent: 1}
     caller-funding:
       %q: [subscription]
-`, fixture.ids["A"], fixture.ids["C"], fmt.Sprintf("%x", sha256.Sum256([]byte("scheduling-test\x00limited"))))
+`, providerTransientRetries, fixture.ids["A"], fixture.ids["C"], fmt.Sprintf("%x", sha256.Sum256([]byte("scheduling-test\x00limited"))))
 	enrolled, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

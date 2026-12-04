@@ -39,6 +39,11 @@ type providerRetryGate struct {
 	released         bool
 	bypassLimit      bool
 	onlyAuthID       string
+	// sweep is the 1-based index of this gate's pass. sweepSet stops a reused
+	// stream gate from adopting a nested replay's round number.
+	sweep        int
+	sweepSet     bool
+	switchReason string
 	// suppressed keeps today's immediate switch when a stream must not be
 	// replayed (output already committed is handled by the caller).
 	suppressed bool
@@ -122,6 +127,21 @@ func (g *providerRetryGate) suppressStay() {
 	g.releaseStay()
 }
 
+// providerSwitchRetriesExhausted means this sweep already used 1+n transient
+// calls on the provider. It is not retry_limit, which stops further sweeps.
+const providerSwitchRetriesExhausted = "provider_retries_exhausted"
+
+func (g *providerRetryGate) bindSweep(sweep int) {
+	if g == nil || g.sweepSet {
+		return
+	}
+	if sweep < 1 {
+		sweep = 1
+	}
+	g.sweep = sweep
+	g.sweepSet = true
+}
+
 func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate {
 	if ctx != nil {
 		if frozen, ok := ctx.Value(frozenProviderRetriesKey{}).(frozenProviderRetries); ok {
@@ -176,6 +196,7 @@ func (g *providerRetryGate) noteTransient(provider, authID string, retryAfter *t
 	}
 	g.lastAuth[key] = authID
 	if g.calls[key] >= 1+g.n {
+		g.switchReason = providerSwitchRetriesExhausted
 		g.exhaust(key)
 		return
 	}

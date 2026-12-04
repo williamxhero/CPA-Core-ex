@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -67,27 +68,41 @@ type RoutingPilotRecovery struct {
 	Cadence              *internalconfig.PersistentRetryCadence `json:"cadence,omitempty"`
 }
 
+// RoutingProviderCall is one sanitized provider family inside the current sweep.
+// Family uses the same names as scheduling stage rows. Calls is the gate's
+// count for that family, not a second counter.
+type RoutingProviderCall struct {
+	Family string `json:"family"`
+	Calls  int    `json:"calls"`
+}
+
 type RoutingTrace struct {
-	RequestID           string                `json:"request_id"`
-	Model               string                `json:"model"`
-	Mode                string                `json:"mode"`
-	StartedAt           time.Time             `json:"started_at"`
-	Stages              []SchedulingDecision  `json:"stages"`
-	OmittedStages       int                   `json:"omitted_stages,omitempty"`
-	SendCount           int                   `json:"send_count"`
-	Round               int                   `json:"round"`
-	RoundSends          int                   `json:"round_sends"`
-	WaitMS              int64                 `json:"wait_ms"`
-	OutputCommitted     bool                  `json:"output_committed"`
-	ReplayUnsafe        bool                  `json:"replay_unsafe"`
-	UpstreamCode        string                `json:"upstream_code,omitempty"`
-	UpstreamCategory    string                `json:"upstream_category,omitempty"`
-	UpstreamRetrySource string                `json:"upstream_retry_source,omitempty"`
-	RetryStopReason     string                `json:"retry_stop_reason,omitempty"`
-	RetryPolicy         *RoutingRetryPolicy   `json:"retry_policy,omitempty"`
-	LastRecoveryWait    *RoutingRecoveryWait  `json:"last_recovery_wait,omitempty"`
-	PilotRecovery       *RoutingPilotRecovery `json:"pilot_recovery,omitempty"`
-	Terminal            *RoutingTerminal      `json:"terminal,omitempty"`
+	RequestID           string               `json:"request_id"`
+	Model               string               `json:"model"`
+	Mode                string               `json:"mode"`
+	StartedAt           time.Time            `json:"started_at"`
+	Stages              []SchedulingDecision `json:"stages"`
+	OmittedStages       int                  `json:"omitted_stages,omitempty"`
+	SendCount           int                  `json:"send_count"`
+	Round               int                  `json:"round"`
+	RoundSends          int                  `json:"round_sends"`
+	WaitMS              int64                `json:"wait_ms"`
+	OutputCommitted     bool                 `json:"output_committed"`
+	ReplayUnsafe        bool                 `json:"replay_unsafe"`
+	UpstreamCode        string               `json:"upstream_code,omitempty"`
+	UpstreamCategory    string               `json:"upstream_category,omitempty"`
+	UpstreamRetrySource string               `json:"upstream_retry_source,omitempty"`
+	RetryStopReason     string               `json:"retry_stop_reason,omitempty"`
+	// ProviderTransientRetries is n frozen for this request. Zero is a real
+	// configuration, so the pointer stays set when a sweep has started.
+	ProviderTransientRetries *int                  `json:"provider_transient_retries,omitempty"`
+	Sweep                    *int                  `json:"sweep,omitempty"`
+	ProviderCalls            []RoutingProviderCall `json:"provider_calls,omitempty"`
+	ProviderSwitchReason     string                `json:"provider_switch_reason,omitempty"`
+	RetryPolicy              *RoutingRetryPolicy   `json:"retry_policy,omitempty"`
+	LastRecoveryWait         *RoutingRecoveryWait  `json:"last_recovery_wait,omitempty"`
+	PilotRecovery            *RoutingPilotRecovery `json:"pilot_recovery,omitempty"`
+	Terminal                 *RoutingTerminal      `json:"terminal,omitempty"`
 }
 
 const routingActivePilotEntries = internalconfig.PersistentRetryMaxWaiters * 2
@@ -250,6 +265,15 @@ func (m *Manager) RoutingTrace(id string) (RoutingTrace, bool) {
 	for i := range view.Stages {
 		view.Stages[i].Candidates = cloneSchedulingRows(view.Stages[i].Candidates)
 	}
+	if view.ProviderTransientRetries != nil {
+		n := *view.ProviderTransientRetries
+		view.ProviderTransientRetries = &n
+	}
+	if view.Sweep != nil {
+		sweep := *view.Sweep
+		view.Sweep = &sweep
+	}
+	view.ProviderCalls = append([]RoutingProviderCall(nil), view.ProviderCalls...)
 	if view.RetryPolicy != nil {
 		policy := *view.RetryPolicy
 		view.RetryPolicy = &policy
@@ -369,6 +393,40 @@ func recordPilotRecovery(t *routingTrace, view RoutingPilotRecovery) {
 		policy.Cadence = *view.Cadence
 	}
 	t.mu.Unlock()
+}
+
+// recordProviderRetryGate copies the current sweep from the gate that already
+// counts transient calls. It does not keep a second counter.
+func recordProviderRetryGate(ctx context.Context, gate *providerRetryGate) {
+	t := routingTraceFromContext(ctx)
+	if t == nil || !t.collect || gate == nil || !gate.sweepSet {
+		return
+	}
+	totals := make(map[string]int, len(gate.calls))
+	for provider, count := range gate.calls {
+		family := schedulingTraceFamily(provider)
+		if family == "" || count <= 0 {
+			continue
+		}
+		totals[family] += count
+	}
+	var calls []RoutingProviderCall
+	if len(totals) > 0 {
+		calls = make([]RoutingProviderCall, 0, len(totals))
+		for family, count := range totals {
+			calls = append(calls, RoutingProviderCall{Family: family, Calls: count})
+		}
+		sort.Slice(calls, func(i, j int) bool { return calls[i].Family < calls[j].Family })
+	}
+	n := gate.n
+	sweep := gate.sweep
+	reason := gate.switchReason
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.data.ProviderTransientRetries = &n
+	t.data.Sweep = &sweep
+	t.data.ProviderCalls = calls
+	t.data.ProviderSwitchReason = reason
 }
 
 func updateRoutingAccounting(t *routingTrace, accounting RequestBudgetSnapshot) {

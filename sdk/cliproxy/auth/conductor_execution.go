@@ -1175,6 +1175,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	var upstreamErr error
 	var routeReservation *routeReservation
 	gate := m.newProviderRetrySweep(ctx)
+	gate.bindSweep(retryRound + 1)
+	recordProviderRetryGate(ctx, gate)
 	var retryModel string
 	defer func() { routeReservation.release() }()
 	for {
@@ -1374,7 +1376,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				if !neutralResult {
 					retryModel = resultModel
-					if gate.Observe(provider, auth.ID, errExec) {
+					stopModels := gate.Observe(provider, auth.ID, errExec)
+					recordProviderRetryGate(ctx, gate)
+					if stopModels {
 						authErr = errExec
 						break
 					}
@@ -1455,6 +1459,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	var upstreamErr error
 	var routeReservation *routeReservation
 	gate := m.newProviderRetrySweep(ctx)
+	gate.bindSweep(retryRound + 1)
+	recordProviderRetryGate(ctx, gate)
 	var retryModel string
 	defer func() { routeReservation.release() }()
 	for {
@@ -1644,7 +1650,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				}
 				if !neutralResult {
 					retryModel = resultModel
-					if gate.Observe(provider, auth.ID, errExec) {
+					stopModels := gate.Observe(provider, auth.ID, errExec)
+					recordProviderRetryGate(ctx, gate)
+					if stopModels {
 						authErr = errExec
 						break
 					}
@@ -1750,6 +1758,8 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		gate = m.newProviderRetrySweep(ctx)
 		ctx = withProviderRetryGate(ctx, gate)
 	}
+	gate.bindSweep(retryRound + 1)
+	recordProviderRetryGate(ctx, gate)
 	// Requests that cannot be replayed keep today's immediate provider switch.
 	// Model name and provider do not suppress the shared stay.
 	if !streamSameProviderRetryAllowed(req, opts) {
@@ -2121,6 +2131,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			if !homeMode {
 				retryModel = routeModel
 				gate.Observe(provider, auth.ID, errStream)
+				recordProviderRetryGate(ctx, gate)
 			}
 			if okAction {
 				lastErr = errStream

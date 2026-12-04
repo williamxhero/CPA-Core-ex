@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -145,6 +146,20 @@ func schedulingDiagnosticFamily(a *Auth) string {
 	default:
 		return "other"
 	}
+}
+
+// schedulingTraceFamily maps a gate provider key onto the family name already
+// written on scheduling stage rows. OpenAI-compatible config names stay collapsed
+// so the trace does not keep the raw provider key.
+func schedulingTraceFamily(provider string) string {
+	key := canonicalSchedulingProvider(provider)
+	if key == "" {
+		return ""
+	}
+	if key == "openai-compatibility" || strings.HasPrefix(key, "openai-compatible") {
+		return "openai-compatible"
+	}
+	return schedulingDiagnosticFamily(&Auth{Provider: key})
 }
 
 func (m *Manager) schedulingView(mode, model string, candidates []scheduledCandidate, selected *Auth, bound string) SchedulingDecision {
