@@ -217,7 +217,7 @@ func (e *KimiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
-		err = statusErr{code: httpResp.StatusCode, msg: string(b)}
+		err = upstreamStatusErr(httpResp.StatusCode, string(b), httpResp.Header)
 		return resp, err
 	}
 	data, err := io.ReadAll(httpResp.Body)
@@ -358,7 +358,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("kimi executor: close response body error: %v", errClose)
 		}
-		err = statusErr{code: httpResp.StatusCode, msg: string(b)}
+		err = upstreamStatusErr(httpResp.StatusCode, string(b), httpResp.Header)
 		return nil, err
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
@@ -520,7 +520,7 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
-		err = statusErr{code: httpResp.StatusCode, msg: string(b)}
+		err = upstreamStatusErr(httpResp.StatusCode, string(b), httpResp.Header)
 		return resp, err
 	}
 
@@ -652,7 +652,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
-		err = statusErr{code: httpResp.StatusCode, msg: string(b)}
+		err = upstreamStatusErr(httpResp.StatusCode, string(b), httpResp.Header)
 		return nil, err
 	}
 

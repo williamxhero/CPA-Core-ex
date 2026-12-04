@@ -1587,10 +1587,15 @@ func xaiTerminalFailureStatus(eventData []byte, doc *ojson.Doc) int {
 //     existing OAuth refresh-once-and-retry path runs instead of payment cooldown
 //   - free-tier exhaustion (subscription:free-usage-exhausted) carries a 24h
 //     RetryAfter hint for auth cooldown / account rotation
+//   - transient statuses forward a positive Retry-After header when supplied
 //
-// Generic 429s stay without an explicit retry hint so conductor backoff still applies.
-func xaiStatusErr(code int, body []byte) statusErr {
+// Generic 429s stay without an explicit retry hint so conductor backoff still applies,
+// even when a Retry-After header is present.
+func xaiStatusErr(code int, body []byte, headers ...http.Header) statusErr {
 	err := statusErr{code: code, msg: string(body)}
+	if delay := forwardPositiveTransientRetryAfter(code, optionalHeader(headers)); delay != nil {
+		err.retryAfter = delay
+	}
 	if len(body) == 0 {
 		return err
 	}

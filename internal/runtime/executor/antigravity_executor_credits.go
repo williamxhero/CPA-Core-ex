@@ -406,15 +406,15 @@ func parseAntigravityTOSViolation(body []byte) *antigravityTOSViolation {
 // antigravityHTTPStatusErr is called only with a real inference HTTP response.
 func antigravityHTTPStatusErr(ctx context.Context, resp *http.Response, body []byte) error {
 	if resp.StatusCode != http.StatusTooManyRequests || !cliproxyauth.RequestBudgetEnforced(ctx) || !ojson.ValidBytes(body) {
-		return newAntigravityStatusErr(resp.StatusCode, body)
+		return newAntigravityStatusErr(resp.StatusCode, body, resp.Header)
 	}
 	status := ojson.GetBytesNoCopy(body, "error.status")
 	if status.Type != ojson.String || !strings.EqualFold(strings.TrimSpace(status.String()), "RESOURCE_EXHAUSTED") {
-		return newAntigravityStatusErr(resp.StatusCode, body)
+		return newAntigravityStatusErr(resp.StatusCode, body, resp.Header)
 	}
 	switch reason := strings.ToUpper(decideAntigravity429(body).reason); reason {
 	case "QUOTA_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE", "RATE_LIMIT_EXCEEDED":
-		return newAntigravityStatusErr(resp.StatusCode, body)
+		return newAntigravityStatusErr(resp.StatusCode, body, resp.Header)
 	}
 	now := cliproxyauth.RequestBudgetNow(ctx)
 	retryAt, source := helps.ParseAntigravityRecovery(resp.Header, body, now)
@@ -424,7 +424,10 @@ func antigravityHTTPStatusErr(ctx context.Context, resp *http.Response, body []b
 	}}
 }
 
-func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
+// newAntigravityStatusErr builds the scheduling view of an Antigravity error.
+// HTTP 429 still reads only the body RetryInfo. Other transient statuses
+// forward a positive Retry-After header and do not adopt RetryInfo.
+func newAntigravityStatusErr(statusCode int, body []byte, headers ...http.Header) statusErr {
 	err := statusErr{code: statusCode, msg: string(body)}
 	if statusCode == http.StatusTooManyRequests {
 		if retryAfter, parseErr := helps.ParseRetryDelay(body); parseErr == nil && retryAfter != nil {
@@ -437,6 +440,9 @@ func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
 		}
+	}
+	if delay := forwardPositiveTransientRetryAfter(statusCode, optionalHeader(headers)); delay != nil {
+		err.retryAfter = delay
 	}
 	return err
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"sort"
@@ -3092,6 +3093,7 @@ func newDevinStatusError(code int, headers http.Header, body []byte) statusErr {
 // newDevinStatusErrorForAuth builds the scheduling view of a direct HTTP
 // (non-trailer) upstream failure. Retry-After is parsed on 429 and the shared
 // transient statuses, using the same seconds-or-HTTP-date rules as before.
+// Delta-seconds that do not fit in a duration clamp to the maximum duration.
 // Daily/weekly quota exhaustion stays a 429 concern and, when auth is known,
 // retries at the observed reset.
 func newDevinStatusErrorForAuth(code int, headers http.Header, body []byte, auth *cliproxyauth.Auth) statusErr {
@@ -3099,7 +3101,12 @@ func newDevinStatusErrorForAuth(code int, headers http.Header, body []byte, auth
 	if helps.RetryAfterHeaderApplies(code) && headers != nil {
 		if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
 			if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && seconds >= 0 {
-				delay := time.Duration(seconds) * time.Second
+				var delay time.Duration
+				if seconds > int64(math.MaxInt64)/int64(time.Second) {
+					delay = time.Duration(math.MaxInt64)
+				} else {
+					delay = time.Duration(seconds) * time.Second
+				}
 				err.retryAfter = &delay
 			} else if deadline, errParse := http.ParseTime(raw); errParse == nil {
 				delay := time.Until(deadline)

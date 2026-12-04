@@ -189,7 +189,7 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, wsResp.Status, wsResp.Body); errClear != nil {
 			logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
 		}
-		return resp, statusErr{code: wsResp.Status, msg: string(wsResp.Body)}
+		return resp, upstreamStatusErr(wsResp.Status, string(wsResp.Body), wsResp.Headers)
 	}
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	reporter.ObserveResponseModel(wsResp.Body)
@@ -308,7 +308,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBody.Bytes()); errClear != nil {
 				logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
 			}
-			return nil, statusErr{code: firstEvent.Status, msg: errBody.String()}
+			return nil, upstreamStatusErr(firstEvent.Status, errBody.String(), firstEvent.Headers)
 		}
 		for event := range wsStream {
 			if event.Err != nil {
@@ -335,7 +335,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBody.Bytes()); errClear != nil {
 			logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
 		}
-		return nil, statusErr{code: firstEvent.Status, msg: errBody.String()}
+		return nil, upstreamStatusErr(firstEvent.Status, errBody.String(), firstEvent.Headers)
 	}
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(body.replayScope, body.replayRequestPayload)
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
@@ -534,7 +534,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 					if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, event.Status, event.Payload); errClear != nil {
 						logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
 					}
-					errResponse := statusErr{code: event.Status, msg: string(event.Payload)}
+					errResponse := upstreamStatusErr(event.Status, string(event.Payload), event.Headers)
 					helps.RecordAPIResponseError(ctx, e.cfg, errResponse)
 					reporter.PublishFailure(ctx, errResponse)
 					select {
@@ -689,7 +689,7 @@ func (e *AIStudioExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.A
 		helps.AppendAPIResponseChunk(ctx, e.cfg, resp.Body)
 	}
 	if resp.Status < 200 || resp.Status >= 300 {
-		return cliproxyexecutor.Response{}, statusErr{code: resp.Status, msg: string(resp.Body)}
+		return cliproxyexecutor.Response{}, upstreamStatusErr(resp.Status, string(resp.Body), resp.Headers)
 	}
 	totalTokens := ojson.GetBytesNoCopy(resp.Body, "totalTokens").Int()
 	if totalTokens <= 0 {

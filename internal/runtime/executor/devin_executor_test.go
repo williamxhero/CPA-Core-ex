@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -418,6 +420,21 @@ func TestDevinStatusError_RetryAfter(t *testing.T) {
 	err7 := newDevinStatusError(http.StatusBadGateway, hdrNegative, []byte("bad gateway"))
 	if err7.retryAfter != nil {
 		t.Fatalf("expected nil retry-after for a negative header, got %v", *err7.retryAfter)
+	}
+
+	// 7. Delta-seconds past the duration range clamp; the largest in-range value stays exact.
+	maxSeconds := int64(math.MaxInt64) / int64(time.Second)
+	hdrMax := http.Header{}
+	hdrMax.Set("Retry-After", strconv.FormatInt(maxSeconds, 10))
+	errMax := newDevinStatusError(http.StatusServiceUnavailable, hdrMax, []byte("unavailable"))
+	if errMax.retryAfter == nil || *errMax.retryAfter != time.Duration(maxSeconds)*time.Second {
+		t.Fatalf("expected in-range retry-after %s, got %v", time.Duration(maxSeconds)*time.Second, errMax.retryAfter)
+	}
+	hdrOverflow := http.Header{}
+	hdrOverflow.Set("Retry-After", strconv.FormatInt(maxSeconds+1, 10))
+	errOverflow := newDevinStatusError(http.StatusTooManyRequests, hdrOverflow, []byte("rate limited"))
+	if errOverflow.retryAfter == nil || *errOverflow.retryAfter != time.Duration(math.MaxInt64) {
+		t.Fatalf("expected clamped retry-after, got %v", errOverflow.retryAfter)
 	}
 }
 

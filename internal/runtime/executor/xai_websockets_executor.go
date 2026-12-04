@@ -589,7 +589,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		bodyErr := recordWebsocketDialFailure(ctx, e.cfg, wsReqLog, respHS, errDial)
 		if respHS != nil && respHS.StatusCode > 0 {
 			unlockStreamSession()
-			return nil, xaiStatusErr(respHS.StatusCode, bodyErr)
+			return nil, xaiStatusErr(respHS.StatusCode, bodyErr, respHS.Header)
 		}
 		unlockStreamSession()
 		return nil, errDial
@@ -637,7 +637,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				sess.clearActive(conn, readCh)
 				sess.reqMu.Unlock()
 				if respHSRetry != nil && respHSRetry.StatusCode > 0 {
-					return nil, xaiStatusErr(respHSRetry.StatusCode, bodyErrRetry)
+					return nil, xaiStatusErr(respHSRetry.StatusCode, bodyErrRetry, respHSRetry.Header)
 				}
 				return nil, errDialRetry
 			}

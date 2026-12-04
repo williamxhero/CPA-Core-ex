@@ -200,6 +200,14 @@ func parseGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time.Dur
 	return nil
 }
 
+// ParsePositiveRetryAfterHeader parses one positive Retry-After delay.
+// Zero, negative, past dates, and malformed values return nil. A
+// delta-seconds value that does not fit in a duration clamps to the
+// maximum duration.
+func ParsePositiveRetryAfterHeader(headers http.Header, now time.Time) *time.Duration {
+	return parsePositiveRetryAfterHeader(headers, now)
+}
+
 func parsePositiveRetryAfterHeader(headers http.Header, now time.Time) *time.Duration {
 	if headers == nil {
 		return nil

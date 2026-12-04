@@ -70,8 +70,8 @@ func xaiSpeechModelUnavailableText(text string) bool {
 // the regular xAI error path. Only other 404s, such as an unknown voice id, are flagged as
 // request-scoped. 400/422 stay unwrapped because the auth manager already treats them as
 // request faults while still honoring model-support errors.
-func xaiSpeechStatusErr(code int, body []byte) error {
-	err := xaiStatusErr(code, body)
+func xaiSpeechStatusErr(code int, body []byte, headers ...http.Header) error {
+	err := xaiStatusErr(code, body, headers...)
 	if err.code == http.StatusNotFound && !xaiSpeechModelUnavailable(body) {
 		return xaiSpeechRequestError{statusErr: err}
 	}
@@ -127,7 +127,7 @@ func (e *XAIExecutor) executeSpeech(ctx context.Context, auth *cliproxyauth.Auth
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		err = xaiSpeechStatusErr(httpResp.StatusCode, data)
+		err = xaiSpeechStatusErr(httpResp.StatusCode, data, httpResp.Header)
 		return resp, err
 	}
 
