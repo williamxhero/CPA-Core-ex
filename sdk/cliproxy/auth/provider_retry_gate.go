@@ -131,6 +131,10 @@ func (g *providerRetryGate) suppressStay() {
 // calls on the provider. It is not retry_limit, which stops further sweeps.
 const providerSwitchRetriesExhausted = "provider_retries_exhausted"
 
+// providerSwitchRetryAfterExceeded means the provider's Retry-After is past
+// max-retry-interval, so this sweep will not wait on that credential.
+const providerSwitchRetryAfterExceeded = "provider_retry_after_exceeded"
+
 func (g *providerRetryGate) bindSweep(sweep int) {
 	if g == nil || g.sweep > 0 {
 		return
@@ -396,7 +400,9 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 	}
 	wait, exhaust := gate.SameCredentialWait(m.transientRetryCooldown(auth))
 	if exhaust {
+		gate.switchReason = providerSwitchRetryAfterExceeded
 		gate.exhaust(gate.lock)
+		recordProviderRetryGate(ctx, gate)
 		return true, nil
 	}
 	if wait > 0 {

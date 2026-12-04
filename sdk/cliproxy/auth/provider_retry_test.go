@@ -345,6 +345,61 @@ func TestExecuteProviderRetry_SameCredentialWaitsCooldownOrRetryAfter(t *testing
 	}
 }
 
+func TestProviderRetryTraceShowsRetryAfterExceeded(t *testing.T) {
+	disableTransientCooldown(t)
+	model := "provider-retry-after-exceeded"
+	manager := newProviderRetryManager(1, 0, 0, 3*time.Second)
+	cfg := &internalconfig.Config{ProviderTransientRetries: 1}
+	cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingShadow
+	manager.SetConfig(cfg)
+	clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
+	manager.SetContinuityClockForTest(clock)
+	providerA := model + "-a"
+	providerB := model + "-b"
+	authA := &Auth{ID: model + "-auth-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	authB := &Auth{ID: model + "-auth-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, authA, model)
+	registerProviderRetryAuth(t, manager, authB, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{
+		provider: providerA,
+		log:      log,
+		onCall: func(string, int) error {
+			return &retryAfterStatusError{status: http.StatusBadGateway, message: "bad gateway", retryAfter: 10 * time.Second}
+		},
+	})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+	ctx := WithRequestBudget(WithProviderSchedulingCaller(context.Background(), "fixture", "retry-after"))
+	id := manager.StartRoutingTrace(ctx, model, model)
+	if id == "" {
+		t.Fatal("routing trace was not started")
+	}
+	resp, err := manager.Execute(ctx, []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(resp.Payload) != authB.ID {
+		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authB.ID, log.snapshot())
+	}
+	requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID})
+	if waits := clock.waits(); len(waits) != 0 {
+		t.Fatalf("waits = %v, want none", waits)
+	}
+	trace, ok := manager.RoutingTrace(id)
+	if !ok {
+		t.Fatal("routing trace missing")
+	}
+	if trace.ProviderSwitchReason != "provider_retry_after_exceeded" {
+		t.Fatalf("switch reason = %q, want provider_retry_after_exceeded", trace.ProviderSwitchReason)
+	}
+	if len(trace.ProviderCalls) != 1 || trace.ProviderCalls[0].Calls != 2 {
+		t.Fatalf("provider calls = %+v, want one family with 2 calls", trace.ProviderCalls)
+	}
+	if trace.RetryStopReason == "provider_retry_after_exceeded" {
+		t.Fatalf("retry-after exhaustion reused retry_stop_reason: %+v", trace)
+	}
+}
+
 func TestExecuteProviderRetry_DifferentCredentialDoesNotWait(t *testing.T) {
 	setTransientCooldownSeconds(t, 30)
 	clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
