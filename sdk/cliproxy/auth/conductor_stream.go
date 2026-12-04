@@ -1147,6 +1147,30 @@ func isCompletedExecutionPayload(payload []byte) bool {
 	return false
 }
 
+// countStreamAliasFailure records one failed upstream model attempt.
+// stop means this provider has used 1+n transient calls and must not try
+// another alias. When the failure is the one being returned, it is marked so
+// the outer sweep does not count the same call again. Home mode keeps its
+// bypass and does not record the attempt here.
+func (m *Manager) countStreamAliasFailure(ctx context.Context, provider, authID string, err error, opts cliproxyexecutor.Options, returning bool) (stop bool) {
+	if m != nil && m.HomeEnabled() {
+		return false
+	}
+	gate := providerRetryGateFromContext(ctx)
+	if gate == nil || err == nil {
+		return false
+	}
+	if isResponsesCompactAvailabilityNeutralError(opts, err, resultErrorFromError(err)) {
+		return false
+	}
+	stop = gate.Observe(provider, authID, err)
+	recordProviderRetryGate(ctx, gate)
+	if returning || stop {
+		gate.markStreamReturnObserved()
+	}
+	return stop
+}
+
 func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, routeModel, executionModel string, execModels []string, pooled bool, aliasResult OAuthModelAliasResult, routing *apiKeyModelRoutingSnapshot, allowRetry bool, ephemeralResult bool) (*cliproxyexecutor.StreamResult, error) {
 	if executor == nil {
 		return nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
@@ -1272,6 +1296,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				if result.CredentialScope || isPilotRouteRejection(errStream) {
 					return nil, preferredExecutionAttemptError(errStream, upstreamErr)
 				}
+				if m.countStreamAliasFailure(ctx, provider, auth.ID, errStream, execOpts, idx == len(execModels)-1) || idx == len(execModels)-1 {
+					return nil, preferredExecutionAttemptError(lastErr, upstreamErr)
+				}
 				continue
 			}
 			if isRequestInvalidError(errStream) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream) {
@@ -1280,6 +1307,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			lastErr = errStream
 			if result.CredentialScope || isPilotRouteRejection(errStream) {
 				return nil, preferredExecutionAttemptError(errStream, upstreamErr)
+			}
+			if m.countStreamAliasFailure(ctx, provider, auth.ID, errStream, execOpts, idx == len(execModels)-1) || idx == len(execModels)-1 {
+				return nil, preferredExecutionAttemptError(lastErr, upstreamErr)
 			}
 			continue
 		}
@@ -1377,6 +1407,10 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					currentErr := newStreamBootstrapError(bootstrapErr, streamResult.Headers)
 					return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
 				}
+				if m.countStreamAliasFailure(ctx, provider, auth.ID, bootstrapErr, execOpts, idx == len(execModels)-1) || idx == len(execModels)-1 {
+					currentErr := newStreamBootstrapError(bootstrapErr, streamResult.Headers)
+					return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
+				}
 				continue
 			}
 			if isRequestInvalidError(bootstrapErr) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
@@ -1409,6 +1443,10 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					currentErr := newStreamBootstrapError(bootstrapErr, streamResult.Headers)
 					return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
 				}
+				if m.countStreamAliasFailure(ctx, provider, auth.ID, bootstrapErr, execOpts, false) {
+					currentErr := newStreamBootstrapError(bootstrapErr, streamResult.Headers)
+					return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
+				}
 				continue
 			}
 			rerr := resultErrorFromError(bootstrapErr)
@@ -1422,6 +1460,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			bootstrapErr = newStreamBootstrapError(bootstrapErr, streamResult.Headers)
 			syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 			discard(streamResult.Chunks)
+			m.countStreamAliasFailure(ctx, provider, auth.ID, bootstrapErr, execOpts, true)
 			currentErr := newStreamBootstrapError(bootstrapErr, streamResult.Headers)
 			return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
 		}
@@ -1437,8 +1476,12 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			m.recordPilotStreamResult(ctx, result, auth, ephemeralResult, emptyErr, false)
 			if idx < len(execModels)-1 {
 				lastErr = emptyErr
+				if m.countStreamAliasFailure(ctx, provider, auth.ID, emptyErr, execOpts, false) {
+					return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
+				}
 				continue
 			}
+			m.countStreamAliasFailure(ctx, provider, auth.ID, emptyErr, execOpts, true)
 			return nil, preferredExecutionAttemptError(currentErr, upstreamErr)
 		}
 

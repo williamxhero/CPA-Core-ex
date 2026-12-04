@@ -382,3 +382,37 @@ func TestExecuteStream_ConfiguredPilotModelStaysForProviderRetries(t *testing.T)
 	}
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID, authA.ID, authB.ID})
 }
+
+func TestExecuteStream_AliasPoolStopsAtOnePlusN(t *testing.T) {
+	disableTransientCooldown(t)
+	const alias = "stream-alias-budget"
+	upstreamErr := &Error{HTTPStatus: http.StatusBadGateway, Message: "bootstrap failed", Retryable: true}
+	executor := &openAICompatPoolExecutor{
+		id: openAICompatPoolProviderKey,
+		streamFirstErrors: map[string]error{
+			"alias-a": upstreamErr,
+			"alias-b": upstreamErr,
+			"alias-c": upstreamErr,
+		},
+		streamAttempts: map[string]bool{"alias-a": true, "alias-b": true, "alias-c": true},
+	}
+	manager := newOpenAICompatPoolTestManager(t, alias, []internalconfig.OpenAICompatibilityModel{
+		{Name: "alias-a", Alias: alias},
+		{Name: "alias-b", Alias: alias},
+		{Name: "alias-c", Alias: alias},
+	}, executor)
+	if cfg := manager.runtimeConfigSnapshot(); cfg != nil {
+		cfg.ProviderTransientRetries = 1
+	}
+	manager.SetUpstreamErrorRetryLimit(0)
+	manager.SetRetryConfig(0, time.Hour, 0)
+
+	result, err := manager.ExecuteStream(context.Background(), []string{openAICompatPoolProviderKey}, cliproxyexecutor.Request{Model: alias}, cliproxyexecutor.Options{Stream: true})
+	requireCallOrder(t, executor.StreamModels(), []string{"alias-a", "alias-b"})
+	if err == nil {
+		payload, streamErr := drainProviderRetryStream(t, result)
+		if streamErr == nil {
+			t.Fatalf("stream completed after the provider budget, payload %q", payload)
+		}
+	}
+}

@@ -2132,8 +2132,10 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 			if !homeMode {
 				retryModel = routeModel
-				gate.Observe(provider, auth.ID, errStream)
-				recordProviderRetryGate(ctx, gate)
+				if !gate.consumeStreamReturnObserved() {
+					gate.Observe(provider, auth.ID, errStream)
+					recordProviderRetryGate(ctx, gate)
+				}
 			}
 			if okAction {
 				lastErr = errStream

@@ -46,6 +46,9 @@ type providerRetryGate struct {
 	// suppressed keeps today's immediate switch when a stream must not be
 	// replayed (output already committed is handled by the caller).
 	suppressed bool
+	// streamReturnObserved is set when the stream model pool already recorded
+	// the failure it is returning, so the outer sweep does not count it again.
+	streamReturnObserved bool
 }
 
 type providerRetryGateKey struct{}
@@ -145,6 +148,21 @@ func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate 
 // other failure clears the lock so selection keeps today's immediate behavior.
 // stopModels is set only after this provider has used 1+n transient calls and
 // n is positive, so n == 0 does not interrupt model-alias fallback.
+func (g *providerRetryGate) consumeStreamReturnObserved() bool {
+	if g == nil || !g.streamReturnObserved {
+		return false
+	}
+	g.streamReturnObserved = false
+	return true
+}
+
+func (g *providerRetryGate) markStreamReturnObserved() {
+	if g == nil {
+		return
+	}
+	g.streamReturnObserved = true
+}
+
 func (g *providerRetryGate) Observe(provider, authID string, err error) (stopModels bool) {
 	if g == nil || g.suppressed || err == nil {
 		return false
