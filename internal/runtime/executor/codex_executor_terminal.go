@@ -364,17 +364,18 @@ func codexTerminalFailureBody(eventData []byte) ([]byte, bool) {
 	if doc == nil {
 		doc = ojson.NewDocString(`{"error":{"message":"upstream stream failed without error details"}}`)
 	}
-	// An explicit failure status is the attempt status for every model.
-	// Leaving response.status_code unread used to turn a 429 into a
-	// retryable 502 for anyone outside the persistent-retry pilot.
+	// The flattened status drives the shared terminal classification. A
+	// response-level status stays under its own key because copying it onto
+	// status_code would replace the shared mapping. error.status and
+	// rate_limit_error still classify as 429 without that copy.
 	for _, statusPath := range []string{"status_code", "status", "response.status_code", "response.status", "body.status_code", "body.status"} {
 		status := int(ojson.GetBytesNoCopy(eventData, statusPath).Int())
 		if status < 400 || status > 599 {
 			continue
 		}
-		key := "status_code"
-		if statusPath == "status" || strings.HasSuffix(statusPath, ".status") {
-			key = "status"
+		key := "status"
+		if strings.HasPrefix(statusPath, "response.") {
+			key = statusPath
 		}
 		_ = doc.Set(key, status)
 		break

@@ -596,6 +596,11 @@ func TestCodexTerminalFailureErrClassifiesStatus(t *testing.T) {
 			event:      `{"type":"response.failed","response":{"id":"resp_status","status":"failed","status_code":429,"error":{"code":"upstream_unavailable","message":"Temporary upstream rejection."}}}`,
 			wantStatus: http.StatusBadGateway,
 		},
+		{
+			name:       "error status 429 stays too many requests",
+			event:      `{"type":"response.failed","response":{"status":"failed","error":{"code":"upstream_unavailable","status":429,"message":"Temporary upstream rejection."}}}`,
+			wantStatus: http.StatusTooManyRequests,
+		},
 		// Overload rejections keep falling through to 502 here. The 503 restoration is scoped to
 		// the opt-in bootstrap buffering path so this shared mapping stays unchanged.
 		{

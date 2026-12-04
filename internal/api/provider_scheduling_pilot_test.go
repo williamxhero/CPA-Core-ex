@@ -1215,7 +1215,7 @@ func TestProviderSchedulingPersistentPilotTerminalRateLimitBudget(t *testing.T) 
 	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, func(w http.ResponseWriter, _ *http.Request) {
 		attempts.Add(1)
 		persistentPilotStart(w, "resp-failed-429")
-		fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed-429\",\"status\":\"failed\",\"status_code\":429,\"error\":{\"message\":\"RAW-FAILURE-CANARY\"}}}\n\n")
+		fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed-429\",\"status\":\"failed\",\"error\":{\"status\":429,\"message\":\"RAW-FAILURE-CANARY\"}}}\n\n")
 	})
 	w := callPersistentPilot(t.Context(), f, "/v1/chat/completions", persistentPilotChat)
 	raw := w.Body.String()
@@ -1234,7 +1234,7 @@ func TestProviderSchedulingPersistentPilotMatchedRuleRateLimitPacesRetry(t *test
 	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, func(w http.ResponseWriter, _ *http.Request) {
 		if attempts.Add(1) == 1 {
 			persistentPilotStart(w, "resp-failed-matched-rule")
-			fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed-matched-rule\",\"status\":\"failed\",\"status_code\":429,\"error\":{\"message\":\"MATCHED-LIMIT-CANARY\"}}}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed-matched-rule\",\"status\":\"failed\",\"error\":{\"status\":429,\"message\":\"MATCHED-LIMIT-CANARY\"}}}\n\n")
 			return
 		}
 		persistentPilotStart(w, "resp-success")
@@ -1659,7 +1659,7 @@ func TestProviderSchedulingPersistentPilotResponseStatusRateLimitRecovery(t *tes
 	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, func(w http.ResponseWriter, _ *http.Request) {
 		if attempts.Add(1) == 1 {
 			persistentPilotStart(w, "resp-failed-envelope-429")
-			fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed-envelope-429\",\"status\":\"failed\",\"status_code\":429,\"error\":{\"message\":\"RAW-FAILURE-CANARY\"}}}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed-envelope-429\",\"status\":\"failed\",\"error\":{\"status\":429,\"message\":\"RAW-FAILURE-CANARY\"}}}\n\n")
 			return
 		}
 		persistentPilotStart(w, "resp-success")
