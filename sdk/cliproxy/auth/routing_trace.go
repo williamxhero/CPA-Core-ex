@@ -323,13 +323,14 @@ func catalogRoutingID(raw string) string {
 	return raw
 }
 
-func recordRoutingRetryPolicy(t *routingTrace, sourceFormat string, limit int, cfg internalconfig.PersistentRetryConfig) {
+func recordRoutingRetryPolicy(t *routingTrace, sourceFormat string, limit int, cfg *internalconfig.Config) {
 	if t == nil || !t.collect {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.data.RetryPolicy = &RoutingRetryPolicy{SourceFormat: sourceFormat, UpstreamErrorRetryLimit: limit, AdmissionCadence: cfg.Cadence(), Cadence: cfg.Cadence(), AdmissionWaiterCapacity: cfg.WaiterCapacity(), WaiterCapacity: cfg.WaiterCapacity(), WaiterBufferBytes: pilotWaitBufferBytes}
+	cadence, capacity := effectivePilotRetryCadence(cfg), cfg.Routing.ProviderScheduling.PersistentRetry.WaiterCapacity()
+	t.data.RetryPolicy = &RoutingRetryPolicy{SourceFormat: sourceFormat, UpstreamErrorRetryLimit: limit, AdmissionCadence: cadence, Cadence: cadence, AdmissionWaiterCapacity: capacity, WaiterCapacity: capacity, WaiterBufferBytes: pilotWaitBufferBytes}
 }
 
 func recordWaiterCapacity(t *routingTrace, capacity internalconfig.PersistentRetryWaiterCapacity) {

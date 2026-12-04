@@ -162,7 +162,7 @@ func (m *Manager) setupRequestBudget(ctx context.Context, req executor.Request, 
 		b.now = m.getContinuityClock().Now
 		b.persistentLimit, b.persistentRetry, b.pilotExplicitLimit = m.persistentRetryLimit(ctx, req, opts)
 		if b.persistentRetry {
-			recordRoutingRetryPolicy(b.trace.Load(), string(opts.SourceFormat), b.persistentLimit, m.runtimeConfigSnapshot().Routing.ProviderScheduling.PersistentRetry)
+			recordRoutingRetryPolicy(b.trace.Load(), string(opts.SourceFormat), b.persistentLimit, m.runtimeConfigSnapshot())
 		}
 	}
 	return ctx, opts

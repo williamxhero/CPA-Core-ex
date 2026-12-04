@@ -387,10 +387,10 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
-		if previousErr != nil && isCredentialSelectionFailure(errExec) {
-			// Under an explicit upstream retry policy, wait out cooldown instead
-			// of returning the previous 429 while credentials can still recover.
-			wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, previousErr, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
+		if previousErr != nil && isCredentialSelectionFailure(errExec) && !isSchedulerRejectError(errExec) {
+			// Preserve the upstream error for the response, not as proof that
+			// the current selection failure still has a recoverable route.
+			wait, shouldRetry := m.retryAfterSelectionFailure(ctx, opts, errExec, previousErr, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
 			if !shouldRetry {
 				lastErr = previousErr
 				break
@@ -553,8 +553,8 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
-		if previousErr != nil && isCredentialSelectionFailure(errExec) {
-			wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, previousErr, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
+		if previousErr != nil && isCredentialSelectionFailure(errExec) && !isSchedulerRejectError(errExec) {
+			wait, shouldRetry := m.retryAfterSelectionFailure(ctx, opts, errExec, previousErr, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
 			if !shouldRetry {
 				lastErr = previousErr
 				break
@@ -787,8 +787,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		// synthetic auth_not_found/auth_unavailable result — but under an
 		// explicit upstream retry policy keep waiting for cooldown recovery
 		// instead of surfacing a premature 429 to the Codex client.
-		if !m.HomeEnabled() && previousErr != nil && isCredentialSelectionFailure(errStream) {
-			wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, previousErr, attempt, normalized, retryModel, maxWait, homeRetryLimit, defaultRequestRetry, roundAttempted)
+		if !m.HomeEnabled() && previousErr != nil && isCredentialSelectionFailure(errStream) &&
+			!isSchedulerRejectError(errStream) && !isRequestTerminatedError(errStream) && !isRequestStopError(errStream) {
+			wait, shouldRetry := m.retryAfterSelectionFailure(ctx, opts, errStream, previousErr, attempt, normalized, retryModel, maxWait, homeRetryLimit, defaultRequestRetry, roundAttempted)
 			if !shouldRetry {
 				// Preserve the final boundary cleanup and scheduler fallback guard.
 				lastErr = previousErr

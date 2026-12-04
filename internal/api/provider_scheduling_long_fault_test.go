@@ -18,6 +18,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/resource"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -97,6 +99,105 @@ func TestProviderSchedulingPersistentPilotTwoHourCadence(t *testing.T) {
 	trace = awaitPilotTerminalTrace(t, guard, f, id)
 	if ojson.Get(trace, "retry_stop_reason").String() != "canceled" {
 		t.Fatalf("missing terminal receipt after long wait: %s", trace)
+	}
+}
+
+func TestProviderSchedulingPersistentPilotTransientConfigAndWireHint(t *testing.T) {
+	clock := newManualPersistentPilotClock()
+	guard, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sends := make(chan time.Time, 16)
+	hints := []string{"", "1", "12", "", "", "", "", "", "", ""}
+	count := 0
+	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 1,
+		"  cooldown:\n    transient-error-cooldown-seconds: 3\n", func(w http.ResponseWriter, _ *http.Request) {
+			if count < len(hints) && hints[count] != "" {
+				w.Header().Set("Retry-After", hints[count])
+			}
+			count++
+			sends <- clock.Now()
+			w.WriteHeader(http.StatusBadGateway)
+		})
+	rec := httptest.NewRecorder()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		servePersistentPilot(ctx, f, rec, "/v1/chat/completions", persistentPilotChat, "open")
+		done <- rec
+	}()
+	for i, seconds := range []int{3, 1, 12, 3, 3, 3, 3, 3, 3, 3} {
+		select {
+		case <-sends:
+		case <-guard.Done():
+			t.Fatalf("missing send %d", i+1)
+		}
+		timer := awaitPilotTimer(t, guard, clock, done)
+		if got := timer.at.Sub(clock.Now()); got != time.Duration(seconds)*time.Second {
+			t.Fatalf("after send %d: retry delay = %v, want %ds", i+1, got, seconds)
+		}
+		if i == 0 {
+			trace := readSchedulingTraceForTest(t, f, rec.Header().Get("X-Request-ID"))
+			if got := ojson.Get(trace, "retry_policy.admission_cadence.long_backoff").String(); got != "3s" {
+				t.Fatalf("trace admission long backoff = %q, want 3s", got)
+			}
+		}
+		if i+1 < len(hints) {
+			clock.moveTo(timer.at)
+			close(timer.fire)
+		}
+	}
+	cancel()
+	awaitPilotResult(t, guard, done)
+	select {
+	case <-sends:
+		t.Fatal("request retried after cancellation")
+	default:
+	}
+}
+
+func TestProviderSchedulingPersistentPilotStopsWhenLastRouteClosesAfter502(t *testing.T) {
+	for _, scenario := range []string{"manual_disabled", "quota_exhausted"} {
+		t.Run(scenario, func(t *testing.T) {
+			clock := newManualPersistentPilotClock()
+			guard, stop := context.WithTimeout(t.Context(), 7*time.Second)
+			defer stop()
+			var sends atomic.Int32
+			f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 1,
+				"  cooldown:\n    transient-error-cooldown-seconds: 3\n", func(w http.ResponseWriter, _ *http.Request) {
+					if sends.Add(1) == 1 {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					persistentPilotStart(w, "unexpected-resend")
+					persistentPilotSucceed(w, "must-not-resend")
+				})
+			done := startPilotRequest(guard, f, "/v1/chat/completions", persistentPilotChat)
+			timer := awaitPilotTimer(t, guard, clock, done)
+			if got := timer.at.Sub(clock.Now()); got != 3*time.Second || sends.Load() != 1 {
+				t.Fatalf("after 502: wait=%v sends=%d", got, sends.Load())
+			}
+			if scenario == "manual_disabled" {
+				updatePilotAuth(t, f, t.Name()+"/primary", func(a *coreauth.Auth) {
+					a.Disabled, a.Status = true, coreauth.StatusDisabled
+					a.Metadata = map[string]any{coreauth.DisableCauseMetadataKey: "manual"}
+				})
+			} else {
+				gate := func(context.Context, *coreauth.Auth, string) error { return &executor.InferenceAdmissionError{} }
+				f.manager.SetInferenceAdmissionInspector(gate, func(ctx context.Context, a *coreauth.Auth, model string) (*resource.QuotaGateEvidence, error) {
+					return &resource.QuotaGateEvidence{Window: "primary", WindowSeconds: 18000, ObservedAtMS: clock.Now().UnixMilli(), RecheckAtMS: clock.Now().Add(time.Hour).UnixMilli()}, gate(ctx, a, model)
+				})
+				f.manager.NotifyInferenceAdmissionChanged()
+			}
+			w := awaitPilotResult(t, guard, done)
+			trace := ojson.Parse(readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID")))
+			if sends.Load() != 1 || trace.Get("send_count").Int() != 1 || strings.Contains(w.Body.String(), "must-not-resend") {
+				t.Fatalf("closed route was attempted again: sends=%d trace=%s", sends.Load(), trace.Raw)
+			}
+			if reason := trace.Get("retry_stop_reason").String(); reason != scenario {
+				t.Fatalf("retry stop reason = %q, want %q; trace=%s", reason, scenario, trace.Raw)
+			}
+		})
 	}
 }
 

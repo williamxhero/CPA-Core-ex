@@ -117,12 +117,15 @@ func (r *routeReservation) notePersistentFailure(ctx context.Context, err error)
 	state.generation = u.pilotGeneration
 	r.faultGeneration = state.generation
 	state.firstSuccess, state.successes = time.Time{}, 0
-	state.cadence = r.manager.runtimeConfigSnapshot().Routing.ProviderScheduling.PersistentRetry.Cadence()
+	cfg := r.manager.runtimeConfigSnapshot()
+	state.cadence = effectivePilotRetryCadence(cfg)
 	base, tier := state.cadence.Delay(state.step)
 	state.tier = tier
-	wait := pilotJitter(base, state.cadence.JitterPercent)
-	source := "local_backoff"
-	if hint := trustedRetryAfterHint(err); hint != nil && *hint > wait {
+	wait, source := pilotJitter(base, state.cadence.JitterPercent), "local_backoff"
+	if cfg.TransientErrorCooldownSeconds > 0 {
+		state.tier = "transient"
+	}
+	if hint := trustedRetryAfterHint(err); hint != nil && *hint > 0 {
 		wait, source = *hint, "retry_after"
 	}
 	r.pacingDelay, r.pacingSource = wait, source
@@ -205,6 +208,17 @@ func (r *routeReservation) finishPersistentRecovery(u *providerSchedulingUse) pi
 	}
 	recordPilotRecovery(routingTraceFromContext(r.ctx), view)
 	return alarm
+}
+
+// Keep the advertised cadence aligned with the actual local retry timer.
+func effectivePilotRetryCadence(cfg *internalconfig.Config) internalconfig.PersistentRetryCadence {
+	cadence := cfg.Routing.ProviderScheduling.PersistentRetry.Cadence()
+	if seconds := cfg.TransientErrorCooldownSeconds; seconds > 0 {
+		interval := (time.Duration(seconds) * time.Second).String()
+		cadence.ProbeBackoff = [4]string{interval, interval, interval, interval}
+		cadence.MinuteBackoff, cadence.LongBackoff, cadence.JitterPercent = interval, interval, 0
+	}
+	return cadence
 }
 
 func pilotJitter(base time.Duration, percent int) time.Duration {

@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1678,6 +1679,10 @@ func (m *Manager) closestCooldownWaitWithAttempted(providers []string, model str
 }
 
 func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context, providers []string, model string, attempt int, eligibility authSelectionEligibility, pinnedAuthID string, defaultRequestRetry int, status int, attempted map[string]struct{}, clientHeaders ...http.Header) (time.Duration, bool) {
+	return m.closestEligibleCooldownWait(ctx, providers, model, attempt, eligibility, pinnedAuthID, defaultRequestRetry, status, attempted, false, clientHeaders...)
+}
+
+func (m *Manager) closestEligibleCooldownWait(ctx context.Context, providers []string, model string, attempt int, eligibility authSelectionEligibility, pinnedAuthID string, defaultRequestRetry int, status int, attempted map[string]struct{}, transientOnly bool, clientHeaders ...http.Header) (time.Duration, bool) {
 	if m == nil || len(providers) == 0 {
 		return 0, false
 	}
@@ -1700,6 +1705,11 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		found   bool
 		minWait time.Duration
 	)
+	var replayExcluded []string
+	excludeZeroWeight := transientOnly && UnwrapWeightedRoundRobinSelector(m.selector) != nil
+	if transientOnly {
+		replayExcluded = streamReplayExcludedAuthIDsFromContext(ctx)
+	}
 	for _, auth := range m.auths {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 			continue
@@ -1728,6 +1738,18 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		retryEligible, next := retryRoundAvailabilityForAuthForRequest(ctx, auth, checkModel, now, clientHeaders...)
 		if !retryEligible {
 			continue
+		}
+		if transientOnly {
+			if next.IsZero() || (excludeZeroWeight && authWeight(auth) <= 0) || slices.Contains(replayExcluded, auth.ID) || hasLiveQuotaCooldown(auth, checkModel, now) {
+				continue
+			}
+			lastErr := auth.LastError
+			if state := existingModelState(auth, checkModel); state != nil && state.Unavailable && state.NextRetryAfter.After(now) {
+				lastErr = state.LastError
+			}
+			if lastErr == nil || (clienterror.Classify(statusCodeFromResult(lastErr), lastErr.Message) != clienterror.FailureTransientUpstream && !isTransientRateLimitResultError(lastErr)) {
+				continue
+			}
 		}
 
 		wasAttempted := false
@@ -1898,6 +1920,9 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
 			return *retryAfter, true
 		}
+		if seconds := m.runtimeConfigSnapshot().TransientErrorCooldownSeconds; seconds > 0 {
+			return time.Duration(seconds) * time.Second, true
+		}
 		return unlimitedUpstreamRetrySafetyGap(maxWait), true
 	}
 	if hiddenRetry && defaultRequestRetry < clienterror.HiddenClientRetryMinimum {
@@ -1975,6 +2000,14 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 			pinnedAuthID = boundAuthID
 		}
 	}
+	// A new request may find a live route still pacing a previous transient
+	// failure. Use the recorded deadline, not the legacy round wait ceiling.
+	// Never turn known quota blocks or a route-less request into a retry loop.
+	if configuredUpstreamLimit == -1 && credentialSelection && m.runtimeConfigSnapshot().TransientErrorCooldownSeconds > 0 {
+		if wait, found := m.closestEligibleCooldownWait(ctx, providers, model, 0, eligibility, pinnedAuthID, defaultRequestRetry, status, nil, true, opts.Headers); found && wait > 0 {
+			return wait, true
+		}
+	}
 	if !isRequestRetryRoundError(err) || !m.retryAllowedForRequest(ctx, attempt, providers, model, eligibility, pinnedAuthID, defaultRequestRetry, opts.Headers) {
 		return giveUp()
 	}
@@ -1995,6 +2028,14 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		return *retryAfter, true
 	}
 	return 0, true
+}
+
+func (m *Manager) retryAfterSelectionFailure(ctx context.Context, opts cliproxyexecutor.Options, selectionErr, previousErr error, attempt int, providers []string, model string, maxWait time.Duration, homeRetryLimit, defaultRequestRetry int, attempted map[string]struct{}) (time.Duration, bool) {
+	cause := previousErr
+	if m.configuredUpstreamErrorRetryLimit() == -1 && m.runtimeConfigSnapshot().TransientErrorCooldownSeconds > 0 {
+		cause = selectionErr
+	}
+	return m.shouldRetryAfterErrorWithAttempted(ctx, opts, cause, attempt, providers, model, maxWait, homeRetryLimit, defaultRequestRetry, attempted)
 }
 
 func isRetryableUpstreamFailure(err error, class clienterror.FailureClass) bool {
