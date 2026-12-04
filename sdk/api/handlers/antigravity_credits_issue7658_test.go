@@ -135,15 +135,17 @@ func TestExecuteStreamWithAuthManager_FirstChunkTOSInCreditsDoesNotReplaySecondA
 }
 
 type issue7658IncompleteSSEValidationExecutor struct {
-	mu           sync.Mutex
-	normalCalls  []string
-	creditsCalls []string
-	secondAuthID string
-	secondData   []byte
-	secondErr    error
-	firstData    []byte
-	errBody      string
-	onCredits    func()
+	mu             sync.Mutex
+	normalCalls    []string
+	creditsCalls   []string
+	secondAuthID   string
+	secondData     []byte
+	secondErr      error
+	secondChunkErr error
+	secondHeaders  http.Header
+	firstData      []byte
+	errBody        string
+	onCredits      func()
 }
 
 func (e *issue7658IncompleteSSEValidationExecutor) Identifier() string { return "antigravity" }
@@ -170,12 +172,13 @@ func (e *issue7658IncompleteSSEValidationExecutor) ExecuteStream(ctx context.Con
 			return nil, e.secondErr
 		}
 		chunks := make(chan coreexecutor.StreamChunk, 1)
-		chunks <- coreexecutor.StreamChunk{Payload: e.secondData}
+		chunks <- coreexecutor.StreamChunk{Payload: e.secondData, Err: e.secondChunkErr}
 		close(chunks)
-		return &coreexecutor.StreamResult{
-			Headers: http.Header{"Content-Type": {"text/event-stream"}},
-			Chunks:  chunks,
-		}, nil
+		headers := e.secondHeaders
+		if headers == nil {
+			headers = http.Header{"Content-Type": {"text/event-stream"}}
+		}
+		return &coreexecutor.StreamResult{Headers: headers, Chunks: chunks}, nil
 	}
 	if !creditsRequested {
 		return nil, &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
@@ -503,6 +506,90 @@ func TestExecuteStreamWithAuthManager_AntigravityCreditsContinueDoesNotStartAnot
 	}
 	if len(data) != 0 || len(errs) != 1 || errs[0] == nil || errs[0].StatusCode != http.StatusBadGateway || errs[0].Error == nil || !strings.Contains(errs[0].Error.Error(), transientFailure) {
 		t.Fatalf("data=%q errors=%+v; want no output and the alternative's 502", data, errs)
+	}
+}
+
+func TestExecuteStreamWithAuthManager_AntigravityCreditsContinueDoesNotSpendAnotherBootstrapRetry(t *testing.T) {
+	const model = "claude-sonnet-4-6-issue7658-handler-budget"
+	const first, second = "ag-7658-handler-1", "ag-7658-handler-2"
+	const failure = "synthetic first-chunk failure on alternative route"
+	const header = "X-Upstream-Attempt"
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(&internalconfig.Config{
+		QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+		OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
+			"antigravity": {{Status: http.StatusForbidden, Match: []string{"VALIDATION_REQUIRED"}, Action: "continue"}},
+		},
+	})
+	manager.SetRetryConfig(0, 0, 1)
+	reg := registry.GetGlobalRegistry()
+	registerRoute := func(id string) {
+		reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+		manager.RefreshSchedulerEntry(id)
+	}
+	executor := &issue7658IncompleteSSEValidationExecutor{
+		secondAuthID: second,
+		secondChunkErr: &coreauth.Error{
+			HTTPStatus: http.StatusBadGateway, Message: failure,
+		},
+		secondHeaders: http.Header{header: {"alternative"}},
+		// The alternative becomes eligible only after the initial quota rejection.
+		onCredits: func() { registerRoute(second) },
+	}
+	manager.RegisterExecutor(executor)
+	for _, id := range []string{first, second} {
+		auth := &coreauth.Auth{
+			ID: id, Provider: "antigravity", Status: coreauth.StatusActive,
+			Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth},
+		}
+		if id == second {
+			// Keep the route selectable so cooldown cannot hide a surplus handler retry.
+			auth.Metadata = map[string]any{"disable_cooling": true}
+		}
+		if _, err := manager.Register(t.Context(), auth); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+	registerRoute(first)
+
+	ctx := coreauth.WithRequestBudget(t.Context())
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+		PassthroughHeaders: true,
+		Streaming:          sdkconfig.StreamingConfig{BootstrapRetries: 2},
+	}, manager)
+	dataChan, headers, errChan := handler.ExecuteStreamWithAuthManager(ctx, "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
+	if dataChan == nil || errChan == nil {
+		t.Fatalf("expected stream and error channels, got data=%v errors=%v", dataChan, errChan)
+	}
+	var data []byte
+	for chunk := range dataChan {
+		data = append(data, chunk...)
+	}
+	var errs []*interfaces.ErrorMessage
+	for msg := range errChan {
+		errs = append(errs, msg)
+	}
+
+	normal, credits := executor.snapshot()
+	budget, ok := coreauth.RequestBudgetSnapshotFromContext(ctx)
+	t.Logf("credits continuation: normal=%v credits=%v attempts=%d", normal, credits, budget.Attempts)
+	if !slices.Equal(normal, []string{first, second}) || !slices.Equal(credits, []string{first}) {
+		t.Errorf("normal=%v credits=%v; want one continuation invocation on the alternative", normal, credits)
+	}
+	if !ok || budget.Attempts != 3 || budget.Round != 0 || budget.RoundAttempts != 3 {
+		t.Errorf("original request budget = %+v (present=%t), want exactly three attempts in the original round", budget, ok)
+	}
+	if len(errs) != 1 || errs[0] == nil || errs[0].Error == nil {
+		t.Fatalf("errors=%+v, want one alternative error", errs)
+	}
+	gotErr := errs[0]
+	t.Logf("credits continuation boundary: status=%d header=%q bytes=%d", gotErr.StatusCode, headers.Get(header), len(data))
+	if len(data) != 0 || gotErr.StatusCode != http.StatusBadGateway || !strings.Contains(gotErr.Error.Error(), failure) {
+		t.Errorf("data=%q status=%d error=%v; want no output and the alternative's 502", data, gotErr.StatusCode, gotErr.Error)
+	}
+	if headers.Get(header) != "alternative" || gotErr.Addon.Get(header) != "alternative" {
+		t.Errorf("stream headers=%v error headers=%v; want the alternative's header", headers, gotErr.Addon)
 	}
 }
 

@@ -628,12 +628,15 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		maxBootstrapRetries = 0
 	}
 	retryCtx := ctx
+	creditsContinuationSpent := false
 	for bootstrapRetries := 0; !streamCanceledBeforeRead; {
 		readInitialStreamChunks()
 		if streamCanceledBeforeRead || bootstrapErr != nil || bootstrapStreamErr == nil {
 			break
 		}
-		if bootstrapRetries >= maxBootstrapRetries || !bootstrapEligible(bootstrapStreamErr) {
+		// A credits continuation can return its failure in the stream instead
+		// of directly. Report it without starting another ExecuteStream call.
+		if creditsContinuationSpent || bootstrapRetries >= maxBootstrapRetries || !bootstrapEligible(bootstrapStreamErr) {
 			bootstrapErr = executionErrorMessage(coreauth.RoutingErrorForResponse(ctx, bootstrapStreamErr))
 			break
 		}
@@ -659,6 +662,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 		retryCtx = nextCtx
 		bootstrapRetries++
+		creditsContinuationSpent = creditsContinue
 		retryResult, retryErr := h.AuthManager.ExecuteStream(retryCtx, providers, req, opts)
 		if retryErr != nil {
 			originalBootstrapErr := executionErrorMessage(coreauth.RoutingErrorForResponse(ctx, bootstrapStreamErr))
