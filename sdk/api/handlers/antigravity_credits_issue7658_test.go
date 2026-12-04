@@ -140,8 +140,10 @@ type issue7658IncompleteSSEValidationExecutor struct {
 	creditsCalls []string
 	secondAuthID string
 	secondData   []byte
+	secondErr    error
 	firstData    []byte
 	errBody      string
+	onCredits    func()
 }
 
 func (e *issue7658IncompleteSSEValidationExecutor) Identifier() string { return "antigravity" }
@@ -164,6 +166,9 @@ func (e *issue7658IncompleteSSEValidationExecutor) ExecuteStream(ctx context.Con
 	e.mu.Unlock()
 
 	if e.secondAuthID != "" && auth.ID == e.secondAuthID {
+		if e.secondErr != nil {
+			return nil, e.secondErr
+		}
 		chunks := make(chan coreexecutor.StreamChunk, 1)
 		chunks <- coreexecutor.StreamChunk{Payload: e.secondData}
 		close(chunks)
@@ -174,6 +179,9 @@ func (e *issue7658IncompleteSSEValidationExecutor) ExecuteStream(ctx context.Con
 	}
 	if !creditsRequested {
 		return nil, &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+	}
+	if e.onCredits != nil {
+		e.onCredits()
 	}
 	errMsg := e.errBody
 	if errMsg == "" {
@@ -425,6 +433,76 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeRequestScopedStopDoesNo
 	}
 	if len(creditsCalls) != 1 || creditsCalls[0] != "ag-7658-ssestop-1" {
 		t.Fatalf("creditsCalls = %v, want [ag-7658-ssestop-1]", creditsCalls)
+	}
+}
+
+func TestExecuteStreamWithAuthManager_AntigravityCreditsContinueDoesNotStartAnotherRound(t *testing.T) {
+	const model = "claude-sonnet-4-6-issue7658-handler-round"
+	const first, second = "ag-7658-round-1", "ag-7658-round-2"
+	const transientFailure = "synthetic transient failure on alternative route"
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(&internalconfig.Config{
+		QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+		OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
+			"antigravity": {{Status: http.StatusForbidden, Match: []string{"VALIDATION_REQUIRED"}, Action: "continue"}},
+		},
+	})
+	manager.SetRetryConfig(0, 0, 0) // No default retry rounds or credential cap.
+	reg := registry.GetGlobalRegistry()
+	executor := &issue7658IncompleteSSEValidationExecutor{
+		secondAuthID: second,
+		secondErr:    &coreauth.Error{HTTPStatus: http.StatusBadGateway, Message: transientFailure},
+		onCredits: func() {
+			// Make the alternative eligible only after the initial normal round.
+			reg.RegisterClient(second, "antigravity", []*registry.ModelInfo{{ID: model}})
+			manager.RefreshSchedulerEntry(second)
+		},
+	}
+	manager.RegisterExecutor(executor)
+	for _, id := range []string{first, second} {
+		credential := &coreauth.Auth{
+			ID: id, Provider: "antigravity", Status: coreauth.StatusActive,
+			Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth},
+		}
+		if id == second {
+			// This route could normally retry immediately under its own policy.
+			credential.Metadata = map[string]any{"request_retry": 1, "disable_cooling": true}
+		}
+		if _, err := manager.Register(t.Context(), credential); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+	reg.RegisterClient(first, "antigravity", []*registry.ModelInfo{{ID: model}})
+	manager.RefreshSchedulerEntry(first)
+
+	ctx := coreauth.WithRequestBudget(t.Context())
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+		Streaming: sdkconfig.StreamingConfig{BootstrapRetries: 1},
+	}, manager)
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(ctx, "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
+	var data []byte
+	if dataChan != nil {
+		for chunk := range dataChan {
+			data = append(data, chunk...)
+		}
+	}
+	var errs []*interfaces.ErrorMessage
+	for msg := range errChan {
+		errs = append(errs, msg)
+	}
+	normal, credits := executor.snapshot()
+	budget, ok := coreauth.RequestBudgetSnapshotFromContext(ctx)
+	t.Logf("continuation sends: normal=%v credits=%v bytes=%d", normal, credits, len(data))
+	t.Logf("request ledger: attempts=%d round=%d roundAttempts=%d", budget.Attempts, budget.Round, budget.RoundAttempts)
+	if !slices.Equal(normal, []string{first, second}) || !slices.Equal(credits, []string{first}) {
+		t.Errorf("sends: normal=%v credits=%v; want normal [first second], credits [first] with no additional round", normal, credits)
+	}
+	if !ok || budget.Attempts != 3 || budget.Round != 0 || budget.RoundAttempts != 3 {
+		t.Errorf("original request budget = %+v (present=%t), want all three sends in the original ledger", budget, ok)
+	}
+	if len(data) != 0 || len(errs) != 1 || errs[0] == nil || errs[0].StatusCode != http.StatusBadGateway || errs[0].Error == nil || !strings.Contains(errs[0].Error.Error(), transientFailure) {
+		t.Fatalf("data=%q errors=%+v; want no output and the alternative's 502", data, errs)
 	}
 }
 
