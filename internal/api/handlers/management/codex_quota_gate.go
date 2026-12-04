@@ -12,42 +12,59 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/resourcecatalog"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/resource"
 	log "github.com/sirupsen/logrus"
 )
 
-func (h *Handler) observeCodexQuotaRejection(ctx context.Context, dispatched *coreauth.Auth, start time.Time, evidence resource.CodexQuotaRejection) bool {
-	if h.resourceCatalog == nil || dispatched.ResourceIdentity == nil {
-		return false
-	}
+func (h *Handler) observeCodexQuotaRejection(ctx context.Context, dispatched *coreauth.Auth, start time.Time, evidence resource.CodexQuotaRejection) executor.CodexQuotaOutcome {
 	fallback := coreauth.StableCodexQuotaFallback(ctx)
+	unconfirmed := executor.CodexQuotaUnhandled
 	if fallback != nil {
-		dispatched = dispatched.Clone()
-		dispatched.Storage = nil // The read-only proof must not write shared token metadata.
+		unconfirmed = executor.CodexQuotaUnconfirmed
 	}
-	current := h.currentRuntimeSource(dispatched)
+	if h.resourceCatalog == nil || dispatched == nil || dispatched.ResourceIdentity == nil {
+		return unconfirmed
+	}
+	selected := dispatched.Clone()
+	selected.Storage = nil // Validating a binding must not write shared token metadata.
+	current := h.currentRuntimeSource(selected)
 	if current == nil || !reflect.DeepEqual(dispatched.ResourceIdentity.Targets, current.ResourceIdentity.Targets) {
-		return false
+		return unconfirmed
 	}
 	source := h.quotaSource(ctx, current)
 	if source.Protocol != "codex-oauth-wham" || source.State != "ready" || source.AccountProvenance != "selected_oauth_account" {
-		return false
+		return unconfirmed
 	}
+	var handled bool
 	if evidence.Model == "" {
-		if fallback != nil {
-			// When fallback is ready, this already-authorized selected read
-			// belongs to the catalog, not the failed inference attempt.
-			return h.runCodexQuotaConfirmation(ctx, current, source, start, evidence, fallback())
-		}
-		if !h.confirmWholeCodexQuota(ctx, current, source, evidence) {
-			return false
-		}
+		// A confirmed eligible fallback transfers the read to the catalog
+		// lifetime. All other requests keep synchronous confirmation.
+		handled = h.runCodexQuotaConfirmation(ctx, dispatched, source, start, evidence, fallback != nil && fallback())
+	} else {
+		handled = h.publishCodexQuotaRejection(ctx, dispatched, source, start, evidence)
 	}
-	return h.publishCodexQuotaRejection(source, start, evidence)
+	if handled {
+		return executor.CodexQuotaHandled
+	}
+	return unconfirmed
 }
 
-func (h *Handler) publishCodexQuotaRejection(source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection) bool {
-	handled, err := h.resourceCatalog.ObserveCodexQuotaRejection(source.Binding, source.AuthIndex, source.SourceVersion, start, evidence)
+func (h *Handler) publishCodexQuotaRejection(ctx context.Context, dispatched *coreauth.Auth, source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection) bool {
+	var err error
+	// Runtime-only registration changes need not change the catalog binding.
+	// Order: credential mutation fence, confirmation lifecycle, catalog CAS.
+	// Neither source revalidation nor WHAM acquisition runs under these locks.
+	handled := h.authManager.PublishIfCredentialRegistrationCurrent(ctx, dispatched, func() bool {
+		h.codexQuotaMu.Lock()
+		defer h.codexQuotaMu.Unlock()
+		if h.resourceCatalogClosed || ctx.Err() != nil {
+			return false
+		}
+		var ok bool
+		ok, err = h.resourceCatalog.ObserveCodexQuotaRejection(source.Binding, source.AuthIndex, source.SourceVersion, start, evidence)
+		return ok
+	})
 	if err != nil {
 		log.WithFields(log.Fields{
 			"component": "credential_quota", "provider": "codex", "window": evidence.Window, "model": evidence.Model,
@@ -62,28 +79,25 @@ func (h *Handler) publishCodexQuotaRejection(source resource.QuotaSource, start 
 // No queue: a single read per credential lifecycle can use an existing quota
 // slot. Without a ready fallback, the first read still waits on the request.
 // Duplicates neither start another read nor claim the in-flight read as proof.
-func (h *Handler) runCodexQuotaConfirmation(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection, fallback bool) bool {
+func (h *Handler) runCodexQuotaConfirmation(ctx context.Context, dispatched *coreauth.Auth, source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection, fallback bool) bool {
 	if len(source.Targets) != 1 {
 		return false
 	}
 	target := source.Targets[0]
-	h.mu.Lock()
+	slots, network := h.codexQuotaReadResources()
+	h.codexQuotaMu.Lock()
 	if h.resourceCatalogClosed || ctx.Err() != nil {
-		h.mu.Unlock()
+		h.codexQuotaMu.Unlock()
 		return false
 	}
 	if _, exists := h.codexQuotaInFlight[target]; exists {
-		h.mu.Unlock()
+		h.codexQuotaMu.Unlock()
 		return false
 	}
-	if h.quotaSlots == nil {
-		h.quotaSlots = make(chan struct{}, 4)
-	}
-	slots, network := h.quotaSlots, h.quotaNetwork
 	select {
 	case slots <- struct{}{}:
 	default:
-		h.mu.Unlock()
+		h.codexQuotaMu.Unlock()
 		return false
 	}
 	if h.codexQuotaInFlight == nil {
@@ -92,7 +106,14 @@ func (h *Handler) runCodexQuotaConfirmation(ctx context.Context, a *coreauth.Aut
 	h.codexQuotaInFlight[target] = struct{}{}
 	h.codexQuotaWG.Add(1)
 	parent := h.codexQuotaContext
-	h.mu.Unlock()
+	h.codexQuotaMu.Unlock()
+	finish := func() {
+		h.codexQuotaMu.Lock()
+		delete(h.codexQuotaInFlight, target)
+		<-slots
+		h.codexQuotaMu.Unlock()
+		h.codexQuotaWG.Done()
+	}
 
 	if fallback {
 		// The selected read may outlive the response, but not its deadline
@@ -103,52 +124,42 @@ func (h *Handler) runCodexQuotaConfirmation(ctx context.Context, a *coreauth.Aut
 		}
 		queryCtx, cancel := context.WithDeadline(parent, deadline)
 		go func() {
+			defer finish()
 			defer cancel()
-			h.finishCodexQuotaConfirmation(queryCtx, a, source, start, evidence, network, slots)
+			h.confirmAndPublishCodexQuota(queryCtx, dispatched, source, start, evidence, network)
 		}()
 		return false
 	}
+	defer finish()
 	queryCtx, cancel := context.WithTimeout(ctx, codexWholeQuotaConfirmTimeout)
 	defer cancel()
-	stop := context.AfterFunc(parent, cancel)
-	defer stop()
-	return h.finishCodexQuotaConfirmation(queryCtx, a, source, start, evidence, network, slots)
+	canceled := make(chan struct{})
+	stop := context.AfterFunc(parent, func() {
+		cancel()
+		close(canceled)
+	})
+	defer func() {
+		if !stop() {
+			<-canceled
+		}
+	}()
+	return h.confirmAndPublishCodexQuota(queryCtx, dispatched, source, start, evidence, network)
 }
 
-func (h *Handler) finishCodexQuotaConfirmation(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection, network credentialquota.NetworkOptions, slots chan struct{}) bool {
-	defer func() {
-		h.mu.Lock()
-		delete(h.codexQuotaInFlight, source.Targets[0])
-		<-slots
-		h.mu.Unlock()
-		h.codexQuotaWG.Done()
-	}()
-	if !h.stableCodexQuotaStillCurrent(ctx, a, source) || !h.readWholeCodexQuota(ctx, a, source, evidence, network) {
+func (h *Handler) confirmAndPublishCodexQuota(ctx context.Context, dispatched *coreauth.Auth, source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection, network credentialquota.NetworkOptions) bool {
+	if !h.codexQuotaStillCurrent(ctx, dispatched, source) || !h.readWholeCodexQuota(ctx, dispatched, source, evidence, network) || !h.codexQuotaStillCurrent(ctx, dispatched, source) {
 		return false
 	}
-	// Serialize publication with catalog shutdown, not with the network read.
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return !h.resourceCatalogClosed && h.stableCodexQuotaStillCurrent(ctx, a, source) && h.publishCodexQuotaRejection(source, start, evidence)
+	return h.publishCodexQuotaRejection(ctx, dispatched, source, start, evidence)
 }
 
-// Other existing callers keep synchronous confirmation on the request context.
-func (h *Handler) confirmWholeCodexQuota(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource, evidence resource.CodexQuotaRejection) bool {
+func (h *Handler) codexQuotaReadResources() (chan struct{}, credentialquota.NetworkOptions) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if h.quotaSlots == nil {
 		h.quotaSlots = make(chan struct{}, 4)
 	}
-	slots, network := h.quotaSlots, h.quotaNetwork
-	h.mu.Unlock()
-	select {
-	case slots <- struct{}{}:
-		defer func() { <-slots }()
-	default:
-		return false
-	}
-	queryCtx, cancel := context.WithTimeout(ctx, codexWholeQuotaConfirmTimeout)
-	defer cancel()
-	return h.readWholeCodexQuota(queryCtx, a, source, evidence, network) && h.codexQuotaBindingStillCurrent(queryCtx, a, source)
+	return h.quotaSlots, h.quotaNetwork
 }
 
 func (h *Handler) readWholeCodexQuota(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource, evidence resource.CodexQuotaRejection, network credentialquota.NetworkOptions) bool {
@@ -157,21 +168,17 @@ func (h *Handler) readWholeCodexQuota(ctx context.Context, a *coreauth.Auth, sou
 	return ctx.Err() == nil && obs.AccountProvenance == source.AccountProvenance && codexQuotaConfirmsWholeAccount(obs, evidence, time.Now())
 }
 
-func (h *Handler) stableCodexQuotaStillCurrent(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource) bool {
+func (h *Handler) codexQuotaStillCurrent(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	live, ok := h.authManager.GetByID(a.ID)
 	if !ok || live.Disabled || live.Status == coreauth.StatusDisabled ||
 		live.RegistrationEpoch != a.RegistrationEpoch || live.CredentialVersion != a.CredentialVersion {
 		return false
 	}
 	live.Storage = nil
-	return h.codexQuotaBindingStillCurrent(ctx, live, source)
-}
-
-func (h *Handler) codexQuotaBindingStillCurrent(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	current := h.currentRuntimeSource(a)
+	current := h.currentRuntimeSource(live)
 	return current != nil && reflect.DeepEqual(*current.ResourceIdentity, source.Binding) &&
 		h.quotaSource(ctx, current).SourceVersion == source.SourceVersion && ctx.Err() == nil
 }

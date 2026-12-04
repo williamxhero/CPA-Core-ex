@@ -47,9 +47,12 @@ type Handler struct {
 	cancelCodexQuota        context.CancelFunc
 	codexQuotaInFlight      map[resource.Target]struct{}
 	codexQuotaWG            sync.WaitGroup
+	codexQuotaMu            sync.Mutex // confirmation admission and publication vs. shutdown
 	resourceCatalog         *resourcecatalog.Catalog
 	resourceCatalogReason   string
 	resourceCatalogClosed   bool
+	resourceCatalogDone     chan struct{}
+	resourceCatalogCloseErr error
 	cfg                     *config.Config
 	configFilePath          string
 	mu                      sync.Mutex

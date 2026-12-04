@@ -52,10 +52,11 @@ func (h *Handler) initializeResourceCatalog() {
 	}
 	h.resourceCatalog = catalog
 	h.codexQuotaContext, h.cancelCodexQuota = context.WithCancel(context.Background())
+	h.resourceCatalogDone = make(chan struct{})
 	h.authManager.SetSchedulingInventory(catalog.Snapshot)
 	h.authManager.SetPluginQuotaRejectionObserver(h.observePluginQuotaRejection)
 	h.authManager.SetQuotaExhaustionObserver(h.observeQuotaExhaustion)
-	h.authManager.SetCodexQuotaRejectionObserver(h.observeCodexQuotaRejection)
+	h.authManager.SetCodexQuotaConfirmationObserver(h.observeCodexQuotaRejection)
 	h.authManager.SetSourceIdentityOwnedSave(catalog)
 	if store, ok := h.authManager.Storage().(*sdkAuth.FileTokenStore); ok {
 		store.SetSourceIdentityBinder(catalog)
@@ -76,15 +77,20 @@ func (h *Handler) initializeResourceCatalog() {
 
 // CloseResourceCatalog releases instance-local catalog resources at shutdown.
 func (h *Handler) CloseResourceCatalog() error {
-	h.mu.Lock()
-	if h.resourceCatalog == nil || h.resourceCatalogClosed {
-		h.mu.Unlock()
+	if h.resourceCatalog == nil {
 		return nil
+	}
+	h.codexQuotaMu.Lock()
+	if h.resourceCatalogClosed {
+		h.codexQuotaMu.Unlock()
+		<-h.resourceCatalogDone
+		return h.resourceCatalogCloseErr
 	}
 	h.resourceCatalogClosed = true
 	h.cancelCodexQuota()
-	h.mu.Unlock()
+	h.codexQuotaMu.Unlock()
 	h.codexQuotaWG.Wait()
+	defer close(h.resourceCatalogDone)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.authManager.SetSchedulingInventory(nil)
@@ -96,7 +102,8 @@ func (h *Handler) CloseResourceCatalog() error {
 	if h.pluginHost != nil {
 		h.pluginHost.SetSourceIdentityBinder(nil)
 	}
-	return h.resourceCatalog.Close()
+	h.resourceCatalogCloseErr = h.resourceCatalog.Close()
+	return h.resourceCatalogCloseErr
 }
 
 // ResourceCapabilities reports only capabilities established by this instance.

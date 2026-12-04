@@ -7,6 +7,7 @@ import (
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/resource"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -64,8 +65,9 @@ func StableCodexQuotaFallback(ctx context.Context) func() bool {
 }
 
 func (m *Manager) withCodexQuotaFallback(ctx context.Context, a *Auth, providers []string, model string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, tried map[string]struct{}, attemptCount, limit int) context.Context {
+	observer := m.codexQuotaRejection.Load()
 	if a == nil || a.Provider != "codex" || a.SourcePluginID != "" || a.ResourceIdentity == nil || a.AuthKind() != AuthKindOAuth ||
-		m.codexQuotaRejection.Load() == nil || m.HomeEnabled() || PersistentRetryPilot(ctx) {
+		observer == nil || !observer.confirms || m.HomeEnabled() || PersistentRetryPilot(ctx) {
 		return ctx
 	}
 	// Stream bootstrap can time out independently of its executor. Retain
@@ -83,30 +85,106 @@ func (m *Manager) withCodexQuotaFallback(ctx context.Context, a *Auth, providers
 			return false
 		}
 		if m.HomeEnabled() || pinnedAuthIDFromMetadata(opts.Metadata) != "" ||
-			len(extractRequestScopedErrorRules(a, m.requestScopedErrorConfig(ctx))) != 0 ||
-			!m.ProviderSchedulingEnforced(ctx, model) && m.hasPluginScheduler() {
+			len(extractRequestScopedErrorRules(a, m.requestScopedErrorConfig(ctx))) != 0 {
 			return false
 		}
-		selector := m.Selector()
-		if affinity, ok := selector.(*SessionAffinitySelector); ok {
-			if affinity.rebindOnNever {
-				// A read-only availability snapshot does not settle every
-				// explicit/derived/LCP hard-binding case. Keep it synchronous.
-				return false
-			}
-			selector = affinity.fallback
+		if m.ProviderSchedulingEnforced(ctx, model) {
+			return m.enforcedCodexFallbackReady(ctx, providers, model, opts, excluded)
 		}
-		if !isBuiltInSelector(selector) {
-			return false
-		}
-		// The existing candidate snapshot supplies admission, funding,
-		// protocol, capability and capacity checks without a speculative pick.
-		return m.scheduledOpportunity(ctx, providers, model, opts, excluded, nil).ready
+		return m.legacyCodexFallbackReady(ctx, providers, model, opts, excluded)
 	})
 }
 
+// Use the enforcing picker's candidate and capacity gates. Unlike a general
+// retry opportunity, readiness here also requires a usable business model.
+func (m *Manager) enforcedCodexFallbackReady(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+	candidates, selector := m.scheduledCandidates(ctx, providers, model, opts, tried, m.getContinuityClock().Now(), false)
+	if !codexFallbackSelectorSupported(selector) {
+		return false
+	}
+	u := &m.providerSchedulingUse
+	u.mu.Lock()
+	available, _ := m.scheduledAvailable(candidates)
+	u.mu.Unlock()
+	for _, a := range available {
+		if m.codexFallbackModelReady(ctx, a, model, opts) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) codexFallbackModelReady(ctx context.Context, a *Auth, model string, opts cliproxyexecutor.Options) bool {
+	if a.SourcePluginID != "" || knownSchedulingFormat(a) == "" {
+		return false
+	}
+	models, pooled, _, _ := m.executionModelCandidatesWithAliasOrdered(a, model, false)
+	return len(m.filterExecutionModelsForRequest(ctx, a, model, models, pooled, opts.Headers)) != 0
+}
+
+// Prove a ready alternative using the legacy mixed picker's local eligibility
+// and the final inference admission check, without advancing a selector.
+func (m *Manager) legacyCodexFallbackReady(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	providerSet := mixedProviderSet(providers)
+	reg := registry.GetGlobalRegistry()
+	now := time.Now()
+	m.mu.RLock()
+	selector := m.selector
+	if m.pluginScheduler != nil || !codexFallbackSelectorSupported(selector) {
+		m.mu.RUnlock()
+		return false
+	}
+	for key := range providerSet {
+		if _, ok := m.executorLocked(key); !ok {
+			delete(providerSet, key)
+		}
+	}
+	fastPath := m.scheduler != nil && isBuiltInSelector(selector) && !m.mixedNeedsLegacySelectionLocked(ctx, providerSet, model, opts, tried, eligibility)
+	var candidates []*Auth
+	for _, a := range m.auths {
+		if !m.mixedCandidateEligibleLocked(a, providerSet, eligibility, reg, model) {
+			continue
+		}
+		if _, used := tried[a.ID]; used {
+			continue
+		}
+		candidates = append(candidates, a)
+	}
+	// Admission can reject all of the first priority tier, after which the
+	// legacy picker proceeds to the next tier. Check the whole available pool.
+	available, _, err := m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, now, true, opts.Headers)
+	m.mu.RUnlock()
+	if err != nil {
+		return false
+	}
+	authority := m.inferenceAdmission.Load()
+	for _, a := range available {
+		if fastPath && !m.scheduler.hasReadyMixedAuth(a, model, now) {
+			continue
+		}
+		if !m.codexFallbackModelReady(ctx, a, model, opts) || len(schedulingProtocolReasons(a, opts)) != 0 ||
+			len(m.scheduledModelCapabilityReasons(a, model, opts, reg)) != 0 {
+			continue
+		}
+		if authority == nil || authority.check(ctx, a, model) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func codexFallbackSelectorSupported(selector Selector) bool {
+	if affinity, ok := selector.(*SessionAffinitySelector); ok {
+		// A read-only snapshot cannot settle every explicit/derived/LCP binding.
+		return !affinity.rebindOnNever && isBuiltInSelector(affinity.fallback)
+	}
+	return isBuiltInSelector(selector)
+}
+
 type codexQuotaRejectionHolder struct {
-	observe func(context.Context, *Auth, time.Time, resource.CodexQuotaRejection) bool
+	observe  func(context.Context, *Auth, time.Time, resource.CodexQuotaRejection) cliproxyexecutor.CodexQuotaOutcome
+	confirms bool
 }
 
 func (m *Manager) SetCodexQuotaRejectionObserver(observe func(context.Context, *Auth, time.Time, resource.CodexQuotaRejection) bool) {
@@ -114,7 +192,22 @@ func (m *Manager) SetCodexQuotaRejectionObserver(observe func(context.Context, *
 		m.codexQuotaRejection.Store(nil)
 		return
 	}
-	m.codexQuotaRejection.Store(&codexQuotaRejectionHolder{observe: observe})
+	m.codexQuotaRejection.Store(&codexQuotaRejectionHolder{observe: func(ctx context.Context, a *Auth, start time.Time, rejection resource.CodexQuotaRejection) cliproxyexecutor.CodexQuotaOutcome {
+		if observe(ctx, a, start, rejection) {
+			return cliproxyexecutor.CodexQuotaHandled
+		}
+		return cliproxyexecutor.CodexQuotaUnhandled
+	}})
+}
+
+// SetCodexQuotaConfirmationObserver installs a typed confirmation authority.
+// Unlike legacy observers it may explicitly leave a rejection request-local.
+func (m *Manager) SetCodexQuotaConfirmationObserver(observe func(context.Context, *Auth, time.Time, resource.CodexQuotaRejection) cliproxyexecutor.CodexQuotaOutcome) {
+	if observe == nil {
+		m.codexQuotaRejection.Store(nil)
+		return
+	}
+	m.codexQuotaRejection.Store(&codexQuotaRejectionHolder{observe: observe, confirms: true})
 }
 
 func (m *Manager) withInferenceAdmission(ctx context.Context, a *Auth, model string) context.Context {
@@ -123,8 +216,9 @@ func (m *Manager) withInferenceAdmission(ctx context.Context, a *Auth, model str
 	}
 	if p := m.codexQuotaRejection.Load(); p != nil && a != nil && a.Provider == "codex" && a.SourcePluginID == "" && a.ResourceIdentity != nil {
 		start := time.Now()
-		ctx = cliproxyexecutor.WithCodexQuotaObserver(ctx, func(e resource.CodexQuotaRejection) bool {
-			return p.observe(ctx, a, start, e)
+		observerCtx := ctx
+		ctx = cliproxyexecutor.WithCodexQuotaOutcomeObserver(ctx, func(e resource.CodexQuotaRejection) cliproxyexecutor.CodexQuotaOutcome {
+			return p.observe(observerCtx, a, start, e)
 		})
 	}
 	// Read the currently installed authority on EVERY transport attempt. Retaining

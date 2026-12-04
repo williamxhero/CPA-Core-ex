@@ -20,6 +20,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -33,18 +34,77 @@ type scopedQuotaTransport struct{ rt http.RoundTripper }
 func (p scopedQuotaTransport) RoundTripperFor(*coreauth.Auth) http.RoundTripper { return p.rt }
 
 func TestScopedCodexQuotaInferenceAndRecovery(t *testing.T) {
-	testNativeQuotaInferenceAndRecovery(t, false, false)
+	testNativeQuotaInferenceAndRecovery(t, false, false, "")
 }
 
 func TestWholeCodexQuotaInferenceAndRecovery(t *testing.T) {
-	testNativeQuotaInferenceAndRecovery(t, true, false)
+	for _, scheduling := range []string{"off", "enforce"} {
+		t.Run(scheduling, func(t *testing.T) {
+			testNativeQuotaInferenceAndRecovery(t, true, false, scheduling)
+		})
+	}
+}
+
+func TestManagerLegacyCodexQuotaObserverKeepsUnconfirmedCooldown(t *testing.T) {
+	const model = "gpt-5.4"
+	var observed atomic.Int32
+	upstream, network := quotaTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/backend-api/codex/responses" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(500)
+			return
+		}
+		date := time.Now().UTC().Truncate(time.Second)
+		reset := date.Add(120 * time.Hour).Unix()
+		w.Header().Set("Date", date.Format(http.TimeFormat))
+		w.Header().Set("X-Codex-Active-Limit", "codex")
+		w.Header().Set("X-Codex-Secondary-Used-Percent", "100")
+		w.Header().Set("X-Codex-Secondary-Window-Minutes", "10080")
+		w.Header().Set("X-Codex-Secondary-Reset-At", fmt.Sprint(reset))
+		w.WriteHeader(429)
+		fmt.Fprintf(w, `{"error":{"type":"usage_limit_reached","limit_window_minutes":10080,"resets_at":%d}}`, reset)
+	}))
+	f := quotaOAuthFixture(t, network)
+	f.manager.SetConfig(f.server.cfg)
+	f.manager.SetCodexQuotaRejectionObserver(func(context.Context, *coreauth.Auth, time.Time, resource.CodexQuotaRejection) bool {
+		observed.Add(1)
+		return false
+	})
+	f.manager.RegisterExecutor(runtimeexecutor.NewCodexExecutor(f.server.cfg))
+	rt := upstream.Client().Transport.(*http.Transport).Clone()
+	rt.Proxy, rt.DialContext = nil, network.DialContext
+	t.Cleanup(rt.CloseIdleConnections)
+	f.manager.SetRoundTripperProvider(scopedQuotaTransport{rt})
+	a, ok := f.manager.GetByID("codex.json")
+	if !ok || a.ResourceIdentity == nil {
+		t.Fatal("no bound OAuth fixture")
+	}
+	a.Disabled, a.Status = false, coreauth.StatusActive
+	if _, err := f.manager.Update(coreauth.WithSkipPersist(t.Context()), a); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+	h := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&f.server.cfg.SDKConfig, f.manager))
+	f.server.engine.POST("/v1/responses", h.Responses)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	f.server.engine.ServeHTTP(w, req)
+	if w.Code != 429 || observed.Load() != 1 {
+		t.Fatalf("legacy observer calls=%d status=%d body=%s", observed.Load(), w.Code, w.Body.String())
+	}
+	updated, _ := f.manager.GetByID(a.ID)
+	if updated.Quota.Reason != "credential_quota" || time.Until(updated.Quota.NextRecoverAt) < 100*time.Hour {
+		t.Fatalf("legacy false lost its credential reset cooldown: %+v", updated.Quota)
+	}
 }
 
 func TestScopedCodexQuotaRecoveryAfterNativeRenewal(t *testing.T) {
-	testNativeQuotaInferenceAndRecovery(t, false, true)
+	testNativeQuotaInferenceAndRecovery(t, false, true, "")
 }
 
-func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
+func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool, scheduling string) {
 	model, sibling, gateModel := "gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.3-codex-spark"
 	if whole {
 		model, sibling, gateModel = "gpt-5.4", "gpt-5.4-mini", ""
@@ -57,6 +117,7 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 	var delayConfirmed atomic.Bool
 	var delayedRejectionMS atomic.Int64
 	pinnedRead := make(chan struct{})
+	noFallbackRead := make(chan struct{})
 	confirmationStarted := make(chan struct{})
 	releaseConfirmation := make(chan struct{})
 	var mu sync.Mutex
@@ -103,6 +164,10 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 					close(hungCanceled)
 				case 17:
 					close(pinnedRead)
+					<-r.Context().Done()
+					return
+				case 18:
+					close(noFallbackRead)
 					<-r.Context().Done()
 					return
 				case 16:
@@ -259,7 +324,15 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(fmt.Sprintf("server: {port: 0}\nmanagement: {secret-key: test-password}\noauth: {auth-dir: %q}\nresource-catalog: {enabled: true}\n", filepath.ToSlash(authDir))), 0600); err != nil {
+	routing := ""
+	if scheduling != "" {
+		routing = fmt.Sprintf("routing: {provider-scheduling: {mode: %s}}\n", scheduling)
+		if scheduling == "off" {
+			// Funding belongs to enforced scheduling, not the legacy picker.
+			routing = "routing: {provider-scheduling: {mode: off, allowed-funding: [subscription]}}\n"
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(fmt.Sprintf("server: {port: 0}\nmanagement: {secret-key: test-password}\noauth: {auth-dir: %q}\nresource-catalog: {enabled: true}\n%s", filepath.ToSlash(authDir), routing)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cooldowns := coreauth.NewFileCooldownStateStore(filepath.Join(dir, "cooldowns"))
@@ -664,6 +737,58 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 			<-time.After(10 * time.Millisecond)
 		}
 		expect(13, 12, 6)
+
+		// With A admitted, a physically healthy B can still be ineligible.
+		// The actual request must wait for A's read, not bypass the funding
+		// rule. Let WHAM reach the same confirmation deadline as the pin.
+		if scheduling == "enforce" {
+			f.close()
+			mode.Store(4)
+			f = open()
+			queryQuota(t, f, quotaQuery(), 200)
+			readGate(f, 0)
+			mode.Store(18)
+			cfg := f.server.cfg.CloneForRuntime()
+			policy := &cfg.Routing.ProviderScheduling
+			policy.AllowedFunding = []string{"subscription"}
+			policy.Resources = make(map[string]config.ProviderSchedulingResource)
+			for _, a := range f.manager.List() {
+				if a.ResourceIdentity == nil {
+					t.Fatal("missing fixture route binding")
+				}
+				funding := "prepaid"
+				if a.Metadata["access_token"] == "quota-A-CANARY" {
+					funding = "subscription"
+				}
+				policy.Resources[a.ResourceIdentity.Targets[0].ResourceID] = config.ProviderSchedulingResource{Funding: funding}
+			}
+			f.manager.SetConfig(cfg)
+			noFallback := f
+			done := make(chan int, 1)
+			started := time.Now()
+			go func() {
+				req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":[]}`)).WithContext(ctx)
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				noFallback.server.engine.ServeHTTP(w, req)
+				done <- w.Code
+			}()
+			select {
+			case <-noFallbackRead:
+			case <-time.After(time.Second):
+				t.Fatal("ineligible fallback control never queried selected A")
+			}
+			select {
+			case status := <-done:
+				if elapsed := time.Since(started); status != http.StatusTooManyRequests || elapsed < 3*time.Second {
+					t.Fatalf("funding-ineligible B: status=%d after %s, want 429 after confirmation deadline", status, elapsed)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("request did not return after confirmation")
+			}
+			readGate(f, 0)
+			expect(14, 12, 6)
+		}
 	} else {
 		expect(2, 3, other)
 	}

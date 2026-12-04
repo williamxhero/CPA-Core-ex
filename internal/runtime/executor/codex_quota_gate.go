@@ -16,16 +16,16 @@ func (e *CodexExecutor) codexHTTPBusinessError(ctx context.Context, a *cliproxya
 	if !ok {
 		return result
 	}
-	installed, handled := cliproxyexecutor.ObserveCodexQuotaRejection(ctx, evidence)
-	if installed {
-		result.persistentQuotaGate = handled
-		if handled {
-			// The durable gate owns the stop; a second cooldown for the same
-			// event would only duplicate the restriction.
-			result.credentialScoped = false
-		} else if cliproxyauth.StableCodexQuotaFallback(ctx) != nil {
-			return unconfirmedCodexQuota(result)
-		} else if cliproxyauth.PersistentRetryPilot(ctx) {
+	switch cliproxyexecutor.ObserveCodexQuotaOutcome(ctx, evidence) {
+	case cliproxyexecutor.CodexQuotaHandled:
+		// The durable gate owns the stop; a second cooldown for the same
+		// event would only duplicate the restriction.
+		result.persistentQuotaGate = true
+		result.credentialScoped = false
+	case cliproxyexecutor.CodexQuotaUnconfirmed:
+		return unconfirmedCodexQuota(result)
+	case cliproxyexecutor.CodexQuotaUnhandled:
+		if cliproxyauth.PersistentRetryPilot(ctx) {
 			// The OAuth inference response proves a window rejection. Without
 			// current WHAM confirmation it does not prove every legal funding
 			// source is exhausted. Do not turn this into a whole-account pause.

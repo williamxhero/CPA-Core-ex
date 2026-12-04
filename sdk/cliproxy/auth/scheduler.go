@@ -735,6 +735,31 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
 }
 
+// hasReadyMixedAuth is a read-only check of the fast picker's current model
+// view. If that view needs a rebuild or promotion, do not speculate about it.
+func (s *authScheduler) hasReadyMixedAuth(a *Auth, model string, now time.Time) bool {
+	key := canonicalModelLookupKey(model)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.providers[canonicalSchedulingProvider(executorKeyFromAuth(a))]
+	if p == nil {
+		return false
+	}
+	meta := p.auths[a.ID]
+	if shard := p.modelShards[key]; shard != nil {
+		entry := shard.entries[a.ID]
+		if entry == nil || entry.state != scheduledStateReady {
+			return false
+		}
+		meta = entry.meta
+	}
+	if meta == nil || !meta.supportsModel(key) || meta.auth.RegistrationEpoch != a.RegistrationEpoch || meta.auth.Generation != a.Generation {
+		return false
+	}
+	blocked, _, _ := isAuthBlockedForModel(meta.auth, key, now)
+	return !blocked
+}
+
 // mixedUnavailableErrorLocked synthesizes the mixed-provider cooldown or unavailable error.
 func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model string, predicate func(*scheduledAuth) bool) error {
 	now := time.Now()
