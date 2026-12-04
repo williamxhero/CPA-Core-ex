@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -50,7 +51,14 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 	}
 	var mode atomic.Int32
 	var hangingReads atomic.Int32
+	hungCanceled := make(chan struct{})
+	incompleteServed := make(chan struct{})
 	var exchanges atomic.Int32
+	var delayConfirmed atomic.Bool
+	var delayedRejectionMS atomic.Int64
+	pinnedRead := make(chan struct{})
+	confirmationStarted := make(chan struct{})
+	releaseConfirmation := make(chan struct{})
 	var mu sync.Mutex
 	sends := map[string]int{}
 	rejectionAt := time.Now().UTC().Truncate(time.Second)
@@ -92,7 +100,26 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 				case 5:
 					hangingReads.Add(1)
 					<-r.Context().Done()
+					close(hungCanceled)
+				case 17:
+					close(pinnedRead)
+					<-r.Context().Done()
+					return
+				case 16:
+					// An exhausted standard window with no complete inventory is not proof.
+					fmt.Fprintf(w, `{"rate_limit":{"allowed":false,"limit_reached":true,"secondary_window":%s},"additional_rate_limits":[],"credits":{"has_credits":false,"unlimited":false,"balance":"0"}}`, weeklyWindow(100, 604800))
+					if mode.Load() == 16 {
+						close(incompleteServed)
+					}
 				case 0, 6, 14, 15:
+					if delayConfirmed.Load() {
+						close(confirmationStarted)
+						select {
+						case <-releaseConfirmation:
+						case <-r.Context().Done():
+							return
+						}
+					}
 					balance, credits := "0", false
 					if mode.Load() == 6 {
 						balance, credits = "1.25", true
@@ -176,7 +203,11 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 		mu.Unlock()
 		if req.Model == model && ((key == "Bearer quota-A-CANARY" && (mode.Load() == 0 || mode.Load() >= 5)) ||
 			(renew && key == "Bearer rotated-A-2-CANARY" && mode.Load() == 8)) {
-			if renew || mode.Load() == 0 {
+			if delayConfirmed.Load() {
+				date := time.Now().UTC().Truncate(time.Second)
+				delayedRejectionMS.Store(date.UnixMilli())
+				w.Header().Set("Date", date.Format(http.TimeFormat))
+			} else if renew || mode.Load() == 0 {
 				w.Header().Set("Date", rejectionAt.Format(http.TimeFormat))
 			}
 			limit, header := "codex_bengalfox", "X-Codex-Bengalfox"
@@ -231,11 +262,18 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(fmt.Sprintf("server: {port: 0}\nmanagement: {secret-key: test-password}\noauth: {auth-dir: %q}\nresource-catalog: {enabled: true}\n", filepath.ToSlash(authDir))), 0600); err != nil {
 		t.Fatal(err)
 	}
+	cooldowns := coreauth.NewFileCooldownStateStore(filepath.Join(dir, "cooldowns"))
 	open := func() *inventoryHarness {
 		f := newInventoryHarness(t, dir)
 		f.handler.SetQuotaNetwork(quotaNetwork)
 		f.manager.SetConfig(f.server.cfg)
 		f.manager.SetRetryConfig(4, time.Second, 0)
+		if whole && (mode.Load() == 5 || mode.Load() == 16) {
+			f.manager.SetCooldownStateStore(cooldowns)
+			if err := f.manager.RestoreCooldownStates(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
 		f.manager.RegisterExecutor(runtimeexecutor.NewCodexExecutor(f.server.cfg))
 		rt := upstream.Client().Transport.(*http.Transport).Clone()
 		rt.Proxy = nil
@@ -253,6 +291,25 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 		}
 		h := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&f.server.cfg.SDKConfig, f.manager))
 		f.server.engine.POST("/v1/responses", h.Responses)
+		if whole {
+			manager := f.manager
+			f.server.engine.POST("/fixture/pinned", func(c *gin.Context) {
+				for _, a := range manager.List() {
+					if a.Metadata["access_token"] != "quota-A-CANARY" {
+						continue
+					}
+					ctx := handlers.WithPinnedAuthID(c.Request.Context(), a.ID)
+					resp, _, failure := h.ExecuteWithAuthManager(ctx, h.HandlerType(), model, []byte(fmt.Sprintf(`{"model":%q,"input":[]}`, model)), "")
+					if failure != nil {
+						c.Status(failure.StatusCode)
+					} else {
+						c.Data(http.StatusOK, "application/json", resp)
+					}
+					return
+				}
+				c.Status(http.StatusInternalServerError)
+			})
+		}
 		return f
 	}
 	infer := func(f *inventoryHarness, requested string) {
@@ -323,7 +380,11 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 				break
 			}
 		}
-		if !matched || hint.RecheckAtMS != reset*1000 || hint.ObservedAtMS != rejectionAt.UnixMilli() ||
+		wantObservedAt := rejectionAt.UnixMilli()
+		if delayConfirmed.Load() {
+			wantObservedAt = delayedRejectionMS.Load()
+		}
+		if !matched || hint.RecheckAtMS != reset*1000 || hint.ObservedAtMS != wantObservedAt ||
 			hint.RecheckAtMS <= hint.ObservedAtMS || hint.ResetID == "" || (resetID != "" && resetID != hint.ResetID) {
 			t.Fatalf("wrong native reset recheck: %+v", hint)
 		}
@@ -486,19 +547,123 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool) {
 	infer(f, model)
 	if whole {
 		expect(2, 4, other)
-		for _, negative := range []int32{5, 6, 7, 14, 15} {
+		for _, negative := range []int32{5, 6, 7, 14, 15, 16} {
 			f.close()
-			f = open()
 			mode.Store(negative)
+			f = open()
+			if negative == 5 || negative == 16 {
+				var roster struct{ Sources []map[string]any }
+				if err := json.Unmarshal(f.request("credential-quota/sources", 200), &roster); err != nil {
+					t.Fatal(err)
+				}
+				var found bool
+				for _, source := range roster.Sources {
+					if source["subjectId"] == q.SubjectID {
+						quotaStopPost(t, f, source, true, 1, http.StatusOK)
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("missing policy source for unconfirmed quota control")
+				}
+			}
 			started := time.Now()
 			infer(f, model)
 			if negative == 5 && (hangingReads.Load() != 1 || time.Since(started) > time.Second) {
 				t.Fatalf("hung WHAM read delayed healthy fallback: reads=%d delay=%s", hangingReads.Load(), time.Since(started))
 			}
+			if negative == 5 {
+				select {
+				case <-hungCanceled:
+					t.Fatal("WHAM ended before fallback returned")
+				default:
+				}
+				// A second exhausted request must reuse the in-flight confirmation.
+				infer(f, model)
+				if got := hangingReads.Load(); got != 1 {
+					t.Fatalf("pending WHAM confirmation was duplicated: %d reads", got)
+				}
+			}
+			if negative == 16 {
+				select {
+				case <-incompleteServed:
+				case <-time.After(time.Second):
+					t.Fatal("missing incomplete WHAM response")
+				}
+			}
 			readGate(f, 0)
 			infer(f, sibling)
+			if negative == 5 || negative == 16 {
+				f.close()
+				if negative == 5 {
+					select {
+					case <-hungCanceled:
+					case <-time.After(time.Second):
+						t.Fatal("catalog close did not cancel its WHAM read")
+					}
+				}
+				f = open()
+				readGate(f, 0)
+				mode.Store(4)
+				infer(f, model) // A must be selectable after restoring both persistent stores.
+			}
 		}
-		expect(7, 9, 5)
+		expect(11, 11, 6)
+
+		// A physically healthy B is not an alternate for a request hard-pinned
+		// to A. Let WHAM reach its original deadline before reopening the stores.
+		mode.Store(17)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := time.Now()
+		finished := make(chan int, 1)
+		pinned := f
+		go func() {
+			w := httptest.NewRecorder()
+			pinned.server.engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/fixture/pinned", nil).WithContext(ctx))
+			finished <- w.Code
+		}()
+		select {
+		case <-pinnedRead:
+		case <-time.After(time.Second):
+			t.Fatal("pinned request did not start the selected WHAM read")
+		}
+		select {
+		case got := <-finished:
+			if elapsed := time.Since(started); got != http.StatusTooManyRequests || elapsed < 3*time.Second {
+				t.Fatalf("pinned request returned %d at %s, want 429 after the three-second query deadline", got, elapsed)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("pinned request did not return after confirmation")
+		}
+		readGate(f, 0)
+		expect(12, 11, 6)
+
+		// A valid reply that arrives after the healthy request still commits
+		// the same durable evidence; it must not depend on a live request.
+		mode.Store(0)
+		delayConfirmed.Store(true)
+		infer(f, model)
+		select {
+		case <-confirmationStarted:
+		case <-time.After(time.Second):
+			t.Fatal("WHAM confirmation did not start")
+		}
+		readGate(f, 0)
+		resetID = ""
+		close(releaseConfirmation)
+		deadline := time.Now().Add(time.Second)
+		for {
+			if raw := f.request("inference-gates", 200); strings.Contains(string(raw), "quota_windows_exhausted") {
+				readGate(f, 1)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("valid delayed WHAM evidence did not publish")
+			}
+			<-time.After(10 * time.Millisecond)
+		}
+		expect(13, 12, 6)
 	} else {
 		expect(2, 3, other)
 	}

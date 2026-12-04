@@ -23,6 +23,8 @@ func (e *CodexExecutor) codexHTTPBusinessError(ctx context.Context, a *cliproxya
 			// The durable gate owns the stop; a second cooldown for the same
 			// event would only duplicate the restriction.
 			result.credentialScoped = false
+		} else if cliproxyauth.StableCodexQuotaFallback(ctx) != nil {
+			return unconfirmedCodexQuota(result)
 		} else if cliproxyauth.PersistentRetryPilot(ctx) {
 			// The OAuth inference response proves a window rejection. Without
 			// current WHAM confirmation it does not prove every legal funding
@@ -37,5 +39,14 @@ func (e *CodexExecutor) codexHTTPBusinessError(ctx context.Context, a *cliproxya
 			result.credentialScoped = true
 		}
 	}
+	return result
+}
+
+func unconfirmedCodexQuota(result statusErr) statusErr {
+	// Do not write a reboot-persistent reset cooldown as a substitute for
+	// missing proof. Rotate away for this request only.
+	result.credentialScoped = true
+	result.unconfirmedCodexQuota = true
+	result.retryAfter = nil
 	return result
 }

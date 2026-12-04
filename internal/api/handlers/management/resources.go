@@ -51,6 +51,7 @@ func (h *Handler) initializeResourceCatalog() {
 		return
 	}
 	h.resourceCatalog = catalog
+	h.codexQuotaContext, h.cancelCodexQuota = context.WithCancel(context.Background())
 	h.authManager.SetSchedulingInventory(catalog.Snapshot)
 	h.authManager.SetPluginQuotaRejectionObserver(h.observePluginQuotaRejection)
 	h.authManager.SetQuotaExhaustionObserver(h.observeQuotaExhaustion)
@@ -76,11 +77,16 @@ func (h *Handler) initializeResourceCatalog() {
 // CloseResourceCatalog releases instance-local catalog resources at shutdown.
 func (h *Handler) CloseResourceCatalog() error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.resourceCatalog == nil || h.resourceCatalogClosed {
+		h.mu.Unlock()
 		return nil
 	}
 	h.resourceCatalogClosed = true
+	h.cancelCodexQuota()
+	h.mu.Unlock()
+	h.codexQuotaWG.Wait()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.authManager.SetSchedulingInventory(nil)
 	if h.authManager != nil {
 		if store, ok := h.authManager.Storage().(*sdkAuth.FileTokenStore); ok {

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -47,6 +48,62 @@ func (m *Manager) NotifyInferenceAdmissionChanged() {
 // ErrorCodePersistentQuotaGate marks a published pause. MarkResult must not
 // create a second cooldown with the same event's quota reset deadline.
 const ErrorCodePersistentQuotaGate = "persistent_quota_gate"
+
+// ErrorCodeUnconfirmedCodexQuota describes a native rejection whose pause was
+// not proved or published. It excludes the credential for this request only.
+const ErrorCodeUnconfirmedCodexQuota = "unconfirmed_codex_quota"
+
+type codexQuotaFallbackKey struct{}
+
+// StableCodexQuotaFallback returns the local stable attempt's read-only
+// availability check, or nil for an attempt outside this policy. The normal
+// picker and transport still authorize every fallback send.
+func StableCodexQuotaFallback(ctx context.Context) func() bool {
+	ready, _ := ctx.Value(codexQuotaFallbackKey{}).(func() bool)
+	return ready
+}
+
+func (m *Manager) withCodexQuotaFallback(ctx context.Context, a *Auth, providers []string, model string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, tried map[string]struct{}, attemptCount, limit int) context.Context {
+	if a == nil || a.Provider != "codex" || a.SourcePluginID != "" || a.ResourceIdentity == nil || a.AuthKind() != AuthKindOAuth ||
+		m.codexQuotaRejection.Load() == nil || m.HomeEnabled() || PersistentRetryPilot(ctx) {
+		return ctx
+	}
+	// Stream bootstrap can time out independently of its executor. Retain
+	// immutable exclusions and request inputs for the observer, not loop state.
+	excluded := maps.Clone(tried)
+	opts = m.scheduleRequestOptions(req, opts)
+	opts.Metadata = cloneRequestMetadata(opts.Metadata)
+	return context.WithValue(ctx, codexQuotaFallbackKey{}, func() bool {
+		used := attemptCount
+		if RequestBudgetEnforced(ctx) {
+			used = requestBudgetFromContext(ctx).routeCount()
+		}
+		if ctx.Err() != nil || !budgetCanRepeat(ctx) || limit > 0 && used >= limit ||
+			streamReplayForbidden(opts) || requestMayRunHostedTools(req.Payload) || requestMayRunHostedTools(opts.OriginalRequest) {
+			return false
+		}
+		if m.HomeEnabled() || pinnedAuthIDFromMetadata(opts.Metadata) != "" ||
+			len(extractRequestScopedErrorRules(a, m.requestScopedErrorConfig(ctx))) != 0 ||
+			!m.ProviderSchedulingEnforced(ctx, model) && m.hasPluginScheduler() {
+			return false
+		}
+		selector := m.Selector()
+		if affinity, ok := selector.(*SessionAffinitySelector); ok {
+			if affinity.rebindOnNever {
+				// A read-only availability snapshot does not settle every
+				// explicit/derived/LCP hard-binding case. Keep it synchronous.
+				return false
+			}
+			selector = affinity.fallback
+		}
+		if !isBuiltInSelector(selector) {
+			return false
+		}
+		// The existing candidate snapshot supplies admission, funding,
+		// protocol, capability and capacity checks without a speculative pick.
+		return m.scheduledOpportunity(ctx, providers, model, opts, excluded, nil).ready
+	})
+}
 
 type codexQuotaRejectionHolder struct {
 	observe func(context.Context, *Auth, time.Time, resource.CodexQuotaRejection) bool

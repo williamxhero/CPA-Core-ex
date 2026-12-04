@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/resourcecatalog"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/resource"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -42,6 +43,10 @@ type Handler struct {
 	quotaNetwork            credentialquota.NetworkOptions
 	codexCatalogPublisher   CodexCatalogPublisher
 	quotaSlots              chan struct{}
+	codexQuotaContext       context.Context
+	cancelCodexQuota        context.CancelFunc
+	codexQuotaInFlight      map[resource.Target]struct{}
+	codexQuotaWG            sync.WaitGroup
 	resourceCatalog         *resourcecatalog.Catalog
 	resourceCatalogReason   string
 	resourceCatalogClosed   bool
@@ -405,10 +410,10 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 }
 
 type managementAuthConfig struct {
-	allowRemote   bool
-	secretHash    string
-	serverID      string
-	disableIPBan  bool
+	allowRemote  bool
+	secretHash   string
+	serverID     string
+	disableIPBan bool
 }
 
 func (h *Handler) managementAuthSnapshot() managementAuthConfig {

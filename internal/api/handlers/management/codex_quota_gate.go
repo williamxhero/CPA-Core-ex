@@ -20,6 +20,11 @@ func (h *Handler) observeCodexQuotaRejection(ctx context.Context, dispatched *co
 	if h.resourceCatalog == nil || dispatched.ResourceIdentity == nil {
 		return false
 	}
+	fallback := coreauth.StableCodexQuotaFallback(ctx)
+	if fallback != nil {
+		dispatched = dispatched.Clone()
+		dispatched.Storage = nil // The read-only proof must not write shared token metadata.
+	}
 	current := h.currentRuntimeSource(dispatched)
 	if current == nil || !reflect.DeepEqual(dispatched.ResourceIdentity.Targets, current.ResourceIdentity.Targets) {
 		return false
@@ -28,9 +33,20 @@ func (h *Handler) observeCodexQuotaRejection(ctx context.Context, dispatched *co
 	if source.Protocol != "codex-oauth-wham" || source.State != "ready" || source.AccountProvenance != "selected_oauth_account" {
 		return false
 	}
-	if evidence.Model == "" && !h.confirmWholeCodexQuota(ctx, current, source, evidence) {
-		return false
+	if evidence.Model == "" {
+		if fallback != nil {
+			// When fallback is ready, this already-authorized selected read
+			// belongs to the catalog, not the failed inference attempt.
+			return h.runCodexQuotaConfirmation(ctx, current, source, start, evidence, fallback())
+		}
+		if !h.confirmWholeCodexQuota(ctx, current, source, evidence) {
+			return false
+		}
 	}
+	return h.publishCodexQuotaRejection(source, start, evidence)
+}
+
+func (h *Handler) publishCodexQuotaRejection(source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection) bool {
 	handled, err := h.resourceCatalog.ObserveCodexQuotaRejection(source.Binding, source.AuthIndex, source.SourceVersion, start, evidence)
 	if err != nil {
 		log.WithFields(log.Fields{
@@ -43,9 +59,80 @@ func (h *Handler) observeCodexQuotaRejection(ctx context.Context, dispatched *co
 	return handled
 }
 
-// The standard Codex bucket may coexist with separate model limits or
-// spendable credits. Use the selected account's read-only quota operation to
-// establish a provider-wide rejection, under the same bounded query slots.
+// No queue: a single read per credential lifecycle can use an existing quota
+// slot. Without a ready fallback, the first read still waits on the request.
+// Duplicates neither start another read nor claim the in-flight read as proof.
+func (h *Handler) runCodexQuotaConfirmation(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection, fallback bool) bool {
+	if len(source.Targets) != 1 {
+		return false
+	}
+	target := source.Targets[0]
+	h.mu.Lock()
+	if h.resourceCatalogClosed || ctx.Err() != nil {
+		h.mu.Unlock()
+		return false
+	}
+	if _, exists := h.codexQuotaInFlight[target]; exists {
+		h.mu.Unlock()
+		return false
+	}
+	if h.quotaSlots == nil {
+		h.quotaSlots = make(chan struct{}, 4)
+	}
+	slots, network := h.quotaSlots, h.quotaNetwork
+	select {
+	case slots <- struct{}{}:
+	default:
+		h.mu.Unlock()
+		return false
+	}
+	if h.codexQuotaInFlight == nil {
+		h.codexQuotaInFlight = make(map[resource.Target]struct{})
+	}
+	h.codexQuotaInFlight[target] = struct{}{}
+	h.codexQuotaWG.Add(1)
+	parent := h.codexQuotaContext
+	h.mu.Unlock()
+
+	if fallback {
+		// The selected read may outlive the response, but not its deadline
+		// or instance. Do not carry request values into the catalog's work.
+		deadline := time.Now().Add(codexWholeQuotaConfirmTimeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		queryCtx, cancel := context.WithDeadline(parent, deadline)
+		go func() {
+			defer cancel()
+			h.finishCodexQuotaConfirmation(queryCtx, a, source, start, evidence, network, slots)
+		}()
+		return false
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, codexWholeQuotaConfirmTimeout)
+	defer cancel()
+	stop := context.AfterFunc(parent, cancel)
+	defer stop()
+	return h.finishCodexQuotaConfirmation(queryCtx, a, source, start, evidence, network, slots)
+}
+
+func (h *Handler) finishCodexQuotaConfirmation(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource, start time.Time, evidence resource.CodexQuotaRejection, network credentialquota.NetworkOptions, slots chan struct{}) bool {
+	defer func() {
+		h.mu.Lock()
+		delete(h.codexQuotaInFlight, source.Targets[0])
+		<-slots
+		h.mu.Unlock()
+		h.codexQuotaWG.Done()
+	}()
+	if !h.stableCodexQuotaStillCurrent(ctx, a, source) || !h.readWholeCodexQuota(ctx, a, source, evidence, network) {
+		return false
+	}
+	// Serialize publication with catalog shutdown, not with the network read.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.resourceCatalogClosed && h.stableCodexQuotaStillCurrent(ctx, a, source) && h.publishCodexQuotaRejection(source, start, evidence)
+}
+
+// Other existing callers keep synchronous confirmation on the request context.
 func (h *Handler) confirmWholeCodexQuota(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource, evidence resource.CodexQuotaRejection) bool {
 	h.mu.Lock()
 	if h.quotaSlots == nil {
@@ -59,21 +146,34 @@ func (h *Handler) confirmWholeCodexQuota(ctx context.Context, a *coreauth.Auth, 
 	default:
 		return false
 	}
-	// The original inference response has already been read. This budget
-	// applies only to the separate credential-authority acquisition GET.
-	// A real WHAM read takes roughly one to two seconds on this host; the old
-	// 200ms ceiling made every confirmation fail, so the first structured 429
-	// never acquired its durable pause. Keep the read inside the request's
-	// documented three-second active-wait budget.
 	queryCtx, cancel := context.WithTimeout(ctx, codexWholeQuotaConfirmTimeout)
 	defer cancel()
-	obs := credentialquota.Codex(queryCtx, source.Binding, a.Metadata, network)
-	if obs.AccountProvenance != source.AccountProvenance || !codexQuotaConfirmsWholeAccount(obs, evidence, time.Now()) {
+	return h.readWholeCodexQuota(queryCtx, a, source, evidence, network) && h.codexQuotaBindingStillCurrent(queryCtx, a, source)
+}
+
+func (h *Handler) readWholeCodexQuota(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource, evidence resource.CodexQuotaRejection, network credentialquota.NetworkOptions) bool {
+	// The standard bucket may coexist with separate model limits or usable credits.
+	obs := credentialquota.Codex(ctx, source.Binding, a.Metadata, network)
+	return ctx.Err() == nil && obs.AccountProvenance == source.AccountProvenance && codexQuotaConfirmsWholeAccount(obs, evidence, time.Now())
+}
+
+func (h *Handler) stableCodexQuotaStillCurrent(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource) bool {
+	live, ok := h.authManager.GetByID(a.ID)
+	if !ok || live.Disabled || live.Status == coreauth.StatusDisabled ||
+		live.RegistrationEpoch != a.RegistrationEpoch || live.CredentialVersion != a.CredentialVersion {
+		return false
+	}
+	live.Storage = nil
+	return h.codexQuotaBindingStillCurrent(ctx, live, source)
+}
+
+func (h *Handler) codexQuotaBindingStillCurrent(ctx context.Context, a *coreauth.Auth, source resource.QuotaSource) bool {
+	if ctx.Err() != nil {
 		return false
 	}
 	current := h.currentRuntimeSource(a)
 	return current != nil && reflect.DeepEqual(*current.ResourceIdentity, source.Binding) &&
-		h.quotaSource(ctx, current).SourceVersion == source.SourceVersion
+		h.quotaSource(ctx, current).SourceVersion == source.SourceVersion && ctx.Err() == nil
 }
 
 const codexWholeQuotaConfirmTimeout = 3 * time.Second
