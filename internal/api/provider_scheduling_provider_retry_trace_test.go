@@ -73,8 +73,8 @@ func TestProviderSchedulingTraceShowsProviderRetryExhaustion(t *testing.T) {
 		t.Fatalf("trace sweep = %s, want 1; trace %s", ojson.Get(trace, "sweep").Raw, trace)
 	}
 	rows := ojson.Get(trace, "provider_calls").Array()
-	if len(rows) != 1 || ojson.Get(rows[0].Raw, "family").String() != "openai-compatible" || ojson.Get(rows[0].Raw, "calls").Int() != 3 {
-		t.Fatalf("provider calls = %s, want one openai-compatible row with 3 calls; trace %s", ojson.Get(trace, "provider_calls").Raw, trace)
+	if len(rows) != 1 || ojson.Get(rows[0].Raw, "family").String() != "openai-compatible" || ojson.Get(rows[0].Raw, "calls").Int() != 4 {
+		t.Fatalf("provider calls = %s, want one openai-compatible row with 4 calls; trace %s", ojson.Get(trace, "provider_calls").Raw, trace)
 	}
 	if reason := ojson.Get(trace, "provider_switch_reason").String(); reason != "provider_retries_exhausted" {
 		t.Fatalf("switch reason = %q, want provider_retries_exhausted; trace %s", reason, trace)

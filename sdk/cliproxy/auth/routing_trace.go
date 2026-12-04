@@ -69,8 +69,9 @@ type RoutingPilotRecovery struct {
 }
 
 // RoutingProviderCall is one sanitized provider family inside the current sweep.
-// Family uses the same names as scheduling stage rows. Calls is the gate's
-// count for that family, not a second counter.
+// Family uses the same names as scheduling stage rows. Calls is every upstream
+// call in the sweep, including a success and a non-transient failure. It is
+// not the transient 1+n cap.
 type RoutingProviderCall struct {
 	Family string `json:"family"`
 	Calls  int    `json:"calls"`
@@ -395,15 +396,15 @@ func recordPilotRecovery(t *routingTrace, view RoutingPilotRecovery) {
 	t.mu.Unlock()
 }
 
-// recordProviderRetryGate copies the current sweep from the gate that already
-// counts transient calls. It does not keep a second counter.
+// recordProviderRetryGate publishes the sweep's upstream-call counts. The
+// transient cap stays on the gate and is not this counter.
 func recordProviderRetryGate(ctx context.Context, gate *providerRetryGate) {
 	t := routingTraceFromContext(ctx)
 	if t == nil || !t.collect || gate == nil || gate.sweep < 1 {
 		return
 	}
-	totals := make(map[string]int, len(gate.calls))
-	for provider, count := range gate.calls {
+	totals := make(map[string]int, len(gate.traceCalls))
+	for provider, count := range gate.traceCalls {
 		family := schedulingTraceFamily(provider)
 		if family == "" || count <= 0 {
 			continue
@@ -427,6 +428,16 @@ func recordProviderRetryGate(ctx context.Context, gate *providerRetryGate) {
 	t.data.Sweep = &sweep
 	t.data.ProviderCalls = calls
 	t.data.ProviderSwitchReason = reason
+}
+
+// noteUpstreamSuccess counts a completed upstream call and publishes the sweep.
+// Failures are counted in Observe; this covers the call that returned a result.
+func noteUpstreamSuccess(ctx context.Context, gate *providerRetryGate, provider string) {
+	if gate == nil {
+		return
+	}
+	gate.noteTraceCall(provider)
+	recordProviderRetryGate(ctx, gate)
 }
 
 func updateRoutingAccounting(t *routingTrace, accounting RequestBudgetSnapshot) {

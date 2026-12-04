@@ -512,10 +512,15 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				// replays, so the ladder cannot add another 1+n on top.
 				if g := providerRetryGateFromContext(ctx); g != nil && auth != nil {
 					if isStreamRecoveryBufferLimit(err) {
+						// This branch calls noteTransient directly, so the trace
+						// count has to be recorded here. Observe already counts
+						// its own call and must not be counted twice.
 						g.noteTransient(provider, auth.ID, nil)
+						g.noteTraceCall(provider)
 					} else {
 						g.Observe(provider, auth.ID, err)
 					}
+					recordProviderRetryGate(ctx, g)
 				}
 				// Stop the failed provider before selecting a replacement. This is
 				// essential for silent providers whose stream would otherwise remain

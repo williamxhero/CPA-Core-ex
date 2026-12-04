@@ -32,13 +32,16 @@ type providerRetryGate struct {
 	n                int
 	maxRetryInterval time.Duration
 	calls            map[string]int
-	lastAuth         map[string]string
-	retryAfter       map[string]time.Duration
-	exhausted        map[string]struct{}
-	lock             string
-	released         bool
-	bypassLimit      bool
-	onlyAuthID       string
+	// traceCalls counts every upstream call in the sweep. It does not drive the
+	// 1+n cap; calls remains the transient-only budget.
+	traceCalls  map[string]int
+	lastAuth    map[string]string
+	retryAfter  map[string]time.Duration
+	exhausted   map[string]struct{}
+	lock        string
+	released    bool
+	bypassLimit bool
+	onlyAuthID  string
 	// sweep is the 1-based index of this gate's pass. A positive value stops a
 	// reused stream gate from adopting a nested replay's round number.
 	sweep        int
@@ -68,6 +71,7 @@ func newProviderRetryGate(n int, maxRetryInterval time.Duration) *providerRetryG
 		n:                n,
 		maxRetryInterval: maxRetryInterval,
 		calls:            make(map[string]int),
+		traceCalls:       make(map[string]int),
 		lastAuth:         make(map[string]string),
 		retryAfter:       make(map[string]time.Duration),
 		exhausted:        make(map[string]struct{}),
@@ -164,7 +168,14 @@ func (g *providerRetryGate) markStreamReturnObserved() {
 }
 
 func (g *providerRetryGate) Observe(provider, authID string, err error) (stopModels bool) {
-	if g == nil || g.suppressed || err == nil {
+	if g == nil || err == nil {
+		return false
+	}
+	// Every failed upstream call is visible on the trace, including a
+	// non-transient failure and a sweep that must not stay on the provider.
+	// The transient cap below is unchanged.
+	g.noteTraceCall(provider)
+	if g.suppressed {
 		return false
 	}
 	if !providerTransientConsumesRetry(err) {
@@ -173,6 +184,22 @@ func (g *providerRetryGate) Observe(provider, authID string, err error) (stopMod
 	}
 	g.noteTransient(provider, authID, retryAfterFromError(err))
 	return g.n > 0 && g.exhaustedProvider(provider)
+}
+
+// noteTraceCall records one upstream call for the routing trace. It is not
+// gated by n, exhaustion, or suppression, and it does not change the cap.
+func (g *providerRetryGate) noteTraceCall(provider string) {
+	if g == nil {
+		return
+	}
+	key := canonicalSchedulingProvider(provider)
+	if key == "" {
+		return
+	}
+	if g.traceCalls == nil {
+		g.traceCalls = make(map[string]int)
+	}
+	g.traceCalls[key]++
 }
 
 func (g *providerRetryGate) noteTransient(provider, authID string, retryAfter *time.Duration) {
