@@ -470,6 +470,35 @@ func (c *DeferredAPICapture) HasPayload() bool {
 	return c.hasPayloadLocked()
 }
 
+// HasUpstreamFailure reports whether an upstream attempt recorded a transport
+// or protocol error. Client cancellation alone does not count: a caller that
+// disconnects from a healthy stream must not force an error log.
+func (c *DeferredAPICapture) HasUpstreamFailure() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	for _, attempt := range c.attempts {
+		if attempt == nil {
+			continue
+		}
+		for _, raw := range attempt.errors {
+			if !isDeferredClientCancellation(raw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDeferredClientCancellation(raw string) bool {
+	return strings.Contains(strings.ToLower(raw), "context canceled")
+}
+
 func (c *DeferredAPICapture) hasPayloadLocked() bool {
 	for _, attempt := range c.attempts {
 		if attempt != nil && attempt.hasContent() {

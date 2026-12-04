@@ -1440,6 +1440,95 @@ func TestRequestLoggingMiddlewareErrorLogKeepsUpstreamResponseWhenRequestLogDisa
 	})
 }
 
+func TestRequestLoggingMiddleware_UpstreamTransportFailureForcesErrorLogWhenStatusStaysOK(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const upstreamBody = `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"oc-hm-failure-stage"}]}`
+	const eof = `execute host http request: Post "https://opencode.ai/zen/go/v1/chat/completions": EOF`
+
+	serve := func(t *testing.T, logsDir string, upstreamErr error) *httptest.ResponseRecorder {
+		t.Helper()
+		logger := logging.NewFileRequestLogger(false, logsDir, "", 10)
+		cfg := &config.Config{}
+		router := gin.New()
+		router.Use(RequestLoggingMiddleware(logger))
+		router.POST("/v1/chat/completions", func(c *gin.Context) {
+			executorCtx := context.WithValue(context.Background(), "gin", c)
+			helps.RecordAPIRequest(executorCtx, cfg, helps.UpstreamRequestLog{
+				URL:     "https://opencode.ai/zen/go/v1/chat/completions",
+				Method:  http.MethodPost,
+				Headers: http.Header{"Authorization": []string{"Bearer super-secret-oc-hm-token"}},
+				Body:    []byte(upstreamBody),
+			})
+			if upstreamErr != nil {
+				helps.RecordAPIResponseError(executorCtx, cfg, upstreamErr)
+			}
+			c.Header("Content-Type", "text/event-stream")
+			c.Writer.WriteHeader(http.StatusOK)
+			_, _ = c.Writer.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n"))
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek-v4.1-flash","stream":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		return resp
+	}
+
+	t.Run("committed 200 still records the failed upstream stage", func(t *testing.T) {
+		logsDir := t.TempDir()
+		resp := serve(t, logsDir, errors.New(eof))
+		if resp.Code != http.StatusOK {
+			t.Fatalf("response status = %d, want %d", resp.Code, http.StatusOK)
+		}
+		entries, errReadDir := os.ReadDir(logsDir)
+		if errReadDir != nil {
+			t.Fatalf("read logs dir: %v", errReadDir)
+		}
+		var errorLogs []string
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "error-") && strings.HasSuffix(entry.Name(), ".log") {
+				errorLogs = append(errorLogs, filepath.Join(logsDir, entry.Name()))
+			}
+		}
+		if len(errorLogs) != 1 {
+			t.Fatalf("error log count = %d, want 1 (entries=%v)", len(errorLogs), entries)
+		}
+		content, errRead := os.ReadFile(errorLogs[0])
+		if errRead != nil {
+			t.Fatalf("read error log: %v", errRead)
+		}
+		logText := string(content)
+		for _, want := range []string{
+			"=== API REQUEST 1 ===",
+			"Upstream URL: https://opencode.ai/zen/go/v1/chat/completions",
+			upstreamBody,
+			"=== API RESPONSE 1 ===",
+			"Error: " + eof,
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("error log missing %q:\n%s", want, logText)
+			}
+		}
+		if strings.Contains(logText, "super-secret-oc-hm-token") {
+			t.Fatalf("error log leaked the upstream credential:\n%s", logText)
+		}
+	})
+
+	t.Run("client cancellation alone does not force an error log", func(t *testing.T) {
+		logsDir := t.TempDir()
+		resp := serve(t, logsDir, errors.New(`execute host http request: Post "https://opencode.ai/zen/go/v1/chat/completions": context canceled`))
+		if resp.Code != http.StatusOK {
+			t.Fatalf("response status = %d, want %d", resp.Code, http.StatusOK)
+		}
+		entries, errReadDir := os.ReadDir(logsDir)
+		if errReadDir != nil && !os.IsNotExist(errReadDir) {
+			t.Fatalf("read logs dir: %v", errReadDir)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected 0 log files for client cancellation, got: %v", entries)
+		}
+	})
+}
+
 func TestRequestLoggingMiddlewareIsolatesDeferredResponseAcrossStreamCancelAndGinContextReuse(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

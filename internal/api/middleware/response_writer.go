@@ -410,6 +410,12 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 	}
 
 	hasAPIError := w.panicked || hasActionableError(c, finalStatusCode, slicesAPIResponseError)
+	// A stream can commit 200 before the upstream attempt fails. With request
+	// logging disabled, that failure stays invisible unless the deferred
+	// capture itself forces the error log.
+	if !hasAPIError && w.logOnErrorOnly && w.deferredAPICapture != nil && w.deferredAPICapture.HasUpstreamFailure() {
+		hasAPIError = true
+	}
 	forceLog := w.logOnErrorOnly && hasAPIError && !w.logger.IsEnabled()
 	websocketTimelineSource := w.extractWebsocketTimelineSource(c)
 	apiRequestSource := w.extractAPIRequestSource(c)
