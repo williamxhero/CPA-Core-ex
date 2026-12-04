@@ -42,8 +42,8 @@
       "priority": "P1",
       "contract": "Only the selected source contributes actual observed quota windows. Missing windows are not invented; Codex resetCredits are optional evidence from the same read, not a paid balance or a reset action.",
       "surface": ["POST /v8/management/credential-quota/query"],
-      "files": ["internal/api/handlers/management/credential_quota.go", "internal/credentialquota/query.go", "internal/credentialquota/antigravity.go", "internal/credentialquota/codex_percent.go", "sdk/cliproxy/resource/quota.go"],
-      "tests": ["./internal/api::TestCredentialQuotaSelectedOAuthAndFailure", "./internal/api::TestCredentialQuotaAntigravitySelectedOAuth", "./internal/api::TestQwenCLIHTTPRejectsPositiveRoundingOfExhaustedCache"],
+      "files": ["internal/api/handlers/management/credential_quota.go", "internal/credentialquota/query.go", "internal/credentialquota/codex_percent.go", "sdk/cliproxy/resource/quota.go"],
+      "tests": ["./internal/api::TestCredentialQuotaSelectedOAuthAndFailure", "./internal/api::TestQwenCLIHTTPRejectsPositiveRoundingOfExhaustedCache"],
       "forbid": [],
       "guard": {},
       "notes": "Paid credits removed by 86abf841d; the plan and inventory evidence is registered separately as CORE-18."
@@ -121,18 +121,6 @@
       "notes": "#104's wording (retry with uTLS on TLS failure) conflicts with delivered history. At ae6e26763b55^ (68f2337c20ce), ChatGPT HTTPS called Chrome uTLS directly, without a second ChatGPT transport. ae6e26763b55 wraps that same primary and adds one fallback to the standard Go transport via the same proxy/direct route. bf2399d5354e retains that order; the persistent pilot additionally requires a proven pre-HTTP primary failure. Proposed #104 wording: ChatGPT/Codex HTTPS uses Chrome uTLS first and may retry once with standard TLS after an eligible transport failure, without replaying an unreplayable request. The public client test injects one synthetic transport for both attempts; it verifies exact body replay and no replay for a one-shot body, an HTTP response, or cancellation, not TLS fingerprint/order. Private wrapper cases are supplemental, not order evidence."
     },
     {
-      "id": "CORE-11",
-      "title": "Antigravity Hub identity and request scheduling",
-      "priority": "P1",
-      "contract": "Antigravity uses a Hub-family user agent at or above the backend version floor, preserves OAuth-tier entitlement through aliases, and schedules resource exhaustion per request.",
-      "surface": ["Antigravity outbound user agent and model selection", "OAuth aliases", "inference dispatch"],
-      "files": ["internal/misc/antigravity_version.go", "sdk/cliproxy/antigravity_models.go", "sdk/cliproxy/auth/conductor_models.go", "internal/runtime/executor/antigravity_executor.go", "sdk/cliproxy/auth/conductor_stream.go"],
-      "tests": ["./internal/misc::TestAntigravityUserAgentUsesHubFamily", "./internal/misc::TestAntigravityFallbackVersionMeetsBackendFloor", "./sdk/cliproxy::TestAntigravityArgonEffortOnWire", "./internal/api::TestProviderSchedulingAntigravityGeneric429DoesNotWriteCooldownOrSwitchKeys"],
-      "forbid": [],
-      "guard": {},
-      "notes": "v8.1.0 raises the bundled Hub version and binds updater proxy settings to the service lifecycle; this is not a lowered version floor."
-    },
-    {
       "id": "CORE-12",
       "title": "Plugin executor continuity and dispatch accounting",
       "priority": "P1",
@@ -196,10 +184,10 @@
       "id": "CORE-17",
       "title": "Gemini stream methods and Claude tool errors",
       "priority": "P2",
-      "contract": "Gemini streaming dispatch uses a route with the matching protocol method, and Claude tool_result error semantics survive conversion to Antigravity/Gemini.",
+      "contract": "Gemini streaming dispatch uses a route with the matching protocol method, and Claude tool_result error semantics survive conversion to Gemini.",
       "surface": ["Gemini streamGenerateContent", "Claude tool_result translation"],
-      "files": ["sdk/cliproxy/auth/provider_scheduling_capabilities.go", "internal/runtime/executor/helps/json_retry_helpers.go", "internal/translator/antigravity/claude/antigravity_claude_request.go", "internal/translator/gemini/claude/gemini_claude_request.go", "internal/util/claude_tool_result.go"],
-      "tests": ["./internal/api::TestProviderSchedulingGeminiStreamUsesCompatibleUpstream", "./internal/translator/antigravity/claude::TestConvertClaudeRequestToAntigravity_PreservesToolResultErrors", "./internal/translator/gemini/claude::TestConvertClaudeRequestToGemini_PreservesToolResultErrors"],
+      "files": ["sdk/cliproxy/auth/provider_scheduling_capabilities.go", "internal/runtime/executor/helps/json_retry_helpers.go", "internal/translator/gemini/claude/gemini_claude_request.go", "internal/util/claude_tool_result.go"],
+      "tests": ["./internal/api::TestProviderSchedulingGeminiStreamUsesCompatibleUpstream", "./internal/translator/gemini/claude::TestConvertClaudeRequestToGemini_PreservesToolResultErrors"],
       "forbid": [],
       "guard": {},
       "notes": "v8.1.0 also handles document media in tool results; error semantics are still tested at the conversion boundary."

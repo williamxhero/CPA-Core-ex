@@ -1,0 +1,25 @@
+# Antigravity scope exclusion (#104 / #120)
+
+[Maintainer scope decision](https://github.com/williamxhero/CPA/issues/104#issuecomment-7413747865): #104 now covers 91 active requirements across the five repositories, plus the two existing retired records, with 29 P0. Core has 20 active requirements (3 P0), down from 21. `CORE-11` is reserved for its historical Antigravity contract: it is excluded from this SPEC, not retired as product behavior. Do not reuse the ID. The original `docs/fork/requirements.json` is preserved at `60630fbd97b3f5ef88f78e8a6d441bdb17aed901` (tree `0c2b187d2cdacf0cd5f2b1d7bc50abcaedec7d12`). The [historical review](https://github.com/williamxhero/CPA/issues/120#issuecomment-7413579526) of the unmerged `e43f6005a8fb2972e6ab93fcad1a33cc932d32a3` checkpoint is not evidence for this candidate.
+
+- `CORE-02`: no Antigravity-only anchors or nodes at this base. The inventory fixture covers eight non-Antigravity configuration families and a Codex file. The copied-envelope and late observation tests use Codex, as does the selected-catalog refresh. Keep both the common identity contract and its evidence.
+- `CORE-04`: only the Antigravity quota adapter and its selected OAuth test leave the mapping. Shared query anchors, selected Codex windows/reset credits, and Qwen evidence remain.
+- `CORE-17`: only Claude-to-Antigravity conversion leaves the mapping. Gemini method selection and Claude-to-Gemini error semantics remain. Keep shared helpers, including the retry helper used by the Gemini executor.
+- `CORE-08` at this base has no Antigravity continuation mapping from the unmerged checkpoint. Keep its shared recovery/replay rules and non-Antigravity evidence. No product source, tests, enablement, or historical evidence was removed.
+
+## #125 handoff: exact test exclusions, not a failure baseline
+
+The two known provider-exclusive failures below were reproduced on the exact base, not rerun for this docs-only change. Evidence: [#120 focused retest](https://github.com/williamxhero/CPA/issues/120#issuecomment-7408143443); local `.worktrees/spec104-120-combined-retest/handlers.result.json` (exit 1, two failures, no skips) and `handlers.stdout.log`. Both tests use only Antigravity credits with synthetic credentials. The other rows are former registry mappings identified by source inspection, not additional failures.
+
+| Core Go package | Exact top-level test | Evidence / exclusion reason |
+|---|---|---|
+| `./sdk/api/handlers` | `TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredContinueRuleRotates` | Known fail: explicit `continue` returned 403 `VALIDATION_REQUIRED` instead of rotating to the second Antigravity credential (`antigravity_credits_issue7658_test.go:329`). |
+| `./sdk/api/handlers` | `TestExecuteStreamWithAuthManager_IncompleteSSEBeforeRequestScopedStopDoesNotReplay` | Known fail: explicit `stop` leaked the second Antigravity credential's `response.completed` event instead of returning no data (`antigravity_credits_issue7658_test.go:395`). |
+| `./internal/api` | `TestCredentialQuotaAntigravitySelectedOAuth` | Former CORE-04 node; hits only the Antigravity `retrieveUserQuotaSummary` adapter, including stale binding rejection. |
+| `./internal/api` | `TestProviderSchedulingAntigravityGeneric429DoesNotWriteCooldownOrSwitchKeys` | Former CORE-11 node; both stream/non-stream cases use only Antigravity credentials. |
+| `./internal/misc` | `TestAntigravityUserAgentUsesHubFamily` | Former CORE-11 node; Antigravity-specific UA literals. |
+| `./internal/misc` | `TestAntigravityFallbackVersionMeetsBackendFloor` | Former CORE-11 node; Antigravity-specific version floor. |
+| `./sdk/cliproxy` | `TestAntigravityArgonEffortOnWire` | Former CORE-11 node; uses only the Antigravity executor and its OAuth aliases, despite the Gemini model name. |
+| `./internal/translator/antigravity/claude` | `TestConvertClaudeRequestToAntigravity_PreservesToolResultErrors` | Former CORE-17 node; exercises only Claude-to-Antigravity output. |
+
+This is a seed inventory, not an exhaustive Go test census. Recheck exclusions against the integration tree before #125: match exact package and test names (or exact provider-only subtest paths when separable), log each name and reason as **scope excluded**, never as PASS, and do not omit a package, file, prefix, or mixed parent simply because its name mentions Antigravity. For example, `TestSessionAffinityMixedPoolSubagentInheritsParentAcrossProviders` in `./sdk/cliproxy/auth` also asserts Claude behavior and is not a whole-test exclusion. If mixed coverage cannot be separated without losing other providers' assertions, keep that boundary unresolved rather than claiming it passed or dropping it. Gemini/OpenAI-compatible empty-stream handling, credential-budget termination, Home admission, the intermittent Chat Incident, and CORE-05 are not provider exclusions; CORE-05 has separate ownership. The CORE-01 full-run note is historical, from before this scope change. No current Core or five-repository L2 result is implied. Label the eventual gate “five-repository full regression within authorized scope, excluding Antigravity.”
