@@ -413,6 +413,12 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 		if err := m.getContinuityClock().Wait(ctx, wait); err != nil {
 			return false, err
 		}
+	} else if ctx != nil {
+		// A zero wait does not enter the clock, so a canceled context would
+		// otherwise put the same credential back into the sweep.
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 	}
 	if authID != "" {
 		delete(tried, authID)

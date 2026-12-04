@@ -345,6 +345,29 @@ func TestExecuteProviderRetry_SameCredentialWaitsCooldownOrRetryAfter(t *testing
 	}
 }
 
+func TestRearmSameProviderCredentialCanceledContextDoesNotRearm(t *testing.T) {
+	disableTransientCooldown(t)
+	manager := NewManager(nil, nil, nil)
+	const provider = "rearm-cancel"
+	const authID = "rearm-cancel-auth"
+	gate := newProviderRetryGate(1, time.Hour)
+	gate.lock = provider
+	gate.lastAuth[provider] = authID
+	tried := map[string]struct{}{authID: {}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	again, err := manager.rearmSameProviderCredential(ctx, gate, tried, "model")
+	if again || err != context.Canceled {
+		t.Fatalf("again=%v err=%v, want false and context.Canceled", again, err)
+	}
+	if _, ok := tried[authID]; !ok {
+		t.Fatal("canceled context removed the tried credential")
+	}
+	if gate.released || gate.bypassLimit || gate.onlyAuthID != "" {
+		t.Fatalf("canceled context rearmed the gate: released=%v bypass=%v pin=%q", gate.released, gate.bypassLimit, gate.onlyAuthID)
+	}
+}
+
 func TestProviderRetryTraceShowsRetryAfterExceeded(t *testing.T) {
 	disableTransientCooldown(t)
 	model := "provider-retry-after-exceeded"
