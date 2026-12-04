@@ -627,6 +627,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	if h.AuthManager.HomeEnabled() || coreauth.RequestBudgetEnforced(ctx) {
 		maxBootstrapRetries = 0
 	}
+	retryCtx := ctx
 	for bootstrapRetries := 0; !streamCanceledBeforeRead; {
 		readInitialStreamChunks()
 		if streamCanceledBeforeRead || bootstrapErr != nil || bootstrapStreamErr == nil {
@@ -646,11 +647,22 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				break
 			}
 		}
+		// Only this handler can confirm that no complete Responses frame was
+		// deliverable. The auth manager owns the rule and route exclusion.
+		// With stream interceptors, a buffered fragment does not prove that
+		// an earlier, complete upstream frame wasn't dropped or rewritten.
+		incompleteSSE := !streamInterceptorsActive && responseSSEValidator != nil && len(responseSSEValidator.pending) > 0
+		nextCtx, creditsContinue := h.AuthManager.AntigravityCreditsBootstrapRetryContext(retryCtx, bootstrapStreamErr, opts, incompleteSSE)
+		if nextCtx == nil {
+			bootstrapErr = executionErrorMessage(coreauth.RoutingErrorForResponse(ctx, bootstrapStreamErr))
+			break
+		}
+		retryCtx = nextCtx
 		bootstrapRetries++
-		retryResult, retryErr := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
+		retryResult, retryErr := h.AuthManager.ExecuteStream(retryCtx, providers, req, opts)
 		if retryErr != nil {
 			originalBootstrapErr := executionErrorMessage(coreauth.RoutingErrorForResponse(ctx, bootstrapStreamErr))
-			if isAuthSelectionUnavailable(retryErr) && originalBootstrapErr.StatusCode >= http.StatusInternalServerError {
+			if isAuthSelectionUnavailable(retryErr) && (creditsContinue || originalBootstrapErr.StatusCode >= http.StatusInternalServerError) {
 				bootstrapErr = originalBootstrapErr
 			} else {
 				bootstrapErr = executionErrorMessage(coreauth.RoutingErrorForResponse(ctx, enrichAuthSelectionError(retryErr, providers, normalizedModel)))
