@@ -1,5 +1,7 @@
 package auth
 
+// fork-requirement: CORE-08
+
 import (
 	"context"
 	"errors"
