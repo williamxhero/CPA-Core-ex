@@ -945,3 +945,9 @@ func TestBuildConfigChangeDetails_SensitivePatternsReplace(t *testing.T) {
 		t.Fatalf("expected no diff between nil and empty SensitivePatternsReplace slices, got %v", noDiff)
 	}
 }
+
+func TestBuildConfigChangeDetails_ProviderTransientRetries(t *testing.T) {
+	oldCfg := &config.Config{ProviderTransientRetries: 6}
+	newCfg := &config.Config{ProviderTransientRetries: 0}
+	expectContains(t, BuildConfigChangeDetails(oldCfg, newCfg), "provider-transient-retries: 6 -> 0")
+}

@@ -6,4 +6,9 @@ const (
 	DefaultAuthDir               = "~/.cli-proxy-api"
 	DefaultDiscoveryServiceType  = "_ai-gateway._tcp"
 	DefaultKVStorePath           = "kv.db"
+
+	// DefaultProviderTransientRetries is used when provider-transient-retries is absent.
+	DefaultProviderTransientRetries = 6
+	// MaxProviderTransientRetries is the largest accepted provider-transient-retries value.
+	MaxProviderTransientRetries = 20
 )

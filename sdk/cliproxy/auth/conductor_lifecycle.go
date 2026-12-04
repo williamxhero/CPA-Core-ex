@@ -33,6 +33,21 @@ func (m *Manager) SetRetryConfig(retry int, maxRetryInterval time.Duration, maxR
 	m.maxRetryInterval.Store(maxRetryInterval.Nanoseconds())
 }
 
+// ProviderTransientRetries returns the same-provider transient retry count from
+// the latest applied config snapshot. The result is a copy: a request that
+// reads it at start keeps that count if a later reload changes the snapshot.
+// A missing key is stored as DefaultProviderTransientRetries by config loading.
+func (m *Manager) ProviderTransientRetries() int {
+	if m == nil {
+		return internalconfig.DefaultProviderTransientRetries
+	}
+	cfg := m.runtimeConfigSnapshot()
+	if cfg == nil {
+		return internalconfig.DefaultProviderTransientRetries
+	}
+	return cfg.ProviderTransientRetries
+}
+
 // SetUpstreamErrorRetryLimit configures the shared transient-upstream retry
 // policy. A negative value other than -1 is normalized to unlimited (-1).
 func (m *Manager) SetUpstreamErrorRetryLimit(limit int) {

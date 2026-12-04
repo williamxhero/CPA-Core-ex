@@ -139,6 +139,12 @@ type Config struct {
 	// additional attempts. The default is -1.
 	UpstreamErrorRetryLimit int `yaml:"upstream-error-retry-limit" json:"upstream-error-retry-limit"`
 
+	// ProviderTransientRetries is how many times one request may retry a
+	// transient failure on the same provider. 0 switches provider immediately.
+	// The legal range is 0 through MaxProviderTransientRetries. A missing key
+	// uses DefaultProviderTransientRetries.
+	ProviderTransientRetries int `yaml:"provider-transient-retries" json:"provider-transient-retries"`
+
 	// QuotaExceeded defines the behavior when a quota is exceeded.
 	QuotaExceeded QuotaExceeded `yaml:"quota-exceeded" json:"quota-exceeded"`
 

@@ -288,6 +288,12 @@ routing:
     # -1 = unlimited, 0 = no additional retry, positive values count retries.
     upstream-error-retry-limit: -1
 
+    # Extra attempts on the same provider after a transient failure
+    # (408/500/502/503/504/520-526, or a dropped connection before any client
+    # output). 0 switches provider on the first failure. The default is 6,
+    # so one provider is called at most 7 times in a scan. Allowed: 0 through 20.
+    provider-transient-retries: 6
+
   cooldown:
     # When true, disable auth/model cooldown scheduling globally (prevents blackout windows after failure states).
     # A credential/provider disable-cooling value, when present, overrides this global value.

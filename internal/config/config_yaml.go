@@ -590,6 +590,8 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		switch fullPath {
 		case "error-logs-max-files":
 			return node.Value == "10"
+		case "provider-transient-retries", "routing.retry.provider-transient-retries":
+			return node.Value == strconv.Itoa(DefaultProviderTransientRetries)
 		case "claude.session-date-pin-days":
 			return node.Value == strconv.Itoa(DefaultClaudeSessionDatePinDays)
 		}

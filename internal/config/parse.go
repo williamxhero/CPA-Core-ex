@@ -32,6 +32,7 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	cfg.SaveCooldownStatus = false
 	cfg.TransientErrorCooldownSeconds = 0
 	cfg.UpstreamErrorRetryLimit = -1
+	cfg.ProviderTransientRetries = DefaultProviderTransientRetries
 	cfg.DisableImageGeneration = DisableImageGenerationOff
 	cfg.WebsocketAuth = true
 	cfg.Pprof.Enable = false
