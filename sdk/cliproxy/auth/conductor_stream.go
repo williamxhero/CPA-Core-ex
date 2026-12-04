@@ -513,6 +513,15 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				activeReplay = replay
 			}
 			if retryable(err) {
+				// The call that just failed shares the sweep gate with later
+				// replays, so the ladder cannot add another 1+n on top.
+				if g := providerRetryGateFromContext(ctx); g != nil && auth != nil {
+					if isStreamRecoveryBufferLimit(err) {
+						g.noteTransient(provider, auth.ID, nil)
+					} else {
+						g.Observe(provider, auth.ID, err)
+					}
+				}
 				// Stop the failed provider before selecting a replacement. This is
 				// essential for silent providers whose stream would otherwise remain
 				// alive while the client is waiting for recovery.

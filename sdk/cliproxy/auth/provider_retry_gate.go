@@ -11,9 +11,11 @@ import (
 )
 
 // providerRetryGate is one sweep's same-provider transient retry budget.
-// A sweep is a single executeMixedOnce / executeCountMixedOnce round (and,
-// later, one stream round). The caller freezes n at request start and builds
-// a new gate for every sweep, so the count resets when the next sweep begins.
+// A sweep is one executeMixedOnce, executeCountMixedOnce, or
+// executeStreamMixedOnce round. The caller freezes n at request start and
+// builds a new gate for every sweep, so the count resets when the next sweep
+// begins. Nested stream replays reuse the sweep gate already on the context
+// so the replay ladder cannot multiply the same budget.
 //
 // The gate only counts, locks, and decides the wait. It does not know whether
 // the call was streaming, scheduled, or a token count.
@@ -37,7 +39,12 @@ type providerRetryGate struct {
 	released         bool
 	bypassLimit      bool
 	onlyAuthID       string
+	// suppressed keeps today's immediate switch when a stream must not be
+	// replayed (output already committed is handled by the caller).
+	suppressed bool
 }
+
+type providerRetryGateKey struct{}
 
 type frozenProviderRetries struct {
 	n                int
@@ -66,6 +73,9 @@ func (m *Manager) withFrozenProviderRetries(ctx context.Context) context.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if _, ok := ctx.Value(frozenProviderRetriesKey{}).(frozenProviderRetries); ok {
+		return ctx
+	}
 	n := 0
 	var maxWait time.Duration
 	if m != nil {
@@ -73,6 +83,43 @@ func (m *Manager) withFrozenProviderRetries(ctx context.Context) context.Context
 		_, _, maxWait = m.retrySettings()
 	}
 	return context.WithValue(ctx, frozenProviderRetriesKey{}, frozenProviderRetries{n: n, maxRetryInterval: maxWait})
+}
+
+func withProviderRetryGate(ctx context.Context, gate *providerRetryGate) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, providerRetryGateKey{}, gate)
+}
+
+func providerRetryGateFromContext(ctx context.Context) *providerRetryGate {
+	if ctx == nil {
+		return nil
+	}
+	gate, _ := ctx.Value(providerRetryGateKey{}).(*providerRetryGate)
+	return gate
+}
+
+// streamSameProviderRetryAllowed reports whether a failed stream may stay on
+// its provider. Requests that cannot be replayed keep the immediate switch.
+func streamSameProviderRetryAllowed(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	if streamReplayForbidden(opts) {
+		return false
+	}
+	if requestMayRunHostedTools(req.Payload) || requestMayRunHostedTools(opts.OriginalRequest) {
+		return false
+	}
+	return true
+}
+
+// suppressStay disables same-provider locking for this sweep. Counts already
+// recorded stay recorded; later failures no longer lock or consume the budget.
+func (g *providerRetryGate) suppressStay() {
+	if g == nil {
+		return
+	}
+	g.suppressed = true
+	g.releaseStay()
 }
 
 func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate {
@@ -96,7 +143,7 @@ func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate 
 // stopModels is set only after this provider has used 1+n transient calls and
 // n is positive, so n == 0 does not interrupt model-alias fallback.
 func (g *providerRetryGate) Observe(provider, authID string, err error) (stopModels bool) {
-	if g == nil || err == nil {
+	if g == nil || g.suppressed || err == nil {
 		return false
 	}
 	if !providerTransientConsumesRetry(err) {
@@ -108,7 +155,7 @@ func (g *providerRetryGate) Observe(provider, authID string, err error) (stopMod
 }
 
 func (g *providerRetryGate) noteTransient(provider, authID string, retryAfter *time.Duration) {
-	if g == nil || g.n <= 0 {
+	if g == nil || g.suppressed || g.n <= 0 {
 		return
 	}
 	key := canonicalSchedulingProvider(provider)

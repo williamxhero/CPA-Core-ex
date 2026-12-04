@@ -626,6 +626,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx, opts = m.setupRequestBudget(ctx, req, opts)
+	ctx = m.withFrozenProviderRetries(ctx)
 	if m.HomeEnabled() {
 		if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 			defer unlockSession()
@@ -1745,19 +1746,38 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	var lastErr error
 	var upstreamErr error
 	var routeReservation *routeReservation
+	gate := providerRetryGateFromContext(ctx)
+	if gate == nil {
+		gate = m.newProviderRetrySweep(ctx)
+		ctx = withProviderRetryGate(ctx, gate)
+	}
+	// Pilot owns its cadence. The shared gate must not add another same-provider
+	// stay or the default cooldown on top of that scheduler.
+	if !streamSameProviderRetryAllowed(req, opts) || PersistentRetryPilot(ctx) {
+		gate.suppressStay()
+	}
+	var retryModel string
 	defer func() { routeReservation.release() }()
 	var roundTiming homeRetryRoundTiming
 	for {
 		routeReservation.release()
 		routeReservation = nil
 		allowSameAuthRetry := homeMode && !(RequestBudgetEnforced(ctx) && requestSentToCredential(ctx, lastHomeAuthID)) && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
-		if roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) && !allowSameAuthRetry {
-			if lastErr != nil {
-				preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
-				if homeMode {
-					return nil, markHomeRetryRoundExhausted(preferredErr, roundTiming.RetryAfter(), !RequestBudgetEnforced(ctx))
+		if homeMode {
+			if roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) && !allowSameAuthRetry {
+				if lastErr != nil {
+					return nil, markHomeRetryRoundExhausted(preferredExecutionAttemptError(lastErr, upstreamErr), roundTiming.RetryAfter(), !RequestBudgetEnforced(ctx))
 				}
-				return nil, preferredErr
+				return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
+			}
+		} else if !gate.consumeBypass() && roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) {
+			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+				return nil, errRearm
+			} else if again {
+				continue
+			}
+			if lastErr != nil {
+				return nil, preferredExecutionAttemptError(lastErr, upstreamErr)
 			}
 			return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
@@ -1785,13 +1805,34 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				provider = selection.Provider
 			}
 		} else {
-			auth, executor, provider, errPick = m.pickNextMixedForInference(ctx, providers, routeModel, pickOpts, tried)
+			pickProviders := gate.Narrow(providers)
+			if len(pickProviders) == 0 {
+				if streamReplayDisabled(ctx) {
+					return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
+				}
+				if lastErr != nil {
+					return nil, preferredExecutionAttemptError(lastErr, upstreamErr)
+				}
+				return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
+			}
+			if pin := gate.pinnedAuth(); pin != "" {
+				pickOpts = pinProviderRetryAuth(pickOpts, pin)
+			}
+			auth, executor, provider, errPick = m.pickNextMixedForInference(ctx, pickProviders, routeModel, pickOpts, tried)
 			if errPick == nil {
 				routeReservation = takeRouteReservation(pickOpts)
 				updateInFlightScopeProvider(ctx, provider)
+				gate.clearPin()
 			}
 		}
 		if errPick != nil {
+			if !homeMode {
+				if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+					return nil, errRearm
+				} else if again {
+					continue
+				}
+			}
 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 			var homeCooldown *homeDispatchRetryAfterError
 			if homeMode && lastErr != nil && errors.As(errPick, &homeCooldown) && homeCooldown != nil {
@@ -2077,6 +2118,10 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 			if errCtx := execCtx.Err(); errCtx != nil && ctx != nil && ctx.Err() != nil {
 				return nil, errCtx
+			}
+			if !homeMode {
+				retryModel = routeModel
+				gate.Observe(provider, auth.ID, errStream)
 			}
 			if okAction {
 				lastErr = errStream
