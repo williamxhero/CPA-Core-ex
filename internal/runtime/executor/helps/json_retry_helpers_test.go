@@ -112,10 +112,31 @@ func TestParseGoogleRetryAfter_PrecedenceAndHeaders(t *testing.T) {
 		want    *time.Duration
 	}{
 		{
-			name:    "non-429 ignores Retry-After and RetryInfo",
+			name:    "transient 503 forwards Retry-After and ignores RetryInfo",
 			status:  http.StatusServiceUnavailable,
-			headers: http.Header{"Retry-After": []string{"2190"}},
+			headers: http.Header{"Retry-After": []string{"2"}},
 			body:    `{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2190s"}]}}`,
+			want:    wantDuration(2 * time.Second),
+		},
+		{
+			name:    "transient 503 ignores RetryInfo without Retry-After",
+			status:  http.StatusServiceUnavailable,
+			headers: nil,
+			body:    `{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2190s"}]}}`,
+			want:    nil,
+		},
+		{
+			name:    "transient 502 without header stays nil",
+			status:  http.StatusBadGateway,
+			headers: nil,
+			body:    `{"error":{"code":502,"message":"Please retry in 10s."}}`,
+			want:    nil,
+		},
+		{
+			name:    "non-positive Retry-After on a transient status is discarded",
+			status:  http.StatusServiceUnavailable,
+			headers: http.Header{"Retry-After": []string{"0"}},
+			body:    `{"error":{"code":503}}`,
 			want:    nil,
 		},
 		{

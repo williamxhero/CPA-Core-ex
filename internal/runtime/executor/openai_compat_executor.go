@@ -1474,10 +1474,6 @@ func newOpenAICompatStatusError(status int, headers http.Header, body []byte) st
 	}
 }
 
-// openAICompatRetryAfter preserves the provider's standard Retry-After signal.
-// Some OpenAI-compatible providers omit that header for explicit per-minute
-// token limits; in that narrow case a one-minute fallback prevents immediate
-// replay of the same large request while keeping the retry wait bounded.
 // parseRetryAfterHeader parses an HTTP Retry-After header in either the
 // delay-seconds or HTTP-date form. A present, valid value always yields a
 // non-nil result so that an explicit immediate retry (0 seconds or a past
@@ -1511,12 +1507,19 @@ func parseRetryAfterHeader(headers http.Header, now time.Time) *time.Duration {
 	return nil
 }
 
+// openAICompatRetryAfter preserves the provider's standard Retry-After signal
+// on 429 and the same transient statuses Codex honours. Some
+// OpenAI-compatible providers omit that header for explicit per-minute token
+// limits; in that narrow 429 case a one-minute fallback prevents immediate
+// replay of the same large request while keeping the retry wait bounded.
 func openAICompatRetryAfter(status int, headers http.Header, body []byte, now time.Time) *time.Duration {
+	if helps.RetryAfterHeaderApplies(status) {
+		if retryAfter := parseRetryAfterHeader(headers, now); retryAfter != nil {
+			return retryAfter
+		}
+	}
 	if status != http.StatusTooManyRequests {
 		return nil
-	}
-	if retryAfter := parseRetryAfterHeader(headers, now); retryAfter != nil {
-		return retryAfter
 	}
 
 	code := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.code").String()))

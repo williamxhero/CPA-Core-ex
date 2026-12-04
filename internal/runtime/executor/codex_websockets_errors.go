@@ -206,18 +206,7 @@ func isCodexWebsocketConnectionLimitError(payload []byte) bool {
 }
 
 func shouldParseCodexRetryAfterHeader(statusCode int) bool {
-	switch statusCode {
-	case http.StatusTooManyRequests,
-		http.StatusRequestTimeout,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout,
-		520, 521, 522, 523, 524, 525, 526:
-		return true
-	default:
-		return false
-	}
+	return helps.RetryAfterHeaderApplies(statusCode)
 }
 
 func parseCodexWebsocketErrorHeaders(payload []byte) http.Header {

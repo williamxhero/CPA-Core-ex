@@ -35,20 +35,42 @@ func DeleteJSONFieldDoc(doc *ojson.Doc, key string) bool {
 	return util.DeleteJSONDocIfExists(doc, key) == nil
 }
 
-// ParseGoogleRetryAfter extracts a positive retry delay for HTTP 429 responses
-// from structured Google RPC error details, standard HTTP Retry-After headers,
-// or human-readable error messages.
+// RetryAfterHeaderApplies reports whether status carries a standard Retry-After
+// hint. The set is the one Codex already honours: 429, plus the transient
+// statuses 408, 500, 502, 503, 504, and 520-526.
+func RetryAfterHeaderApplies(statusCode int) bool {
+	switch statusCode {
+	case http.StatusTooManyRequests,
+		http.StatusRequestTimeout,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, 521, 522, 523, 524, 525, 526:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseGoogleRetryAfter extracts a positive retry delay. HTTP 429 responses
+// consult structured Google RPC error details, the Retry-After header, then
+// the human-readable message. Other statuses in RetryAfterHeaderApplies
+// forward only a positive Retry-After header; quota body hints stay 429-only.
 func ParseGoogleRetryAfter(statusCode int, headers http.Header, errorBody []byte, now time.Time) *time.Duration {
-	if statusCode != http.StatusTooManyRequests {
-		return nil
+	if statusCode == http.StatusTooManyRequests {
+		if delay := parseGoogleStructuredRetryDelay(errorBody, false); delay != nil {
+			return delay
+		}
+		if delay := parsePositiveRetryAfterHeader(headers, now); delay != nil {
+			return delay
+		}
+		return parseGoogleMessageRetryDelay(errorBody, false)
 	}
-	if delay := parseGoogleStructuredRetryDelay(errorBody, false); delay != nil {
-		return delay
+	if RetryAfterHeaderApplies(statusCode) {
+		return parsePositiveRetryAfterHeader(headers, now)
 	}
-	if delay := parsePositiveRetryAfterHeader(headers, now); delay != nil {
-		return delay
-	}
-	return parseGoogleMessageRetryDelay(errorBody, false)
+	return nil
 }
 
 // ParseAntigravityRecovery trusts only one HTTP Retry-After field or typed

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -59,9 +60,47 @@ func TestOpenAICompatRetryAfter(t *testing.T) {
 			body:   `{"error":{"code":"rate_limit"}}`,
 		},
 		{
-			name:    "non-429 ignores header",
+			name:    "transient 503 forwards positive retry-after",
 			status:  http.StatusServiceUnavailable,
-			headers: http.Header{"Retry-After": {"30"}},
+			headers: http.Header{"Retry-After": {"2"}},
+			want:    durationPointer(2 * time.Second),
+		},
+		{
+			name:   "transient 502 without header stays nil",
+			status: http.StatusBadGateway,
+		},
+		{
+			name:    "transient http-date uses the same parser",
+			status:  http.StatusServiceUnavailable,
+			headers: http.Header{"Retry-After": {now.Add(2 * time.Second).Format(http.TimeFormat)}},
+			want:    durationPointer(2 * time.Second),
+		},
+		{
+			name:    "429 zero seconds stays an explicit zero",
+			status:  http.StatusTooManyRequests,
+			headers: http.Header{"Retry-After": {"0"}},
+			want:    durationPointer(0),
+		},
+		{
+			name:    "transient zero seconds stays an explicit zero",
+			status:  http.StatusServiceUnavailable,
+			headers: http.Header{"Retry-After": {"0"}},
+			want:    durationPointer(0),
+		},
+		{
+			name:    "negative retry-after is discarded",
+			status:  http.StatusBadGateway,
+			headers: http.Header{"Retry-After": {"-5"}},
+		},
+		{
+			name:   "transient status does not invent the TPM fallback",
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":{"code":"ModelAccountTpmRateLimitExceeded","message":"TPM limit exceeded"}}`,
+		},
+		{
+			name:    "status outside the transient set ignores the header",
+			status:  http.StatusBadRequest,
+			headers: http.Header{"Retry-After": {"2"}},
 		},
 	}
 
@@ -76,6 +115,22 @@ func TestOpenAICompatRetryAfter(t *testing.T) {
 			}
 			if got == nil || *got != *test.want {
 				t.Fatalf("retry-after = %v, want %v", got, *test.want)
+			}
+		})
+	}
+
+	for _, status := range []int{
+		http.StatusRequestTimeout,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, 521, 522, 523, 524, 525, 526,
+	} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			got := openAICompatRetryAfter(status, http.Header{"Retry-After": {"2"}}, nil, now)
+			if got == nil || *got != 2*time.Second {
+				t.Fatalf("status %d retry-after = %v, want 2s", status, got)
 			}
 		})
 	}
@@ -133,6 +188,80 @@ func TestOpenAICompatExecutorPropagatesRetryAfter(t *testing.T) {
 			retryable, ok := errExecute.(interface{ RetryAfter() *time.Duration })
 			if !ok || retryable.RetryAfter() == nil || *retryable.RetryAfter() != 7*time.Second {
 				t.Fatalf("retry-after = %v, want 7s", retryable)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatExecutorPropagatesTransientRetryAfter(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		header string
+		want   *time.Duration
+	}{
+		{name: "503 with retry-after", status: http.StatusServiceUnavailable, header: "2", want: durationPointer(2 * time.Second)},
+		{name: "502 without header", status: http.StatusBadGateway},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if test.header != "" {
+					w.Header().Set("Retry-After", test.header)
+				}
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(`{"error":{"message":"upstream unavailable"}}`))
+			}))
+			t.Cleanup(server.Close)
+
+			executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{
+				"base_url": server.URL + "/v1",
+				"api_key":  "test",
+			}}
+			request := cliproxyexecutor.Request{
+				Model:   "compatible-model",
+				Payload: []byte(`{"model":"compatible-model","messages":[{"role":"user","content":"hi"}]}`),
+			}
+			for _, invoke := range []struct {
+				name string
+				call func() error
+			}{
+				{name: "nonstream", call: func() error {
+					_, errExecute := executor.Execute(context.Background(), auth, request, cliproxyexecutor.Options{
+						SourceFormat: sdktranslator.FromString("openai"),
+					})
+					return errExecute
+				}},
+				{name: "stream bootstrap", call: func() error {
+					_, errExecute := executor.ExecuteStream(context.Background(), auth, request, cliproxyexecutor.Options{
+						SourceFormat: sdktranslator.FromString("openai"),
+						Stream:       true,
+					})
+					return errExecute
+				}},
+			} {
+				t.Run(invoke.name, func(t *testing.T) {
+					errExecute := invoke.call()
+					if errExecute == nil {
+						t.Fatal("expected upstream error")
+					}
+					retryable, ok := errExecute.(interface{ RetryAfter() *time.Duration })
+					if !ok {
+						t.Fatalf("error %T does not expose RetryAfter", errExecute)
+					}
+					got := retryable.RetryAfter()
+					if test.want == nil {
+						if got != nil {
+							t.Fatalf("retry-after = %v, want nil", *got)
+						}
+						return
+					}
+					if got == nil || *got != *test.want {
+						t.Fatalf("retry-after = %v, want %v", got, *test.want)
+					}
+				})
 			}
 		})
 	}

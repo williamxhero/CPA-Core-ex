@@ -386,10 +386,38 @@ func TestDevinStatusError_RetryAfter(t *testing.T) {
 		t.Fatalf("expected retryAfter ~60s, got %v", err2.retryAfter)
 	}
 
-	// 3. HTTP 500 with Retry-After (should not set retryAfter)
+	// 3. HTTP 500 with Retry-After forwards the same positive hint.
 	err3 := newDevinStatusError(http.StatusInternalServerError, hdr429, []byte("server error"))
-	if err3.retryAfter != nil {
-		t.Fatalf("expected nil retryAfter for 500, got %v", err3.retryAfter)
+	if err3.retryAfter == nil || *err3.retryAfter != 30*time.Second {
+		t.Fatalf("expected retryAfter 30s for 500, got %v", err3.retryAfter)
+	}
+
+	// 4. HTTP 503 with Retry-After: 2.
+	hdr503 := http.Header{}
+	hdr503.Set("Retry-After", "2")
+	err4 := newDevinStatusError(http.StatusServiceUnavailable, hdr503, []byte("unavailable"))
+	if err4.retryAfter == nil || *err4.retryAfter != 2*time.Second {
+		t.Fatalf("expected retryAfter 2s for 503, got %v", err4.retryAfter)
+	}
+
+	// 5. HTTP 502 without Retry-After stays nil.
+	err5 := newDevinStatusError(http.StatusBadGateway, http.Header{}, []byte("bad gateway"))
+	if err5.retryAfter != nil {
+		t.Fatalf("expected nil retryAfter for 502 without header, got %v", err5.retryAfter)
+	}
+
+	// 6. Zero seconds stays the existing explicit zero; a negative value is discarded.
+	hdrZero := http.Header{}
+	hdrZero.Set("Retry-After", "0")
+	err6 := newDevinStatusError(http.StatusServiceUnavailable, hdrZero, []byte("unavailable"))
+	if err6.retryAfter == nil || *err6.retryAfter != 0 {
+		t.Fatalf("expected explicit zero retry-after, got %v", err6.retryAfter)
+	}
+	hdrNegative := http.Header{}
+	hdrNegative.Set("Retry-After", "-5")
+	err7 := newDevinStatusError(http.StatusBadGateway, hdrNegative, []byte("bad gateway"))
+	if err7.retryAfter != nil {
+		t.Fatalf("expected nil retry-after for a negative header, got %v", *err7.retryAfter)
 	}
 }
 
