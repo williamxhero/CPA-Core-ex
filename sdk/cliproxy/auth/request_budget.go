@@ -814,7 +814,7 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 				if persistentRoundPending {
 					nextRound = s.Round
 				}
-				nextExcluded = m.roundExclusions(nextRound, roundLimit, true)
+				nextExcluded = m.roundExclusions(nextRound, roundLimit)
 			}
 			alternateExcluded := maps.Clone(attempted)
 			maps.Copy(alternateExcluded, nextExcluded)

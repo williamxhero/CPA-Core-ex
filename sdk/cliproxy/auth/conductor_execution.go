@@ -1728,9 +1728,8 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	}
 	// The explicit pilot limit is enforced at the shared business-send
 	// boundary. Legacy credential retry overrides must not veto that policy.
-	budget := requestBudgetFromContext(ctx)
 	if !homeMode {
-		for authID := range m.roundExclusions(retryRound, defaultRequestRetry, budget != nil && budget.pilotExplicitLimit) {
+		for authID := range m.requestRetryRoundExclusions(retryRound, defaultRequestRetry) {
 			tried[authID] = struct{}{}
 		}
 	}
@@ -1751,9 +1750,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		gate = m.newProviderRetrySweep(ctx)
 		ctx = withProviderRetryGate(ctx, gate)
 	}
-	// Pilot owns its cadence. The shared gate must not add another same-provider
-	// stay or the default cooldown on top of that scheduler.
-	if !streamSameProviderRetryAllowed(req, opts) || PersistentRetryPilot(ctx) {
+	// Requests that cannot be replayed keep today's immediate provider switch.
+	// Model name and provider do not suppress the shared stay.
+	if !streamSameProviderRetryAllowed(req, opts) {
 		gate.suppressStay()
 	}
 	var retryModel string

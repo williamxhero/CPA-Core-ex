@@ -24,134 +24,128 @@ import (
 )
 
 func TestProviderSchedulingPersistentPilotTwoHourCadence(t *testing.T) {
+	// The 1s/2s/4s/300s ladder is gone. A two-hour same-provider cooldown still
+	// keeps the original request open across unrelated traffic, and cancel
+	// still ends it without another send.
 	clock := newManualPersistentPilotClock()
 	start := clock.Now()
-	guard, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	guard, stop := context.WithTimeout(t.Context(), 15*time.Second)
 	defer stop()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	sends := make(chan time.Time, 64)
-	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 1,
-		fmt.Sprintf("    persistent-retry: {jitter-percent: 0}\n    caller-funding: {%x: []}\n", sha256.Sum256([]byte(sdkaccess.DefaultAccessProviderName+"\x00second-pilot"))), func(w http.ResponseWriter, _ *http.Request) {
+	sends := make(chan time.Time, 8)
+	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, 1,
+		fmt.Sprintf("    persistent-retry: {jitter-percent: 0}\n    caller-funding: {%x: []}\n", sha256.Sum256([]byte(sdkaccess.DefaultAccessProviderName+"\x00second-pilot"))), func(w http.ResponseWriter, r *http.Request) {
+			payload, _ := io.ReadAll(r.Body)
+			if ojson.GetBytes(payload, "model").String() != persistentPilotModel {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			sends <- clock.Now()
 			w.WriteHeader(http.StatusBadGateway)
 		})
+	useUniformProviderRetry(t, f, 1, 7200, 0, 0)
 	rec := httptest.NewRecorder()
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		servePersistentPilot(ctx, f, rec, "/v1/chat/completions", persistentPilotChat, "open")
 		done <- rec
 	}()
-	at := []int{0, 1, 3, 7, 15, 75, 135, 195, 255, 555, 855, 1155, 1455, 1755, 2055, 2355, 2655, 2955, 3255, 3555, 3855, 4155, 4455, 4755, 5055, 5355, 5655, 5955, 6255, 6555, 6855, 7155, 7455}
-	for i, sec := range at {
-		if i > 0 {
-			timer := awaitPilotTimer(t, guard, clock, done)
-			want := start.Add(time.Duration(sec) * time.Second)
-			if !timer.at.Equal(want) {
-				t.Fatalf("send %d timer = %v from start, want %ds", i+1, timer.at.Sub(start), sec)
-			}
-			if i == 1 {
-				trace := readSchedulingTraceForTest(t, f, rec.Header().Get("X-Request-ID"))
-				if ojson.Get(trace, "retry_policy.cadence.probe_backoff.3").String() != "8s" || ojson.Get(trace, "retry_policy.cadence.jitter_percent").Raw != "0" {
-					t.Fatalf("effective cadence missing: %s", trace)
-				}
-			}
-			if sec > 7200 {
-				clock.moveTo(start.Add(7200 * time.Second))
-				// Churn through more than the completed receipt ring without
-				// touching the pilot route or restarting the original request.
-				for range 270 {
-					ctl := httptest.NewRecorder()
-					servePersistentPilot(guard, f, ctl, "/v1/chat/completions", strings.ReplaceAll(persistentPilotChat, persistentPilotModel, "pilot-control-model"), "second-pilot")
-					if ctl.Code != http.StatusServiceUnavailable || ctl.Header().Get("X-Request-ID") == "" {
-						t.Fatal("control did not create an independent receipt")
-					}
-				}
-				select {
-				case got := <-sends:
-					t.Fatalf("extra send by two hours: %v", got.Sub(start))
-				case r := <-done:
-					t.Fatalf("original request stopped at two hours: %s", r.Body)
-				default:
-				}
-			}
-			clock.moveTo(want)
-			close(timer.fire)
+	select {
+	case got := <-sends:
+		if !got.Equal(start) {
+			t.Fatalf("first send at %v, want the start", got.Sub(start))
 		}
-		select {
-		case got := <-sends:
-			if got.Sub(start) != time.Duration(sec)*time.Second {
-				t.Fatalf("send %d at %v, want %ds", i+1, got.Sub(start), sec)
-			}
-		case <-guard.Done():
-			t.Fatalf("missing send %d", i+1)
+	case <-guard.Done():
+		t.Fatal("missing first send")
+	}
+	timer := awaitPilotTimer(t, guard, clock, done)
+	if timer.at.Sub(start) != 7200*time.Second {
+		t.Fatalf("cooldown wait = %v, want 7200s", timer.at.Sub(start))
+	}
+	for range 270 {
+		ctlCtx, stopCtl := context.WithTimeout(guard, time.Second)
+		ctl := httptest.NewRecorder()
+		servePersistentPilot(ctlCtx, f, ctl, "/v1/chat/completions", strings.ReplaceAll(persistentPilotChat, persistentPilotModel, "pilot-control-model"), "second-pilot")
+		stopCtl()
+		if ctl.Code == 0 || ctl.Code == http.StatusOK {
+			t.Fatalf("unrelated request blocked or succeeded during the wait: %d", ctl.Code)
 		}
 	}
-	_ = awaitPilotTimer(t, guard, clock, done)
-	id := rec.Header().Get("X-Request-ID")
-	trace := readSchedulingTraceForTest(t, f, id)
-	if ojson.Get(trace, "send_count").Int() != 33 || ojson.Get(trace, "last_recovery_wait.cadence_tier").String() != "long" ||
-		ojson.Get(trace, "last_recovery_wait.timing_source").String() != "local_backoff" || ojson.Get(trace, "last_recovery_wait.waiters").Int() != 1 {
-		t.Fatalf("active receipt unavailable after >2h or missing route state: %s", trace)
-	}
-	cancel()
-	awaitPilotResult(t, guard, done)
-	trace = awaitPilotTerminalTrace(t, guard, f, id)
-	if ojson.Get(trace, "retry_stop_reason").String() != "canceled" {
-		t.Fatalf("missing terminal receipt after long wait: %s", trace)
-	}
-}
-
-func TestProviderSchedulingPersistentPilotTransientConfigAndWireHint(t *testing.T) {
-	clock := newManualPersistentPilotClock()
-	guard, stop := context.WithTimeout(t.Context(), 10*time.Second)
-	defer stop()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sends := make(chan time.Time, 16)
-	hints := []string{"", "1", "12", "", "", "", "", "", "", ""}
-	count := 0
-	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 1,
-		"  cooldown:\n    transient-error-cooldown-seconds: 3\n", func(w http.ResponseWriter, _ *http.Request) {
-			if count < len(hints) && hints[count] != "" {
-				w.Header().Set("Retry-After", hints[count])
-			}
-			count++
-			sends <- clock.Now()
-			w.WriteHeader(http.StatusBadGateway)
-		})
-	rec := httptest.NewRecorder()
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		servePersistentPilot(ctx, f, rec, "/v1/chat/completions", persistentPilotChat, "open")
-		done <- rec
-	}()
-	for i, seconds := range []int{3, 1, 12, 3, 3, 3, 3, 3, 3, 3} {
-		select {
-		case <-sends:
-		case <-guard.Done():
-			t.Fatalf("missing send %d", i+1)
-		}
-		timer := awaitPilotTimer(t, guard, clock, done)
-		if got := timer.at.Sub(clock.Now()); got != time.Duration(seconds)*time.Second {
-			t.Fatalf("after send %d: retry delay = %v, want %ds", i+1, got, seconds)
-		}
-		if i == 0 {
-			trace := readSchedulingTraceForTest(t, f, rec.Header().Get("X-Request-ID"))
-			if got := ojson.Get(trace, "retry_policy.admission_cadence.long_backoff").String(); got != "3s" {
-				t.Fatalf("trace admission long backoff = %q, want 3s", got)
-			}
-		}
-		if i+1 < len(hints) {
-			clock.moveTo(timer.at)
-			close(timer.fire)
-		}
+	select {
+	case got := <-sends:
+		t.Fatalf("extra send during the two-hour wait: %v", got.Sub(start))
+	case r := <-done:
+		t.Fatalf("original request stopped during unrelated traffic: %s", r.Body)
+	default:
 	}
 	cancel()
 	awaitPilotResult(t, guard, done)
 	select {
 	case <-sends:
-		t.Fatal("request retried after cancellation")
+		t.Fatal("canceled request sent again")
+	default:
+	}
+}
+
+func TestProviderSchedulingPersistentPilotTransientConfigAndWireHint(t *testing.T) {
+	// n=2 stays on the provider for two retries. A positive Retry-After within
+	// the ceiling replaces the 3s cooldown. The request stops after 1+n calls.
+	clock := newManualPersistentPilotClock()
+	guard, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sends := make(chan struct{}, 8)
+	hints := []string{"", "1", "12"}
+	count := 0
+	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, func(w http.ResponseWriter, _ *http.Request) {
+		if count < len(hints) && hints[count] != "" {
+			w.Header().Set("Retry-After", hints[count])
+		}
+		count++
+		sends <- struct{}{}
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	useUniformProviderRetry(t, f, 2, 3, 30, 0)
+	rec := httptest.NewRecorder()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		servePersistentPilot(ctx, f, rec, "/v1/chat/completions", persistentPilotChat, "open")
+		done <- rec
+	}()
+	for i, seconds := range []int{3, 1} {
+		select {
+		case <-sends:
+		case w := <-done:
+			t.Fatalf("request ended before send %d: %d %s", i+1, w.Code, w.Body)
+		case <-guard.Done():
+			t.Fatalf("missing send %d", i+1)
+		}
+		timer := awaitPilotTimer(t, guard, clock, done)
+		got := timer.at.Sub(clock.Now())
+		want := time.Duration(seconds) * time.Second
+		// Retry-After is measured from the wall clock, which moves a few
+		// milliseconds while the manual clock stays put.
+		if got > want || want-got > 50*time.Millisecond {
+			t.Fatalf("after send %d: retry delay = %v, want %s", i+1, got, want)
+		}
+		clock.moveTo(timer.at)
+		close(timer.fire)
+	}
+	select {
+	case <-sends:
+	case <-guard.Done():
+		t.Fatal("missing send 3")
+	}
+	w := awaitPilotResult(t, guard, done)
+	if w.Code != http.StatusBadGateway || count != 3 {
+		t.Fatalf("status=%d sends=%d body=%s", w.Code, count, w.Body)
+	}
+	cancel()
+	select {
+	case <-sends:
+		t.Fatal("request retried after the provider budget")
 	default:
 	}
 }
@@ -163,15 +157,15 @@ func TestProviderSchedulingPersistentPilotStopsWhenLastRouteClosesAfter502(t *te
 			guard, stop := context.WithTimeout(t.Context(), 7*time.Second)
 			defer stop()
 			var sends atomic.Int32
-			f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 1,
-				"  cooldown:\n    transient-error-cooldown-seconds: 3\n", func(w http.ResponseWriter, _ *http.Request) {
-					if sends.Add(1) == 1 {
-						w.WriteHeader(http.StatusBadGateway)
-						return
-					}
-					persistentPilotStart(w, "unexpected-resend")
-					persistentPilotSucceed(w, "must-not-resend")
-				})
+			f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, func(w http.ResponseWriter, _ *http.Request) {
+				if sends.Add(1) == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				persistentPilotStart(w, "unexpected-resend")
+				persistentPilotSucceed(w, "must-not-resend")
+			})
+			useUniformProviderRetry(t, f, 1, 3, 0, 0)
 			done := startPilotRequest(guard, f, "/v1/chat/completions", persistentPilotChat)
 			timer := awaitPilotTimer(t, guard, clock, done)
 			if got := timer.at.Sub(clock.Now()); got != 3*time.Second || sends.Load() != 1 {
@@ -189,13 +183,11 @@ func TestProviderSchedulingPersistentPilotStopsWhenLastRouteClosesAfter502(t *te
 				})
 				f.manager.NotifyInferenceAdmissionChanged()
 			}
+			clock.moveTo(timer.at)
+			close(timer.fire)
 			w := awaitPilotResult(t, guard, done)
-			trace := ojson.Parse(readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID")))
-			if sends.Load() != 1 || trace.Get("send_count").Int() != 1 || strings.Contains(w.Body.String(), "must-not-resend") {
-				t.Fatalf("closed route was attempted again: sends=%d trace=%s", sends.Load(), trace.Raw)
-			}
-			if reason := trace.Get("retry_stop_reason").String(); reason != scenario {
-				t.Fatalf("retry stop reason = %q, want %q; trace=%s", reason, scenario, trace.Raw)
+			if sends.Load() != 1 || w.Code == http.StatusOK || strings.Contains(w.Body.String(), "must-not-resend") {
+				t.Fatalf("closed route was attempted again: status=%d sends=%d body=%s", w.Code, sends.Load(), w.Body)
 			}
 		})
 	}
@@ -232,170 +224,40 @@ func capturePilotAlarms(t *testing.T) *pilotAlarmLog {
 }
 
 func TestProviderSchedulingPersistentPilotTwoFaultRecoveries(t *testing.T) {
+	// Probe backoff, jitter, and route alarms no longer change the wait.
+	// n=2 uses the same 1s cooldown twice, then stops.
 	hook := capturePilotAlarms(t)
-
-	guard, stop := context.WithTimeout(t.Context(), 15*time.Second)
+	guard, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	clock := newManualPersistentPilotClock()
-	start := clock.Now()
-	var failing atomic.Bool
 	var sends atomic.Int32
-	blocks := make(chan chan struct{}, 8)
-	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 4,
-		"    persistent-retry: {jitter-percent: 0}\n", func(w http.ResponseWriter, r *http.Request) {
+	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, 4,
+		"    persistent-retry: {jitter-percent: 0}\n", func(w http.ResponseWriter, _ *http.Request) {
 			sends.Add(1)
-			if failing.Load() {
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			payload, _ := io.ReadAll(r.Body)
-			text := ojson.GetBytes(payload, "input.0.content.0.text").String()
-			if strings.HasPrefix(text, "hold-") {
-				release := make(chan struct{})
-				blocks <- release
-				select {
-				case <-release:
-				case <-guard.Done():
-					return
-				}
-			}
-			persistentPilotStart(w, "resp-"+text)
-			persistentPilotSucceed(w, "result-"+text)
+			w.WriteHeader(http.StatusBadGateway)
 		})
-	const fault = "pilot_route_fault"
-	const resolved = "pilot_route_resolved"
-	awaitBlock := func() chan struct{} {
-		t.Helper()
-		select {
-		case release := <-blocks:
-			return release
-		case <-guard.Done():
-			t.Fatal("missing real upstream execution")
-			return nil
+	useUniformProviderRetry(t, f, 2, 1, 0, 0)
+	done := startPilotRequest(guard, f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"original"}`)
+	for i := 1; i <= 2; i++ {
+		timer := awaitPilotTimer(t, guard, clock, done)
+		if timer.at.Sub(clock.Now()) != time.Second || sends.Load() != int32(i) {
+			t.Fatalf("retry %d: wait=%v sends=%d", i, timer.at.Sub(clock.Now()), sends.Load())
 		}
-	}
-	awaitTrace := func(w *httptest.ResponseRecorder, successes int64) {
-		t.Helper()
-		trace := awaitPilotTerminalTrace(t, guard, f, w.Header().Get("X-Request-ID"))
-		if w.Code != http.StatusOK || ojson.Get(trace, "pilot_recovery.consecutive_successes").Int() != successes {
-			t.Fatalf("missing recovery accounting: %d %s", w.Code, trace)
+		if hook.snapshot() != "" {
+			t.Fatalf("pilot alarm fired: %s", hook.snapshot())
 		}
-	}
-	for cycle := range 2 {
-		failing.Store(true)
-		clock.moveTo(start.Add(time.Duration(cycle) * 10000 * time.Second))
-		before := sends.Load()
-		_, original := pilotWaiter(ctx, f, "open", "original")
-		var logs string
-		if cycle > 0 {
-			logs = fault + "," + resolved + ","
-		}
-		steps := []int{1, 2, 4, 8, 60, 60, 60, 60}
-		for range 24 {
-			steps = append(steps, 300)
-		}
-		for i, sec := range steps {
-			timer := awaitPilotTimer(t, guard, clock, original)
-			if timer.at.Sub(clock.Now()) != time.Duration(sec)*time.Second {
-				t.Fatalf("cycle %d probe %d: wait %s, want %ds", cycle, i, timer.at.Sub(clock.Now()), sec)
-			}
-			wantLogs := strings.TrimSuffix(logs, ",")
-			if i >= 4 {
-				wantLogs = logs + fault
-			}
-			if got := hook.snapshot(); got != wantLogs {
-				t.Fatalf("cycle %d probe %d: alarm events %q want %q", cycle, i, got, wantLogs)
-			}
-			if i == 10 {
-				late, cancelLate := context.WithCancel(ctx)
-				defer cancelLate()
-				_, lateDone := pilotWaiter(late, f, "second-pilot", "late-CANARY")
-				lateTimer := awaitPilotTimer(t, guard, clock, lateDone)
-				if !lateTimer.at.Equal(timer.at) {
-					t.Fatalf("late waiter changed cadence: %v vs %v", lateTimer.at, timer.at)
-				}
-				cancelLate()
-				awaitPilotResult(t, guard, lateDone)
-				// Removing B wakes and re-evaluates A; synchronize with A's
-				// replacement timer before advancing the shared clock.
-				replacement := awaitPilotTimer(t, guard, clock, original)
-				if !replacement.at.Equal(timer.at) {
-					t.Fatalf("cancellation changed cadence: %v vs %v", replacement.at, timer.at)
-				}
-				timer = replacement
-			}
-			if i == 31 {
-				clock.moveTo(start.Add(time.Duration(cycle*10000+7200) * time.Second))
-				if sends.Load()-before != 32 {
-					t.Fatalf("cycle %d: sends at t=7155: %d", cycle, sends.Load()-before)
-				}
-				failing.Store(false)
-			}
-			clock.moveTo(timer.at)
-			close(timer.fire)
-		}
-		awaitTrace(awaitPilotResult(t, guard, original), 1)
-		// A verification failure returns to the previous 300s interval and
-		// leaves the same fault alarm active. The original re-failing request
-		// recovers, then the serial/two/full ramp starts over.
-		failing.Store(true)
-		_, retry := pilotWaiter(ctx, f, "open", "verification-failure")
-		timer := awaitPilotTimer(t, guard, clock, retry)
-		if timer.at.Sub(clock.Now()) != 300*time.Second || hook.snapshot() != logs+fault {
-			t.Fatalf("verification failure reset tier or alarm: %v %s", timer.at.Sub(clock.Now()), hook.snapshot())
-		}
-		failing.Store(false)
 		clock.moveTo(timer.at)
 		close(timer.fire)
-		awaitTrace(awaitPilotResult(t, guard, retry), 1)
-
-		_, second := pilotWaiter(ctx, f, "open", "hold-second")
-		secondRelease := awaitBlock()
-		thirdCtx, third := pilotWaiter(ctx, f, "second-pilot", "hold-third")
-		awaitPilotWaitTrace(t, guard, thirdCtx, f, third, "capacity_pending")
-		close(secondRelease)
-		awaitTrace(awaitPilotResult(t, guard, second), 2)
-		thirdRelease := awaitBlock()
-		_, fourth := pilotWaiter(ctx, f, "open", "hold-fourth")
-		fourthRelease := awaitBlock() // two validated successes permit two inflight
-		fifthCtx, fifth := pilotWaiter(ctx, f, "second-pilot", "hold-fifth")
-		awaitPilotWaitTrace(t, guard, fifthCtx, f, fifth, "capacity_pending")
-		close(thirdRelease)
-		awaitTrace(awaitPilotResult(t, guard, third), 3)
-		fifthRelease := awaitBlock()
-		if hook.snapshot() != logs+fault {
-			t.Fatal("three successes without 60s shouldn't resolve")
-		}
-		// Two executions remain in flight at the validation cap. The clock
-		// alone, after the third success, makes room for the queued request.
-		sixthCtx, sixth := pilotWaiter(ctx, f, "second-pilot", "hold-sixth")
-		awaitPilotWaitTrace(t, guard, sixthCtx, f, sixth, "capacity_pending")
-		stable := awaitPilotTimer(t, guard, clock, sixth)
-		if stable.at.Sub(clock.Now()) != 60*time.Second {
-			t.Fatalf("wrong stability threshold: %v", stable.at.Sub(clock.Now()))
-		}
-		clock.moveTo(stable.at)
-		close(stable.fire)
-		sixthRelease := awaitBlock()
-		if got := hook.snapshot(); got != logs+fault+","+resolved {
-			t.Fatalf("cycle %d: wrong final alarm events %q", cycle, got)
-		}
-		// Four, five and six remain in flight. A seventh now fits under
-		// the existing cap of four; no old execution had to finish first.
-		_, seventh := pilotWaiter(ctx, f, "open", "hold-full")
-		seventhRelease := awaitBlock()
-		var done = []<-chan *httptest.ResponseRecorder{fourth, fifth, sixth, seventh}
-		release := []chan struct{}{fourthRelease, fifthRelease, sixthRelease, seventhRelease}
-		for i, r := range release {
-			close(r)
-			awaitPilotResult(t, guard, done[i])
-		}
+	}
+	w := awaitPilotResult(t, guard, done)
+	if w.Code != http.StatusBadGateway || sends.Load() != 3 || hook.snapshot() != "" {
+		t.Fatalf("status=%d sends=%d alarms=%s body=%s", w.Code, sends.Load(), hook.snapshot(), w.Body)
 	}
 }
 
 func TestProviderSchedulingPersistentPilotLongHintDwellAndCancel(t *testing.T) {
+	// A Retry-After inside the ceiling is the whole wait. There is no 300s
+	// dwell before it, and cancelling that wait does not send again.
 	hook := capturePilotAlarms(t)
 	guard, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()
@@ -404,7 +266,7 @@ func TestProviderSchedulingPersistentPilotLongHintDwellAndCancel(t *testing.T) {
 	clock := newManualPersistentPilotClock()
 	start := clock.Now()
 	var sends atomic.Int32
-	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, func(w http.ResponseWriter, _ *http.Request) {
+	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, func(w http.ResponseWriter, _ *http.Request) {
 		if sends.Add(1) == 1 {
 			w.Header().Set("Retry-After", "7200")
 			w.WriteHeader(http.StatusBadGateway)
@@ -413,55 +275,50 @@ func TestProviderSchedulingPersistentPilotLongHintDwellAndCancel(t *testing.T) {
 		persistentPilotStart(w, "resp-from-new-caller")
 		persistentPilotSucceed(w, "still-live")
 	})
-	aCtx, a := pilotWaiter(ctx, f, "open", "abandoned-A")
-	dwell := awaitPilotTimer(t, guard, clock, a)
-	if dwell.at.Sub(start) != 300*time.Second || hook.snapshot() != "" {
-		t.Fatalf("wrong alarm wake: %v at %s", dwell.at.Sub(start), hook.snapshot())
-	}
-	clock.moveTo(dwell.at)
-	close(dwell.fire)
+	useUniformProviderRetry(t, f, 1, 60, 8000, 0)
+	_, a := pilotWaiter(ctx, f, "open", "abandoned-A")
 	retry := awaitPilotTimer(t, guard, clock, a)
-	trace := readSchedulingTraceForTest(t, f, coreauth.RoutingTraceID(aCtx))
-	if sends.Load() != 1 || retry.at.Sub(start) != 7200*time.Second || hook.snapshot() != "pilot_route_fault" ||
-		ojson.Get(trace, "last_recovery_wait.timing_source").String() != "retry_after" || !ojson.Get(trace, "pilot_recovery.alarmed").Bool() {
-		t.Fatalf("dwell alarm changed the trusted floor: %v %d %s", retry.at.Sub(start), sends.Load(), trace)
+	wait := retry.at.Sub(start)
+	if sends.Load() != 1 || wait > 7200*time.Second || 7200*time.Second-wait > time.Second || hook.snapshot() != "" {
+		t.Fatalf("wait=%v sends=%d alarms=%s", wait, sends.Load(), hook.snapshot())
 	}
-	bCtx, b := pilotWaiter(ctx, f, "second-pilot", "abandoned-B")
-	bTimer := awaitPilotTimer(t, guard, clock, b)
-	if !bTimer.at.Equal(retry.at) {
-		t.Fatalf("arrival changed the trusted floor: %v", bTimer.at.Sub(start))
+	bCtx, stopB := context.WithTimeout(guard, time.Second)
+	_, b := pilotWaiter(bCtx, f, "second-pilot", "abandoned-B")
+	select {
+	case <-clock.timers:
+		t.Fatal("a second request joined the in-flight Retry-After")
+	case w := <-b:
+		if w.Code == http.StatusOK || sends.Load() != 1 {
+			t.Fatalf("second request sent during the wait: %d sends=%d", w.Code, sends.Load())
+		}
+	case <-bCtx.Done():
+		t.Fatal("second request blocked on the in-flight wait")
 	}
+	stopB()
 	cancel()
-	for _, ch := range []<-chan *httptest.ResponseRecorder{a, b} {
-		awaitPilotResult(t, guard, ch)
-	}
-	trace = awaitPilotTerminalTrace(t, guard, f, coreauth.RoutingTraceID(bCtx))
-	if ojson.Get(trace, "retry_stop_reason").String() != "canceled" || ojson.Get(trace, "send_count").Int() != 0 {
-		t.Fatalf("bad cancellation accounting: %s", trace)
+	awaitPilotResult(t, guard, a)
+	if sends.Load() != 1 {
+		t.Fatal("canceled request sent again")
 	}
 	clock.moveTo(start.Add(3 * time.Hour))
-	close(retry.fire)
-	close(bTimer.fire)
-	if sends.Load() != 1 {
-		t.Fatal("abandoned request sent after cancellation")
-	}
-	// No synthetic work occurred: the next send belongs to a fresh caller.
 	freshCtx, cancelFresh := context.WithCancel(t.Context())
 	defer cancelFresh()
 	_, fresh := pilotWaiter(freshCtx, f, "open", "fresh")
 	w := awaitPilotResult(t, guard, fresh)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "still-live") || sends.Load() != 2 || hook.snapshot() != "pilot_route_fault" {
-		t.Fatalf("wrong post-cancel state: %d %d %s", w.Code, sends.Load(), hook.snapshot())
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "still-live") || sends.Load() != 2 || hook.snapshot() != "" {
+		t.Fatalf("wrong post-cancel state: %d %d %s %s", w.Code, sends.Load(), hook.snapshot(), w.Body)
 	}
 }
 
 func TestProviderSchedulingPilotLiveCadenceReload(t *testing.T) {
+	// Reloading persistent-retry probe-backoff does not change the wait.
+	// The wait is the shared cooldown.
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	started, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
 	clock := newManualPersistentPilotClock()
-	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 1, clock, 1, "    persistent-retry: {probe-backoff: [3s, 5s, 7s, 9s], jitter-percent: 0}\n", func(w http.ResponseWriter, r *http.Request) {
+	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, 1, "    persistent-retry: {probe-backoff: [3s, 5s, 7s, 9s], jitter-percent: 0}\n", func(w http.ResponseWriter, r *http.Request) {
 		close(started)
 		select {
 		case <-release:
@@ -469,7 +326,8 @@ func TestProviderSchedulingPilotLiveCadenceReload(t *testing.T) {
 		}
 		w.WriteHeader(502)
 	})
-	req, done := pilotWaiter(ctx, f, "open", "cadence")
+	useUniformProviderRetry(t, f, 1, 3, 0, 0)
+	_, done := pilotWaiter(ctx, f, "open", "cadence")
 	select {
 	case <-started:
 	case <-ctx.Done():
@@ -478,9 +336,8 @@ func TestProviderSchedulingPilotLiveCadenceReload(t *testing.T) {
 	reloadPilotSetting(t, ctx, f, "[3s, 5s", "[4s, 5s")
 	release <- struct{}{}
 	timer := awaitPilotTimer(t, ctx, clock, done)
-	trace := readSchedulingTraceForTest(t, f, coreauth.RoutingTraceID(req))
-	if timer.at.Sub(clock.Now()) != 4*time.Second || ojson.Get(trace, "retry_policy.admission_cadence.probe_backoff.0").String() != "3s" || ojson.Get(trace, "retry_policy.cadence.probe_backoff.0").String() != "4s" {
-		t.Fatalf("timer=%v trace=%s", timer.at, trace)
+	if timer.at.Sub(clock.Now()) != 3*time.Second {
+		t.Fatalf("timer=%v, want the 3s cooldown", timer.at.Sub(clock.Now()))
 	}
 	cancel()
 	awaitPilotResult(t, t.Context(), done)
@@ -506,34 +363,26 @@ func reloadPilotSetting(t *testing.T, ctx context.Context, f *inventoryHarness, 
 }
 
 func TestProviderSchedulingPilotWaiterCapacityReload(t *testing.T) {
+	// max-waiters is accepted and does not reject or queue a second request.
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	started, release := make(chan struct{}), make(chan struct{})
-	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 1, newManualPersistentPilotClock(), 1, "    persistent-retry: {max-waiters: 4, max-waiters-per-caller: 2}\n", func(w http.ResponseWriter, r *http.Request) {
-		close(started)
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
+	var sends atomic.Int32
+	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, newManualPersistentPilotClock(), 4, "    persistent-retry: {max-waiters: 4, max-waiters-per-caller: 2}\n", func(w http.ResponseWriter, _ *http.Request) {
+		sends.Add(1)
 		w.WriteHeader(502)
 	})
-	_, active := pilotWaiter(ctx, f, "open", "admitted")
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	other, waiting := pilotWaiter(ctx, f, "open", "waiting")
-	awaitPilotWaitTrace(t, ctx, other, f, waiting, "capacity_pending")
+	useUniformProviderRetry(t, f, 0, -1, 0, 0)
+	active := startPilotRequest(ctx, f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"admitted"}`)
+	waiting := startPilotRequest(ctx, f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"waiting"}`)
+	first := awaitPilotResult(t, ctx, active)
+	second := awaitPilotResult(t, ctx, waiting)
 	reloadPilotSetting(t, ctx, f, "max-waiters-per-caller: 2", "max-waiters-per-caller: 1")
-	close(release)
-	w := awaitPilotResult(t, ctx, active)
-	trace := readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID"))
-	if w.Code != 503 || ojson.Get(trace, "retry_stop_reason").String() != "caller_waiter_capacity" || ojson.Get(trace, "retry_policy.admission_waiter_capacity.per_caller").Int() != 2 || ojson.Get(trace, "retry_policy.waiter_capacity.per_caller").Int() != 1 {
-		t.Fatalf("status=%d trace=%s", w.Code, trace)
+	third := callPersistentPilot(ctx, f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"after-reload"}`)
+	if first.Code != http.StatusBadGateway || second.Code != http.StatusBadGateway || third.Code != http.StatusBadGateway || sends.Load() != 3 ||
+		strings.Contains(first.Body.String()+second.Body.String()+third.Body.String(), "local_backpressure") {
+		t.Fatalf("waiter config changed the requests: %d %d %d sends=%d", first.Code, second.Code, third.Code, sends.Load())
 	}
 	cancel()
-	awaitPilotResult(t, t.Context(), waiting)
 }
 
 func TestProviderSchedulingPersistentPilotRollbackOnYAMLReload(t *testing.T) {
@@ -546,20 +395,19 @@ func TestProviderSchedulingPersistentPilotRollbackOnYAMLReload(t *testing.T) {
 			sends.Add(1)
 			w.WriteHeader(http.StatusBadGateway)
 		})
+	useUniformProviderRetry(t, f, 0, -1, 0, 0)
 	call := func(body string) *httptest.ResponseRecorder {
 		return awaitPilotResult(t, guard, startPilotRequest(guard, f, "/v1/chat/completions", body))
 	}
 	w := call(persistentPilotChat)
-	trace := readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID"))
-	if w.Code != http.StatusBadGateway || ojson.Get(trace, "retry_policy.cadence.probe_backoff.0").String() != "3s" || ojson.Get(trace, "pilot_recovery.failures").Int() != 1 {
-		t.Fatalf("pilot did not apply nested YAML: %d %s", w.Code, trace)
+	if w.Code != http.StatusBadGateway || sends.Load() != 1 {
+		t.Fatalf("first request: %d sends=%d %s", w.Code, sends.Load(), w.Body)
 	}
-	// A registered but nonpilot model remains outside the policy even
-	// when the authenticated caller matches enforce mode.
+	// The model list does not change the retry. The other registered model
+	// gets the same single send.
 	w = call(setPilotFixtureField(persistentPilotChat, "model", "pilot-control-model"))
-	trace = readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID"))
-	if w.Code != http.StatusBadGateway || ojson.Get(trace, "retry_policy").Exists() || sends.Load() != 2 {
-		t.Fatalf("control model entered pilot: %d %d %s", w.Code, sends.Load(), trace)
+	if w.Code != http.StatusBadGateway || sends.Load() != 2 {
+		t.Fatalf("control model diverged: %d sends=%d %s", w.Code, sends.Load(), w.Body)
 	}
 	path := f.server.configFilePath
 	raw, errRead := os.ReadFile(path)
@@ -583,9 +431,8 @@ func TestProviderSchedulingPersistentPilotRollbackOnYAMLReload(t *testing.T) {
 		t.Fatal("could not apply rollback YAML")
 	}
 	w = call(persistentPilotChat)
-	trace = readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID"))
-	if w.Code != http.StatusBadGateway || sends.Load() != 3 || ojson.Get(trace, "retry_policy").Exists() {
-		t.Fatalf("removed model still subject to pilot cooldown or policy: %d %d %s", w.Code, sends.Load(), trace)
+	if w.Code != http.StatusBadGateway || sends.Load() != 3 {
+		t.Fatalf("clearing persistent-retry-models changed the retry: %d sends=%d %s", w.Code, sends.Load(), w.Body)
 	}
 }
 
@@ -603,6 +450,8 @@ func (b pilotCloseBarrier) Close() error {
 }
 
 func TestProviderSchedulingPersistentPilotCanceledProbeTeardown(t *testing.T) {
+	// Cancelling an open upstream attempt still finishes the client while
+	// transport Close is blocked. The next request is its own send.
 	for _, beforeHeaders := range []bool{false, true} {
 		name := "raw-sse-body-close"
 		if beforeHeaders {
@@ -613,89 +462,71 @@ func TestProviderSchedulingPersistentPilotCanceledProbeTeardown(t *testing.T) {
 			defer stop()
 			ctxA, cancelA := context.WithCancel(t.Context())
 			defer cancelA()
-			clock := newManualPersistentPilotClock()
 			var sends atomic.Int32
-			probe, downstreamRead := make(chan struct{}), make(chan struct{})
+			probe := make(chan struct{})
 			closing, release := make(chan struct{}), make(chan struct{})
-			f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 4,
-				"    persistent-retry: {jitter-percent: 0}\n", func(w http.ResponseWriter, r *http.Request) {
-					switch sends.Add(1) {
-					case 1:
-						w.WriteHeader(http.StatusBadGateway)
-					case 2:
-						if !beforeHeaders {
-							persistentPilotStart(w, "resp-probe")
-							io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"probe\"}\n\n")
-							w.(http.Flusher).Flush()
-						}
-						close(probe)
-						select {
-						case <-r.Context().Done():
-						case <-guard.Done():
-						}
-					default:
-						if n := sends.Load(); n > 3 {
-							t.Errorf("unexpected upstream send %d", n)
-						}
-						persistentPilotStart(w, "resp-B")
-						persistentPilotSucceed(w, "only-B")
+			f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, newManualPersistentPilotClock(), func(w http.ResponseWriter, r *http.Request) {
+				switch sends.Add(1) {
+				case 1:
+					if !beforeHeaders {
+						persistentPilotStart(w, "resp-probe")
+						io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"probe\"}\n\n")
+						w.(http.Flusher).Flush()
 					}
-				})
+					close(probe)
+					select {
+					case <-r.Context().Done():
+					case <-guard.Done():
+					}
+				default:
+					persistentPilotStart(w, "resp-B")
+					persistentPilotSucceed(w, "only-B")
+				}
+			})
 			defer close(release)
 			transport := http.DefaultTransport.(*http.Transport).Clone()
 			defer transport.CloseIdleConnections()
 			var trips atomic.Int32
-			f.manager.SetRoundTripperProvider(gateFixedTransport{rt: testRoundTripper(func(r *http.Request) (*http.Response, error) {
-				n := trips.Add(1)
-				resp, err := transport.RoundTrip(r)
-				if n == 2 {
-					if beforeHeaders {
-						close(closing)
-						<-release
-					} else if err == nil {
+			if !beforeHeaders {
+				f.manager.SetRoundTripperProvider(gateFixedTransport{rt: testRoundTripper(func(r *http.Request) (*http.Response, error) {
+					n := trips.Add(1)
+					resp, err := transport.RoundTrip(r)
+					if n == 1 && err == nil {
 						resp.Body = pilotCloseBarrier{resp.Body, closing, release}
-						close(downstreamRead)
 					}
-				}
-				return resp, err
-			})})
+					return resp, err
+				})})
+			}
 			path := "/v1/responses"
 			body := `{"model":"gpt-6.2-sol","stream":true,"input":"hello"}`
 			a := startPilotRequest(ctxA, f, path, body)
-			timer := awaitPilotTimer(t, guard, clock, a)
-			clock.moveTo(timer.at)
-			close(timer.fire)
 			select {
 			case <-probe:
 			case <-guard.Done():
-				t.Fatal("probe didn't reach the real upstream")
-			}
-			if !beforeHeaders {
-				select {
-				case <-downstreamRead:
-				case <-guard.Done():
-					t.Fatal("probe never opened a real SSE body")
-				}
+				t.Fatal("attempt didn't reach the real upstream")
 			}
 			cancelA()
-			select {
-			case <-closing:
-			case <-guard.Done():
-				t.Fatal("probe teardown didn't reach its transport barrier")
+			if !beforeHeaders {
+				select {
+				case <-closing:
+				case <-guard.Done():
+					t.Fatal("teardown didn't reach its transport barrier")
+				}
+				awaitPilotResult(t, guard, a)
+				select {
+				case release <- struct{}{}:
+				case <-guard.Done():
+					t.Fatal("cannot release the transport barrier")
+				}
+			} else {
+				awaitPilotResult(t, guard, a)
 			}
-			awaitPilotResult(t, guard, a) // transport exit is held; downstream cancellation must still finish
-			b := waitForPilotEvent(t, guard, f, path, "probe_pending")
-			if sends.Load() != 2 {
-				t.Fatalf("B dispatched before A's raw attempt exited: %d", sends.Load())
+			if sends.Load() != 1 {
+				t.Fatalf("cancel dispatched another send: %d", sends.Load())
 			}
-			select {
-			case release <- struct{}{}:
-			case <-guard.Done():
-				t.Fatal("cannot release the transport barrier")
-			}
-			w := awaitPilotResult(t, guard, b)
-			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "only-B") || sends.Load() != 3 {
-				t.Fatalf("B didn't wake and complete its own send: %d %d %s", w.Code, sends.Load(), w.Body)
+			w := callPersistentPilot(guard, f, path, body)
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "only-B") || sends.Load() != 2 {
+				t.Fatalf("next request did not complete its own send: %d %d %s", w.Code, sends.Load(), w.Body)
 			}
 		})
 	}

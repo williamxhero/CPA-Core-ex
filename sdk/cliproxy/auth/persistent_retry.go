@@ -4,35 +4,19 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 const persistentRetryPilotModel = "gpt-6.2-sol"
 
-func (m *Manager) persistentRetryLimit(ctx context.Context, req executor.Request, opts executor.Options) (limit int, enabled, explicit bool) {
-	if m.HomeEnabled() || !opts.Stream || opts.Alt != "" || executor.DownstreamWebsocket(ctx) || executor.RequiredUpstreamWebsocket(ctx) {
-		return 0, false, false
-	}
-	path, _ := opts.Metadata[executor.RequestPathMetadataKey].(string)
-	if !(path == "/v1/chat/completions" && opts.SourceFormat == sdktranslator.FormatOpenAI ||
-		path == "/v1/responses" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse) {
-		return 0, false, false
-	}
-	cfg := m.runtimeConfigSnapshot().Routing.ProviderScheduling
-	if req.Model != persistentRetryPilotModel || requestedModelAliasFromOptions(opts, req.Model) != persistentRetryPilotModel ||
-		!slices.Contains(cfg.PersistentRetryModels, persistentRetryPilotModel) {
-		return 0, false, false
-	}
-	// Snapshot the effective limit and its precedence in the same request ledger.
-	if upstream := m.configuredUpstreamErrorRetryLimit(); upstream != -2 {
-		return upstream, true, true
-	}
-	limit, _, _ = m.retrySettings()
-	return limit, true, false
+// persistentRetryLimit used to enable a gpt-6.2-sol cadence, sweep limit, and
+// round-exclusion escape. Those differences are gone: every model uses
+// provider-transient-retries and upstream-error-retry-limit. The
+// persistent-retry-models key is still parsed so existing files load.
+func (m *Manager) persistentRetryLimit(context.Context, executor.Request, executor.Options) (limit int, enabled, explicit bool) {
+	return 0, false, false
 }
 
 // PersistentRetryPilot reports the enforced request's opt-in pilot scope.

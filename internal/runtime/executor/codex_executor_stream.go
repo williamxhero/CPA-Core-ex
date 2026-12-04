@@ -18,7 +18,6 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
-	log "github.com/sirupsen/logrus"
 )
 
 func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
@@ -181,11 +180,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 	closeBody := func(body io.Closer) {
 		if errClose := body.Close(); errClose != nil {
-			if pilot {
-				helps.LogWithRequestID(ctx).Error("Codex response body close failed")
-			} else {
-				log.Errorf("codex executor: close response body error: %v", errClose)
-			}
+			// The close error can echo upstream bytes. Report the failure
+			// without that text for every model.
+			helps.LogWithRequestID(ctx).Error("Codex response body close failed")
 		}
 	}
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
@@ -235,9 +232,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		if errClearReplay := clearRejectedReplay(httpResp.StatusCode, data); errClearReplay != nil {
 			return nil, errClearReplay
 		}
-		if !pilot {
-			helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		}
+		// Status only. The body can echo upstream secrets, for every model.
+		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d", httpResp.StatusCode)
 		businessErr := e.codexHTTPBusinessError(ctx, auth, httpResp, data, upstreamBody, baseModel)
 		return nil, codexPilotFailureFacts(ctx, businessErr, httpResp.Header, nil, data, data, httpResp.StatusCode)
 	}

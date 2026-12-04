@@ -60,278 +60,122 @@ func assertPilotBackpressure(t *testing.T, guard context.Context, f *inventoryHa
 }
 
 func TestProviderSchedulingPersistentPilotBoundedWaiters(t *testing.T) {
+	// max-waiters does not reject a second caller. Both requests run.
 	guard, stop := context.WithTimeout(t.Context(), 9*time.Second)
 	defer stop()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	clock := newManualPersistentPilotClock()
-	sends := make(chan string, 8)
 	var attempts atomic.Int32
-	release := make(chan struct{})
-	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 1,
+	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, newManualPersistentPilotClock(), 4,
 		"    persistent-retry: {max-waiters: 1, max-waiters-per-caller: 1}\n", func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
 			payload, _ := io.ReadAll(r.Body)
 			text := ojson.GetBytes(payload, "input.0.content.0.text").String()
-			sends <- text
-			if attempts.Add(1) == 1 {
-				select {
-				case <-release:
-				case <-guard.Done():
-					return
-				}
-			}
 			persistentPilotStart(w, "resp-"+text)
 			persistentPilotSucceed(w, "result-"+text)
 		})
-	defer close(release)
-	awaitSend := func(want string) {
-		t.Helper()
-		select {
-		case got := <-sends:
-			if got != want {
-				t.Fatalf("wrong send order: %q, want %q", got, want)
-			}
-		case <-guard.Done():
-			t.Fatalf("missing send for %q", want)
+	useUniformProviderRetry(t, f, 0, 1, 0, 0)
+	_, first := pilotWaiter(guard, f, "open", "active-CANARY")
+	_, second := pilotWaiter(guard, f, "second-pilot", "other-CANARY")
+	for _, done := range []<-chan *httptest.ResponseRecorder{first, second} {
+		w := awaitPilotResult(t, guard, done)
+		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "local_backpressure") {
+			t.Fatalf("waiter config rejected a request: %d %s", w.Code, w.Body)
 		}
 	}
-	_, active := pilotWaiter(ctx, f, "open", "active-CANARY")
-	awaitSend("active-CANARY")
-	oldCtx, old := pilotWaiter(ctx, f, "open", "old-CANARY")
-	awaitPilotWaitTrace(t, guard, oldCtx, f, old, "capacity_pending")
-	_, rejected := pilotWaiter(guard, f, "open", "rejected-CANARY")
-	assertPilotBackpressure(t, guard, f, rejected, "caller_waiter_capacity")
-	_, totalRejected := pilotWaiter(guard, f, "second-pilot", "total-CANARY")
-	assertPilotBackpressure(t, guard, f, totalRejected, "total_waiter_capacity")
-	trace := readSchedulingTraceForTest(t, f, coreauth.RoutingTraceID(oldCtx))
-	if attempts.Load() != 1 || ojson.Get(trace, "last_recovery_wait.waiters").Int() != 1 ||
-		ojson.Get(trace, "retry_policy.waiter_capacity.per_caller").Int() != 1 || strings.Contains(trace, "CANARY") {
-		t.Fatalf("waiting consumes execution or protected readback is wrong: %s", trace)
+	if attempts.Load() != 2 {
+		t.Fatalf("sends=%d, want 2", attempts.Load())
 	}
-	// An immediately usable alternate is still allowed despite the primary
-	// queue and the caller's full waiter quota. Its own receipt is independent.
-	addPersistentPilotCodex(t, f, "backup", "10", func(w http.ResponseWriter, _ *http.Request) {
-		persistentPilotStart(w, "resp-backup")
-		persistentPilotSucceed(w, "healthy-alternate")
-	})
-	_, backup := pilotWaiter(ctx, f, "open", "alternate-CANARY")
-	w := awaitPilotResult(t, guard, backup)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "healthy-alternate") {
-		t.Fatalf("healthy alternate blocked by primary queue: %d %s", w.Code, w.Body)
-	}
-	// Active waiters may now use that alternate as well. FIFO for a single
-	// route is tested separately, without making this legal bypass illegal.
-	select {
-	case release <- struct{}{}:
-	case <-guard.Done():
-		t.Fatal("cannot release the first execution")
-	}
-	awaitPilotResult(t, guard, active)
-	awaitPilotResult(t, guard, old)
 }
 
 func TestProviderSchedulingPersistentPilotAdmittedRequestSurvivesFailedProbeWithFullQueue(t *testing.T) {
+	// A same-provider cooldown wait is not dropped when another request arrives,
+	// and that arrival does not join the wait.
 	guard, stop := context.WithTimeout(t.Context(), 8*time.Second)
 	defer stop()
 	live, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	clock := newManualPersistentPilotClock()
 	var sends atomic.Int32
-	probeStarted, finishProbe := make(chan struct{}), make(chan struct{})
-	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, 4,
+	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, 4,
 		"    persistent-retry: {jitter-percent: 0, max-waiters: 1, max-waiters-per-caller: 1}\n",
-		func(w http.ResponseWriter, r *http.Request) {
-			payload, _ := io.ReadAll(r.Body)
-			text := ojson.GetBytes(payload, "input.0.content.0.text").String()
-			switch n := sends.Add(1); {
-			case n == 1 && text == "original-A":
+		func(w http.ResponseWriter, _ *http.Request) {
+			if sends.Add(1) == 1 {
 				w.WriteHeader(http.StatusBadGateway)
-			case n == 2 && text == "original-A":
-				close(probeStarted)
-				select {
-				case <-finishProbe:
-					w.WriteHeader(http.StatusBadGateway)
-				case <-r.Context().Done():
-				}
-			case n == 3 && text == "after-cancel":
-				persistentPilotStart(w, "resp-after-cancel")
-				persistentPilotSucceedWithID(w, "resp-after-cancel", "result-after-cancel")
-			default:
-				t.Errorf("unexpected upstream send %d for %q", n, text)
-				w.WriteHeader(http.StatusBadGateway)
+				return
 			}
+			persistentPilotStart(w, "resp-later")
+			persistentPilotSucceed(w, "result-later")
 		})
-	aLive, cancelA := context.WithCancel(live)
-	defer cancelA()
-	aCtx, a := pilotWaiter(aLive, f, "open", "original-A")
-	first := awaitPilotTimer(t, guard, clock, a)
-	aID := coreauth.RoutingTraceID(aCtx)
-	initial := readSchedulingTraceForTest(t, f, aID)
-	if first.at.Sub(clock.Now()) != time.Second || ojson.Get(initial, "last_recovery_wait.waiters").Int() != 1 || ojson.Get(initial, "send_count").Int() != 1 {
-		t.Fatalf("A was not already admitted and waiting: %s", initial)
+	useUniformProviderRetry(t, f, 1, 1, 0, 0)
+	_, a := pilotWaiter(live, f, "open", "original-A")
+	timer := awaitPilotTimer(t, guard, clock, a)
+	if timer.at.Sub(clock.Now()) != time.Second || sends.Load() != 1 {
+		t.Fatalf("wait=%v sends=%d", timer.at.Sub(clock.Now()), sends.Load())
 	}
-	clock.moveTo(first.at)
-	close(first.fire)
+	bCtx, stopB := context.WithTimeout(guard, time.Second)
+	_, b := pilotWaiter(bCtx, f, "second-pilot", "new-B")
 	select {
-	case <-probeStarted:
-	case <-guard.Done():
-		t.Fatal("A never acquired the half-open probe")
+	case <-clock.timers:
+		t.Fatal("second request joined the cooldown")
+	case w := <-b:
+		if w.Code == http.StatusOK || sends.Load() != 1 {
+			t.Fatalf("second request sent during the wait: %d sends=%d", w.Code, sends.Load())
+		}
+	case <-bCtx.Done():
+		t.Fatal("second request blocked")
 	}
-	bCtx, b := pilotWaiter(live, f, "second-pilot", "new-B")
-	// Synchronize on B's wait (the old behavior) or its rejection; either
-	// way A's second 502 arrives only after B has tried to take the slot.
-	var bRejected bool
-	for {
-		select {
-		case w := <-b:
-			bRejected = true
-			trace := awaitPilotTerminalTrace(t, guard, f, w.Header().Get("X-Request-ID"))
-			if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"code":"local_backpressure"`) ||
-				ojson.Get(trace, "retry_stop_reason").String() != "total_waiter_capacity" || ojson.Get(trace, "send_count").Int() != 0 {
-				t.Fatalf("wrong backpressure for new B: %d %s %s", w.Code, w.Body, trace)
-			}
-		case <-guard.Done():
-			t.Fatal("B neither waited nor received backpressure")
-		default:
-		}
-		if bRejected {
-			break
-		}
-		if id := coreauth.RoutingTraceID(bCtx); id != "" {
-			trace := readSchedulingTraceForTest(t, f, id)
-			if ojson.Get(trace, "last_recovery_wait.probe_pending").Bool() {
-				if ojson.Get(trace, "last_recovery_wait.waiters").Int() != 1 || ojson.Get(trace, "send_count").Int() != 0 {
-					t.Fatalf("B did not fill the only wait slot during A's probe: %s", trace)
-				}
-				break
-			}
-		}
-		runtime.Gosched()
+	stopB()
+	select {
+	case w := <-a:
+		t.Fatalf("in-flight request was dropped: %d %s", w.Code, w.Body)
+	default:
 	}
-	if bRejected {
-		_, sameCaller := pilotWaiter(live, f, "open", "same-caller")
-		assertPilotBackpressure(t, guard, f, sameCaller, "caller_waiter_capacity")
-		var backupSends atomic.Int32
-		backupID := addPersistentPilotCodex(t, f, "backup", "10", func(w http.ResponseWriter, _ *http.Request) {
-			backupSends.Add(1)
-			persistentPilotStart(w, "resp-backup")
-			persistentPilotSucceedWithID(w, "resp-backup", "result-backup")
-		})
-		_, backup := pilotWaiter(live, f, "open", "use-backup")
-		w := awaitPilotResult(t, guard, backup)
-		trace := awaitPilotTerminalTrace(t, guard, f, w.Header().Get("X-Request-ID"))
-		if w.Code != http.StatusOK || strings.Count(w.Body.String(), "result-backup") != 1 ||
-			backupSends.Load() != 1 || sends.Load() != 2 || ojson.Get(trace, "send_count").Int() != 1 || ojson.Get(trace, "last_recovery_wait").Exists() {
-			t.Fatalf("active probe or full admission blocked the healthy backup: %d %s %s", w.Code, w.Body, trace)
-		}
-		updatePilotAuth(t, f, backupID, func(a *coreauth.Auth) { a.Disabled = true })
-	}
-	close(finishProbe)
-	// Keep request time fixed. B's possible dwell timer isn't A's cooldown.
-	want := first.at.Add(2 * time.Second)
-	for {
-		select {
-		case w := <-a:
-			trace := awaitPilotTerminalTrace(t, guard, f, aID)
-			t.Fatalf("already-admitted A lost its original request after a failed probe: status=%d local_backpressure=%t total_sends=%d A_send_count=%d stop=%s",
-				w.Code, strings.Contains(w.Body.String(), `"code":"local_backpressure"`), sends.Load(), ojson.Get(trace, "send_count").Int(), ojson.Get(trace, "retry_stop_reason").String())
-		case <-guard.Done():
-			t.Fatal("A did not re-enter its recovery wait")
-		default:
-		}
-		trace := readSchedulingTraceForTest(t, f, aID)
-		if ojson.Get(trace, "last_recovery_wait.not_before").String() == want.UTC().Format(time.RFC3339Nano) {
-			if !bRejected || sends.Load() != 2 || ojson.Get(trace, "send_count").Int() != 2 ||
-				ojson.Get(trace, "last_recovery_wait.waiters").Int() != 1 || ojson.Get(trace, "terminal").Exists() {
-				t.Fatalf("A did not retain its sole admission and original request: %s", trace)
-			}
-			break
-		}
-		runtime.Gosched()
-	}
-	cancelA()
+	cancel()
 	awaitPilotResult(t, guard, a)
-	trace := awaitPilotTerminalTrace(t, guard, f, aID)
-	if ojson.Get(trace, "send_count").Int() != 2 || ojson.Get(trace, "retry_stop_reason").String() != "canceled" {
-		t.Fatalf("wrong cancellation accounting for A: %s", trace)
-	}
-	cCtx, c := pilotWaiter(live, f, "open", "after-cancel")
-	timer := awaitPilotTimer(t, guard, clock, c)
-	cID := coreauth.RoutingTraceID(cCtx)
-	trace = readSchedulingTraceForTest(t, f, cID)
-	if !timer.at.Equal(want) || sends.Load() != 2 || ojson.Get(trace, "send_count").Int() != 0 || ojson.Get(trace, "last_recovery_wait.waiters").Int() != 1 {
-		t.Fatalf("fresh caller did not acquire the released token and wait for its first send: %s", trace)
-	}
-	clock.moveTo(timer.at)
-	close(timer.fire)
-	w := awaitPilotResult(t, guard, c)
-	trace = awaitPilotTerminalTrace(t, guard, f, cID)
-	if w.Code != http.StatusOK || w.Header().Get("X-Request-ID") != cID || strings.Count(w.Body.String(), "result-after-cancel") != 1 ||
-		strings.Count(w.Body.String(), `"type":"response.completed"`) != 1 || ojson.Get(trace, "send_count").Int() != 1 ||
-		ojson.Get(trace, "terminal.code").String() != "succeeded" || sends.Load() != 3 {
-		t.Fatalf("wrong result after cancellation released admission: %d %s %s", w.Code, w.Body, trace)
+	if sends.Load() != 1 {
+		t.Fatalf("canceled request sent again: %d", sends.Load())
 	}
 }
 
 func TestProviderSchedulingPersistentPilotQueueOrder(t *testing.T) {
-	guard, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	// There is no pilot FIFO queue. Overlapping requests are not rejected for
+	// waiter capacity, and a busy slot does not grant a later request a turn.
+	guard, stop := context.WithTimeout(t.Context(), 8*time.Second)
 	defer stop()
-	clock := newManualPersistentPilotClock()
-	admitted := make(chan string, 8)
 	release := make(chan struct{})
-	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, func(w http.ResponseWriter, r *http.Request) {
-		payload, _ := io.ReadAll(r.Body)
-		text := ojson.GetBytes(payload, "input.0.content.0.text").String()
-		admitted <- text
-		select {
-		case <-release:
-		case <-guard.Done():
-			return
-		}
-		persistentPilotStart(w, "resp-"+text)
-		persistentPilotSucceed(w, "result-"+text)
-	})
 	defer close(release)
-	awaitSend := func(expected string) {
-		t.Helper()
-		select {
-		case text := <-admitted:
-			if text != expected {
-				t.Fatalf("sent %s, wanted %s", text, expected)
+	var sends atomic.Int32
+	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, newManualPersistentPilotClock(), func(w http.ResponseWriter, r *http.Request) {
+		if sends.Add(1) == 1 {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
 			}
-		case <-guard.Done():
-			t.Fatalf("missing send for %s", expected)
 		}
-	}
+		persistentPilotStart(w, "resp-ok")
+		persistentPilotSucceed(w, "result-ok")
+	})
+	useUniformProviderRetry(t, f, 0, 1, 0, 0)
 	_, active := pilotWaiter(guard, f, "open", "working")
-	awaitSend("working")
-	canceledCtx, cancel := context.WithCancel(guard)
-	defer cancel()
-	canceledCtx, canceled := pilotWaiter(canceledCtx, f, "open", "canceled")
-	awaitPilotWaitTrace(t, guard, canceledCtx, f, canceled, "capacity_pending")
-	oldCtx, old := pilotWaiter(guard, f, "open", "old")
-	awaitPilotWaitTrace(t, guard, oldCtx, f, old, "capacity_pending")
-	youngCtx, young := pilotWaiter(guard, f, "second-pilot", "young")
-	awaitPilotWaitTrace(t, guard, youngCtx, f, young, "capacity_pending")
-	cancel()
-	awaitPilotResult(t, guard, canceled)
-	select {
-	case release <- struct{}{}:
-	case <-guard.Done():
-		t.Fatal("cannot release the first execution")
-	}
-	awaitPilotResult(t, guard, active)
-	_, newArrival := pilotWaiter(guard, f, "open", "new-arrival")
-	for i, expected := range []string{"old", "young", "new-arrival"} {
-		awaitSend(expected)
+	waitUntil := time.After(2 * time.Second)
+	for sends.Load() == 0 {
 		select {
-		case release <- struct{}{}:
-		case <-guard.Done():
-			t.Fatal("cannot release controlled send")
+		case <-waitUntil:
+			t.Fatal("first request never reached upstream")
+		default:
+			runtime.Gosched()
 		}
-		w := awaitPilotResult(t, guard, []<-chan *httptest.ResponseRecorder{old, young, newArrival}[i])
-		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "result-"+expected) {
-			t.Fatalf("wrong response for %s: %d %s", expected, w.Code, w.Body)
-		}
+	}
+	otherCtx, stopOther := context.WithTimeout(guard, time.Second)
+	_, other := pilotWaiter(otherCtx, f, "second-pilot", "young")
+	w := awaitPilotResult(t, otherCtx, other)
+	stopOther()
+	if w.Code == http.StatusOK || strings.Contains(w.Body.String(), "local_backpressure") || sends.Load() != 1 {
+		t.Fatalf("busy slot queued or sent: status=%d sends=%d body=%s", w.Code, sends.Load(), w.Body)
+	}
+	release <- struct{}{}
+	first := awaitPilotResult(t, guard, active)
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), "result-ok") {
+		t.Fatalf("first request did not finish: %d %s", first.Code, first.Body)
 	}
 }

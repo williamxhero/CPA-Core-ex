@@ -338,7 +338,9 @@ func TestExecuteStream_ReplayLadderSharesProviderCap(t *testing.T) {
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID, authA.ID, authB.ID})
 }
 
-func TestExecuteStream_PersistentPilotDoesNotStayOnProvider(t *testing.T) {
+func TestExecuteStream_ConfiguredPilotModelStaysForProviderRetries(t *testing.T) {
+	// persistent-retry-models used to suppress same-provider stays. The shared
+	// n=2 budget now applies to gpt-6.2-sol the same way it applies to any model.
 	disableTransientCooldown(t)
 	const model = "gpt-6.2-sol"
 	manager := NewManager(nil, &FillFirstSelector{}, nil)
@@ -378,5 +380,5 @@ func TestExecuteStream_PersistentPilotDoesNotStayOnProvider(t *testing.T) {
 	if !strings.Contains(payload, authB.ID) {
 		t.Fatalf("payload = %q, want %s, calls %v", payload, authB.ID, log.snapshot())
 	}
-	requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID})
+	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID, authA.ID, authB.ID})
 }

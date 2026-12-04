@@ -18,23 +18,21 @@ import (
 func TestPersistentPilotLongCooldownSSEKeepAlive(t *testing.T) {
 	for _, scenario := range []string{"recover", "cancel", "all-stopped"} {
 		t.Run(scenario, func(t *testing.T) {
+			// The wait is the shared cooldown, not a 300s dwell plus a separate
+			// Retry-After. Heartbeats still flush before the retry, and cancel
+			// or a stopped route still does not drop or replay the client.
 			clock := newManualPersistentPilotClock()
-			start := clock.Now().Add(-10 * time.Minute)
-			clock.moveTo(start)
+			start := clock.Now()
 			var sends atomic.Int32
 			f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, func(w http.ResponseWriter, _ *http.Request) {
 				if sends.Add(1) == 1 {
-					w.Header().Set("Retry-After", "360")
 					http.Error(w, "temporary overload", http.StatusBadGateway)
 					return
 				}
 				persistentPilotStart(w, "resp-heartbeat")
 				persistentPilotSucceed(w, "recovered-after-cooldown")
 			})
-			prime := callPersistentPilot(t.Context(), f, "/v1/chat/completions", persistentPilotChat)
-			if prime.Code != http.StatusBadGateway || sends.Load() != 1 {
-				t.Fatalf("failed to establish cooldown: status=%d sends=%d", prime.Code, sends.Load())
-			}
+			useUniformProviderRetry(t, f, 1, 360, 0, 0)
 			if scenario == "all-stopped" {
 				updatePilotAuth(t, f, t.Name()+"/primary", func(a *coreauth.Auth) {
 					a.Disabled = true
@@ -81,8 +79,8 @@ func TestPersistentPilotLongCooldownSSEKeepAlive(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("request did not wait for route recovery")
 				}
-				if got := timer.at.Sub(start); got != 300*time.Second || sends.Load() != 1 {
-					t.Fatalf("first timer should be the 300s dwell alarm: wait=%v sends=%d", got, sends.Load())
+				if got := timer.at.Sub(start); got != 360*time.Second || sends.Load() != 1 {
+					t.Fatalf("cooldown wait = %v, sends=%d", got, sends.Load())
 				}
 				select {
 				case <-started:
@@ -104,19 +102,6 @@ func TestPersistentPilotLongCooldownSSEKeepAlive(t *testing.T) {
 						t.Fatalf("expected a flushed comment before any retry: line=%q blank=%q errors=%v/%v sends=%d", line, blank, err, errBlank, sends.Load())
 					}
 				}
-				assertHeartbeat()
-				clock.moveTo(timer.at)
-				close(timer.fire)
-				select {
-				case timer = <-clock.timers:
-				case <-ctx.Done():
-					t.Fatal("dwell alarm did not resume waiting")
-				}
-				if got := timer.at.Sub(start); got != 360*time.Second || sends.Load() != 1 {
-					t.Fatalf("dwell alarm must not authorize a send: wait=%v sends=%d", got, sends.Load())
-				}
-				clock.moveTo(start.Add(310 * time.Second))
-				ticks <- clock.Now()
 				assertHeartbeat()
 				if scenario == "cancel" {
 					cancel()
@@ -145,7 +130,7 @@ func TestPersistentPilotLongCooldownSSEKeepAlive(t *testing.T) {
 			}
 			defer r.resp.Body.Close()
 			body, err := io.ReadAll(r.resp.Body)
-			if err != nil || r.resp.StatusCode != http.StatusServiceUnavailable || sends.Load() != 1 || !strings.Contains(string(body), "no_available_route") || strings.Contains(string(body), ": keep-alive") {
+			if err != nil || r.resp.StatusCode != http.StatusServiceUnavailable || sends.Load() != 0 || !strings.Contains(string(body), "no_available_route") || strings.Contains(string(body), ": keep-alive") {
 				t.Fatalf("stopped routes must fail before committing SSE: status=%d sends=%d err=%v body=%s", r.resp.StatusCode, sends.Load(), err, body)
 			}
 			select {

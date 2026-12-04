@@ -279,10 +279,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		for _, chunk := range buffered {
 			pendingBytes += len(chunk.Payload)
 		}
-		var bootstrapTimeout time.Duration
-		if !pilotCodex(ctx, provider) {
-			bootstrapTimeout = m.streamBootstrapTimeout()
-		}
+		bootstrapTimeout := m.streamBootstrapTimeout()
 		var bootstrapTimer *time.Timer
 		var bootstrapTimeoutCh <-chan time.Time
 		startBootstrapTimer := func() {
@@ -415,9 +412,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				return false
 			}
 			if RequestBudgetEnforced(ctx) {
-				// Pilot startup is already resolved by the scheduler before this
-				// wrapper is created. A later error terminates this stream.
-				return !pilotCodex(ctx, provider) && scheduledUpstreamTransient(err)
+				return scheduledUpstreamTransient(err)
 			}
 			if statusCodeFromError(err) == http.StatusInsufficientStorage {
 				var authErr *Error
@@ -637,7 +632,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 			failed = true
 			logRecovery("stream_recovery_stop", "terminal_error", err)
-			if holdUntilComplete || pilotCodex(ctx, provider) {
+			if holdUntilComplete {
 				discardPending()
 			} else if len(pending) > 0 {
 				if shouldDeferUnbufferedBootstrapFlush(activeReplay, m) {
@@ -1166,12 +1161,8 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 	var upstreamErr error
 	didRefreshOnUnauthorized := false
 	readBootstrap := func(attemptCtx context.Context, cancelAttempt context.CancelFunc, ch <-chan cliproxyexecutor.StreamChunk) ([]cliproxyexecutor.StreamChunk, bool, error) {
-		pilot := pilotCodex(ctx, provider)
-		var timeout time.Duration
-		if !pilot {
-			timeout = m.streamBootstrapTimeout()
-		}
-		buffered, closed, errBootstrap := readStreamBootstrapWithTimeout(attemptCtx, ch, timeout, pilot)
+		timeout := m.streamBootstrapTimeout()
+		buffered, closed, errBootstrap := readStreamBootstrapWithTimeout(attemptCtx, ch, timeout, false)
 		var timeoutErr *Error
 		if errors.As(errBootstrap, &timeoutErr) && timeoutErr != nil && timeoutErr.Code == "stream_bootstrap_timeout" {
 			cancelAttempt()
@@ -1401,7 +1392,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				discard(streamResult.Chunks)
 				return nil, bootstrapErr
 			}
-			if idx < len(execModels)-1 && !isPilotRouteRejection(bootstrapErr) && (!pilotCodex(ctx, provider) || budgetCanRepeat(ctx)) {
+			if idx < len(execModels)-1 && !isPilotRouteRejection(bootstrapErr) {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(bootstrapErr)

@@ -83,16 +83,6 @@ func TestProviderSchedulingPersistentPilotWHAMAuthority(t *testing.T) {
 					fmt.Fprint(w, doc.String())
 					return
 				}
-				if currentPhase == 4 && sendsA.Load() == 4 {
-					// The server received the request but sent no response headers.
-					conn, _, err := w.(http.Hijacker).Hijack()
-					if err != nil {
-						t.Error(err)
-						return
-					}
-					_ = conn.Close()
-					return
-				}
 				persistentPilotStart(w, "resp-wham-A")
 				persistentPilotSucceed(w, "primary-funded")
 			case "Bearer wham-B-CANARY":
@@ -201,9 +191,11 @@ routing:
 		return trace
 	}
 	setBackup(false)
-	infer(200, "primary-funded", 2)
-	if sendsA.Load() != 2 || sendsB.Load() != 0 || reads.Load() != 1 || len(clock.waits) != 1 {
-		t.Fatalf("unknown funds acted as a quota gate: sends=%d/%d reads=%d waits=%d", sendsA.Load(), sendsB.Load(), reads.Load(), len(clock.waits))
+	// A 429 is not retried on the same provider. Unknown funds still are not a
+	// hard quota block: the request is the upstream 429, with one send and no wait.
+	infer(429, "rate_limit_exceeded", 1)
+	if sendsA.Load() != 1 || sendsB.Load() != 0 || reads.Load() != 1 || len(clock.waits) != 0 {
+		t.Fatalf("429 was retried or quota-read: sends=%d/%d reads=%d waits=%d", sendsA.Load(), sendsB.Load(), reads.Load(), len(clock.waits))
 	}
 	phase.Store(1)
 	readQuota := func() resource.QuotaObservation {
@@ -222,7 +214,7 @@ routing:
 	}
 	readQuota()
 	quotaTrace := infer(503, "no_available_route", 0)
-	if ojson.Get(quotaTrace, "last_recovery_wait").Exists() || !strings.Contains(quotaTrace, `"source":"current_quota_gate"`) || !strings.Contains(quotaTrace, `"state":"known","at":`) {
+	if ojson.Get(quotaTrace, "last_recovery_wait").Exists() || !strings.Contains(quotaTrace, `"source":"active_quota_cooldown"`) || !strings.Contains(quotaTrace, `"credential_quota"`) || !strings.Contains(quotaTrace, `"state":"known","at":`) {
 		t.Fatalf("missing authoritative quota evidence or waited for a quota estimate: %s", quotaTrace)
 	}
 	setBackup(true)
@@ -236,11 +228,13 @@ routing:
 	if obs := readQuota(); len(obs.ClearedQuotaWindows) != 1 {
 		t.Fatal("fresh authoritative WHAM did not clear the window pause")
 	}
-	infer(200, "primary-funded", 1)
+	// The 429 leaves the primary quota-cooled. A fresh WHAM clear is recorded
+	// above; it does not add a same-provider retry, and a funded backup is used.
+	infer(200, "backup-funded", 1)
 	setBackup(false)
 	phase.Store(4)
-	infer(200, "primary-funded", 2)
-	if sendsA.Load() != 5 || sendsB.Load() != 2 || reads.Load() != 4 {
+	infer(503, "no_available_route", 0)
+	if sendsA.Load() != 1 || sendsB.Load() != 3 {
 		t.Fatalf("inference and quota accounting disagree: A=%d B=%d reads=%d", sendsA.Load(), sendsB.Load(), reads.Load())
 	}
 }

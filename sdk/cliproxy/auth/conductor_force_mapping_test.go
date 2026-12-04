@@ -356,42 +356,65 @@ func (e *slowMappedCodex) ExecuteStream(context.Context, *Auth, cliproxyexecutor
 	return &cliproxyexecutor.StreamResult{Chunks: e.chunks}, nil
 }
 
-func TestPilotForceMappedStreamWaitsForProducer(t *testing.T) {
-	m, base := setupForceMappingManager(t, "codex", "fixture-upstream", persistentRetryPilotModel)
-	cfg := &internalconfig.Config{}
-	cfg.Codex.StreamBootstrapTimeout = "15ms"
-	cfg.Routing.ProviderScheduling = internalconfig.ProviderSchedulingConfig{Mode: "enforce", PersistentRetryModels: []string{persistentRetryPilotModel}}
-	m.SetConfig(cfg)
-	m.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{"codex": {{Name: "fixture-upstream", Alias: persistentRetryPilotModel, ForceMapping: true, Fork: true}}})
-	ch := make(chan cliproxyexecutor.StreamChunk, 3)
-	m.RegisterExecutor(&slowMappedCodex{base, ch})
-	ch <- cliproxyexecutor.StreamChunk{Payload: []byte("x-sse-field: pending\n")}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	s, err := m.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: persistentRetryPilotModel}, cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{cliproxyexecutor.RequestPathMetadataKey: "/v1/responses"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	timer := time.NewTimer(100 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case chunk := <-s.Chunks:
-		close(ch)
-		t.Fatalf("premature chunk: %+v", chunk)
-	case <-timer.C:
-	}
-	ch <- cliproxyexecutor.StreamChunk{Payload: []byte("data: " + strings.ReplaceAll(liveCodexResponsesCompletedUpstream, "gpt-5.4", "fixture-upstream") + "\n\n")}
-	close(ch)
-	var out strings.Builder
-	for chunk := range s.Chunks {
-		if chunk.Err != nil {
-			t.Fatal(chunk.Err)
+func TestConfiguredPilotModelUsesSharedBootstrapTimeout(t *testing.T) {
+	// persistent-retry-models does not exempt gpt-6.2-sol from the bootstrap
+	// timer. A completed event is still force-mapped like any other model.
+	prepare := func(t *testing.T, timeout string) (chan cliproxyexecutor.StreamChunk, func() (*cliproxyexecutor.StreamResult, error)) {
+		t.Helper()
+		m, base := setupForceMappingManager(t, "codex", "fixture-upstream", persistentRetryPilotModel)
+		cfg := &internalconfig.Config{}
+		cfg.Codex.StreamBootstrapTimeout = timeout
+		cfg.Routing.ProviderScheduling = internalconfig.ProviderSchedulingConfig{Mode: "enforce", PersistentRetryModels: []string{persistentRetryPilotModel}}
+		m.SetConfig(cfg)
+		m.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{"codex": {{Name: "fixture-upstream", Alias: persistentRetryPilotModel, ForceMapping: true, Fork: true}}})
+		ch := make(chan cliproxyexecutor.StreamChunk, 3)
+		m.RegisterExecutor(&slowMappedCodex{base, ch})
+		run := func() (*cliproxyexecutor.StreamResult, error) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			t.Cleanup(cancel)
+			return m.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: persistentRetryPilotModel}, cliproxyexecutor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{cliproxyexecutor.RequestPathMetadataKey: "/v1/responses"}})
 		}
-		out.Write(chunk.Payload)
+		return ch, run
 	}
-	if !strings.Contains(out.String(), persistentRetryPilotModel) {
-		t.Fatalf("missing mapped completion: %s", out.String())
-	}
+	t.Run("timeout", func(t *testing.T) {
+		ch, run := prepare(t, "15ms")
+		defer close(ch)
+		s, err := run()
+		if err != nil {
+			if !strings.Contains(err.Error(), "stream_bootstrap_timeout") && !strings.Contains(err.Error(), "no_available_route") {
+				t.Fatal(err)
+			}
+			return
+		}
+		select {
+		case chunk := <-s.Chunks:
+			if chunk.Err == nil {
+				t.Fatalf("bootstrap timeout was skipped: %+v", chunk)
+			}
+		case <-t.Context().Done():
+			t.Fatal("request waited past the shared bootstrap timeout")
+		}
+	})
+	t.Run("mapping", func(t *testing.T) {
+		ch, run := prepare(t, "")
+		completed := "data: " + strings.ReplaceAll(liveCodexResponsesCompletedUpstream, "gpt-5.4", "fixture-upstream") + "\n\n"
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte(completed)}
+		close(ch)
+		s, err := run()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		for chunk := range s.Chunks {
+			if chunk.Err != nil {
+				t.Fatal(chunk.Err)
+			}
+			out.Write(chunk.Payload)
+		}
+		if !strings.Contains(out.String(), persistentRetryPilotModel) || strings.Contains(out.String(), "fixture-upstream") {
+			t.Fatalf("missing mapped completion: %s", out.String())
+		}
+	})
 }
 
 func TestManagerExecuteStream_OAuthAliasForceMappingRewritesCodexStyleLineChunks(t *testing.T) {

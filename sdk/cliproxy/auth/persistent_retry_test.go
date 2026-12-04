@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,7 +127,9 @@ func TestPersistentRetryCooldownExpiresBetweenPickAndRecheck(t *testing.T) {
 	}
 }
 
-func TestManagerPilotFirstSendAtCooldownEdge(t *testing.T) {
+func TestManagerPreexistingCooldownDoesNotOpenPilotWait(t *testing.T) {
+	// A cooldown left on the credential is not a gpt-6.2-sol wait. The request
+	// stops with the ordinary unavailable route and does not send.
 	m, upstream := setupForceMappingManager(t, "codex", "upstream-fixture", persistentRetryPilotModel)
 	cfg := &internalconfig.Config{}
 	cfg.Routing.ProviderScheduling = internalconfig.ProviderSchedulingConfig{Mode: "enforce", PersistentRetryModels: []string{persistentRetryPilotModel}}
@@ -140,14 +143,56 @@ func TestManagerPilotFirstSendAtCooldownEdge(t *testing.T) {
 	if _, errUpdate := m.Update(WithSkipPersist(t.Context()), a); errUpdate != nil {
 		t.Fatal(errUpdate)
 	}
-	crossed := false
-	ctx := WithSchedulingDecisionObserver(t.Context(), func(d SchedulingDecision) {
-		if !crossed && d.Counts.Available == 0 {
-			crossed = true
-			clock.Advance(time.Minute)
+	_, err := m.ExecuteStream(t.Context(), []string{"codex"}, executor.Request{Model: persistentRetryPilotModel}, executor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{executor.RequestPathMetadataKey: "/v1/responses"}})
+	if err == nil || !strings.Contains(err.Error(), "no_available_route") {
+		t.Fatalf("err=%v", err)
+	}
+	if len(upstream.StreamModels()) != 0 {
+		t.Fatalf("sent during cooldown: %v", upstream.StreamModels())
+	}
+}
+
+func TestManagerPilotRecoverySlotsDoNotDelayTheRequest(t *testing.T) {
+	// Recovery-slot ramp used to queue gpt-6.2-sol until a probe timer. That
+	// wait is not part of the shared retry rule, so a new request still sends.
+	m, upstream := setupForceMappingManager(t, "codex", "upstream-fixture", persistentRetryPilotModel)
+	const id = "fee222e4-6116-4cd5-9578-23265074d937"
+	cfg := &internalconfig.Config{}
+	cfg.Routing.ProviderScheduling = internalconfig.ProviderSchedulingConfig{Mode: "enforce", PersistentRetryModels: []string{persistentRetryPilotModel}, Resources: map[string]internalconfig.ProviderSchedulingResource{id: {MaxConcurrent: 3}}}
+	m.SetConfig(cfg)
+	clock := newFakeContinuityClock(time.Now().Add(-2 * time.Minute))
+	m.SetContinuityClockForTest(clock)
+	a, _ := m.GetByID("codex-force-mapping-auth")
+	a.ResourceIdentity = &resource.Binding{Targets: []resource.Target{{ResourceID: id}}}
+	if _, err := m.Update(WithSkipPersist(t.Context()), a); err != nil {
+		t.Fatal(err)
+	}
+	providers := []string{"codex"}
+	pick := func() *routeReservation {
+		ctx := WithFreshRequestBudget(t.Context())
+		b := requestBudgetFromContext(ctx)
+		b.persistentRetry, b.persistentLimit, b.now = true, -1, clock.Now
+		opts := executor.Options{Metadata: map[string]any{}}
+		if _, _, _, err := m.pickScheduledRoute(ctx, providers, persistentRetryPilotModel, opts, nil); err != nil {
+			t.Fatal(err)
 		}
-	})
-	s, err := m.ExecuteStream(ctx, []string{"codex"}, executor.Request{Model: persistentRetryPilotModel}, executor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{executor.RequestPathMetadataKey: "/v1/responses"}})
+		return takeRouteReservation(opts)
+	}
+	fault := pick()
+	fault.notePersistentFailure(fault.ctx, persistentTestFailure())
+	fault.release()
+	clock.Advance(2 * time.Second)
+	for range 3 {
+		success := pick()
+		success.completePersistentProbe()
+		success.release()
+	}
+	for range 2 {
+		hold := pick()
+		defer hold.release()
+	}
+	before := clock.Now()
+	s, err := m.ExecuteStream(t.Context(), providers, executor.Request{Model: persistentRetryPilotModel}, executor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{executor.RequestPathMetadataKey: "/v1/responses"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,79 +201,8 @@ func TestManagerPilotFirstSendAtCooldownEdge(t *testing.T) {
 			t.Fatal(chunk.Err)
 		}
 	}
-	if !crossed || len(upstream.StreamModels()) != 1 {
-		t.Fatalf("crossed=%v upstream=%v", crossed, upstream.StreamModels())
-	}
-}
-
-func TestManagerPilotFirstSendAtRecoveryCapacityEdge(t *testing.T) {
-	for _, cross := range []bool{false, true} {
-		name := "wait_for_timer"
-		if cross {
-			name = "threshold_between_pick_and_recheck"
-		}
-		t.Run(name, func(t *testing.T) {
-			m, upstream := setupForceMappingManager(t, "codex", "upstream-fixture", persistentRetryPilotModel)
-			const id = "fee222e4-6116-4cd5-9578-23265074d937"
-			cfg := &internalconfig.Config{}
-			cfg.Routing.ProviderScheduling = internalconfig.ProviderSchedulingConfig{Mode: "enforce", PersistentRetryModels: []string{persistentRetryPilotModel}, Resources: map[string]internalconfig.ProviderSchedulingResource{id: {MaxConcurrent: 3}}}
-			m.SetConfig(cfg)
-			clock := newFakeContinuityClock(time.Now().Add(-2 * time.Minute))
-			m.SetContinuityClockForTest(clock)
-			a, _ := m.GetByID("codex-force-mapping-auth")
-			a.ResourceIdentity = &resource.Binding{Targets: []resource.Target{{ResourceID: id}}}
-			if _, err := m.Update(WithSkipPersist(t.Context()), a); err != nil {
-				t.Fatal(err)
-			}
-			providers := []string{"codex"}
-			pick := func() *routeReservation {
-				ctx := WithFreshRequestBudget(t.Context())
-				b := requestBudgetFromContext(ctx)
-				b.persistentRetry, b.persistentLimit, b.now = true, -1, clock.Now
-				opts := executor.Options{Metadata: map[string]any{}}
-				if _, _, _, err := m.pickScheduledRoute(ctx, providers, persistentRetryPilotModel, opts, nil); err != nil {
-					t.Fatal(err)
-				}
-				return takeRouteReservation(opts)
-			}
-			fault := pick()
-			fault.notePersistentFailure(fault.ctx, persistentTestFailure())
-			fault.release()
-			clock.Advance(2 * time.Second)
-			for range 3 {
-				success := pick()
-				success.completePersistentProbe()
-				success.release()
-			}
-			// Fill both validation slots. Neither holder returns a result or wakes the new request.
-			for range 2 {
-				hold := pick()
-				defer hold.release()
-			}
-			edge := clock.Now().Add(time.Minute)
-			clock.Advance(time.Minute - time.Millisecond)
-			misses := 0
-			ctx := WithSchedulingDecisionObserver(t.Context(), func(d SchedulingDecision) {
-				if d.Counts.Available == 0 {
-					misses++
-					if cross && misses == 1 {
-						clock.Advance(time.Millisecond)
-					}
-				}
-			})
-			s, err := m.ExecuteStream(ctx, providers, executor.Request{Model: persistentRetryPilotModel}, executor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{executor.RequestPathMetadataKey: "/v1/responses"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for chunk := range s.Chunks {
-				if chunk.Err != nil {
-					t.Fatal(chunk.Err)
-				}
-			}
-			if misses != 1 || !clock.Now().Equal(edge) || len(upstream.StreamModels()) != 1 {
-				t.Fatalf("misses=%d time relative to threshold=%s sends=%v", misses, clock.Now().Sub(edge), upstream.StreamModels())
-			}
-		})
+	if !clock.Now().Equal(before) || len(upstream.StreamModels()) != 1 {
+		t.Fatalf("clock moved %s, sends=%v", clock.Now().Sub(before), upstream.StreamModels())
 	}
 }
 
@@ -265,6 +239,9 @@ func persistentBackoffEntry(m *Manager, routeID string) bool {
 	return ok
 }
 
+// The tests below lock the dormant route-backoff helper. Execute does not
+// consult it: persistentRetryLimit is disabled, so request waits come from
+// provider-transient-retries and the shared cooldown, not this ladder.
 func TestPersistentRouteBackoffEscalatesForLiveRoute(t *testing.T) {
 	start := time.Unix(1_800_000_000, 0)
 	m, clock, r, ctx, snapshot := newPersistentBackoffTest(t, start)

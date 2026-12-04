@@ -1548,10 +1548,12 @@ func effectiveRequestRetryLimit(auth *Auth, defaultRetry int) int {
 }
 
 func (m *Manager) requestRetryRoundExclusions(retryRound, defaultRequestRetry int) map[string]struct{} {
-	return m.roundExclusions(retryRound, defaultRequestRetry, false)
+	return m.roundExclusions(retryRound, defaultRequestRetry)
 }
 
-func (m *Manager) roundExclusions(retryRound int, defaultRequestRetry int, explicitCodexPilot bool) map[string]struct{} {
+// roundExclusions applies the per-credential request-retry cap on every
+// provider. Codex is not exempt.
+func (m *Manager) roundExclusions(retryRound int, defaultRequestRetry int) map[string]struct{} {
 	excluded := make(map[string]struct{})
 	if m == nil || retryRound <= 0 {
 		return excluded
@@ -1563,9 +1565,6 @@ func (m *Manager) roundExclusions(retryRound int, defaultRequestRetry int, expli
 	defer m.mu.RUnlock()
 	for _, auth := range m.auths {
 		if auth == nil || strings.TrimSpace(auth.ID) == "" {
-			continue
-		}
-		if explicitCodexPilot && executorKeyFromAuth(auth) == "codex" {
 			continue
 		}
 		if effectiveRequestRetryLimit(auth, defaultRequestRetry) < retryRound {

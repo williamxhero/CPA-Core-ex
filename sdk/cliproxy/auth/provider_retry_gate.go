@@ -351,6 +351,10 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 		return true, nil
 	}
 	if wait > 0 {
+		// The same signal the scheduler uses, so a long cooldown still emits
+		// downstream keep-alives for every provider.
+		cliproxyexecutor.NotifyContinuityWaitStart(ctx)
+		defer cliproxyexecutor.NotifyContinuityWaitEnd(ctx)
 		if err := m.getContinuityClock().Wait(ctx, wait); err != nil {
 			return false, err
 		}

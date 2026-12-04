@@ -192,17 +192,8 @@ routing:
   #   models: ["example-model"]
   #   callers: ["example-caller"]
   #   max-active-wait: "3s"   # 0s disables ordinary scheduler waits.
-  #   persistent-retry-models: ["gpt-6.2-sol"]  # Optional pilot, default empty.
-  #   persistent-retry:
-  #     probe-backoff: ["1s", "2s", "4s", "8s"]  # Four short probes.
-  #     minute-backoff: "60s"                   # Next four probes.
-  #     long-backoff: "300s"                    # Remaining probes.
-  #     jitter-percent: 20                      # Positive jitter from 0 to this value (0 disables).
-  #     max-waiters: 128                         # Total recovery admissions, capped at 512; held through in-flight attempts.
-  #     max-waiters-per-caller: 16
-  # The pilot requires enforce mode and an exact model match on Chat Completions or
-  # Responses SSE through Codex HTTP. Safe transient recovery follows the client's
-  # lifetime and retry.upstream-error-retry-limit. Remove the list to roll back.
+  #   persistent-retry-models: ["gpt-6.2-sol"]  # Deprecated no-op. Existing files still parse. Retry count and waits ignore this list.
+  #   persistent-retry: {}                      # Deprecated no-op. Cadence and waiter keys are accepted and do not change retries.
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
   # Non-positive weights exclude the credential while this strategy is active.
@@ -531,7 +522,7 @@ upstream:
     # commit when that first token arrives).
     # When unset or set to "0", "0s", "none", "unlimited", "disabled", "off", or "never", no time ceiling
     # is applied, and buffering relies purely on the 48-frame and 1MB byte budget.
-    # The Codex HTTP SSE persistent-retry pilot uses the caller context and bounded buffering instead.
+    # The ceiling applies to every model, including names previously listed in persistent-retry-models.
     # Default: "0" (unlimited)
     stream-bootstrap-timeout: "0"
     # When true, enable opt-in compatibility for orphan Codex delegation outputs.
