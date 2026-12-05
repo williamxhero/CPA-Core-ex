@@ -1,5 +1,7 @@
 package openai
 
+// fork-requirement: CORE-08
+
 import (
 	"bufio"
 	"bytes"

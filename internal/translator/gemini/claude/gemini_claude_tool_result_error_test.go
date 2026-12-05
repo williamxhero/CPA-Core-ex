@@ -1,5 +1,7 @@
 package claude
 
+// fork-requirement: CORE-17
+
 import (
 	"fmt"
 	"testing"

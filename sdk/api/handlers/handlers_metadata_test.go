@@ -153,8 +153,8 @@ func TestSetReasoningEffortMetadataDefaultsToAuto(t *testing.T) {
 
 	setReasoningEffortMetadata(meta, "claude", "gpt-6.1-sol", []byte(`{"model":"gpt-6.1-sol"}`))
 
-	if got := meta[coreexecutor.ReasoningEffortMetadataKey]; got != coreusage.AutoReasoningEffort {
-		t.Fatalf("ReasoningEffortMetadataKey = %v, want %q", got, coreusage.AutoReasoningEffort)
+	if got := meta[coreexecutor.ReasoningEffortMetadataKey]; got != "auto" {
+		t.Fatalf("ReasoningEffortMetadataKey = %v, want auto", got)
 	}
 }
 

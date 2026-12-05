@@ -31,7 +31,8 @@ func (m *Manager) SetQuotaExhaustionObserver(observe func(context.Context, *Auth
 }
 
 func (m *Manager) observeQuotaExhaustion(ctx context.Context, a *Auth, result Result) {
-	if a == nil || result.Success || !result.CredentialScope || result.Error == nil || result.Error.HTTPStatus != 429 {
+	if a == nil || result.Success || !result.CredentialScope || result.Error == nil || result.Error.HTTPStatus != 429 ||
+		result.Error.Code == ErrorCodeUnconfirmedCodexQuota {
 		return
 	}
 	if observer := m.quotaExhaustion.Load(); observer != nil {

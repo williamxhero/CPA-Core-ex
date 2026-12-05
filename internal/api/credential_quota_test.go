@@ -1,5 +1,9 @@
 package api
 
+// fork-requirement: CORE-02
+// fork-requirement: CORE-04
+// fork-requirement: CORE-18
+
 import (
 	"bytes"
 	"context"

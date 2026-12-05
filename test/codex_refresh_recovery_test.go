@@ -91,7 +91,8 @@ func TestCodexSIWCRecoveryPreservesRequestPartition(t *testing.T) {
 			registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
 			now := time.Now()
-			siwc := map[string]any{"refresh_token": authID + "-siwc", "client_id": "issued-client"}
+			siwcGrant := authID + "-siwc"
+			siwc := map[string]any{"refresh_token": siwcGrant, "client_id": "issued-client"}
 			if !tc.missingSIWC {
 				siwc["access_token"] = "siwc-expired"
 				siwc["expires_at"] = now.Add(-time.Hour).Format(time.RFC3339)
@@ -115,9 +116,24 @@ func TestCodexSIWCRecoveryPreservesRequestPartition(t *testing.T) {
 			if outerCalls.Load() != 1 || siwcCalls.Load() != 1 {
 				t.Fatalf("refresh HTTP calls = outer %d / SIWC %d, want 1 / 1", outerCalls.Load(), siwcCalls.Load())
 			}
-			recovered, _ := manager.GetByID(authID)
-			if !recovered.RequiresSignIn || recovered.RefreshError == nil {
-				t.Fatal("the unresolved or rejected SIWC grant lost its recovery requirement")
+			recovered, ok := manager.GetByID(authID)
+			if !ok || recovered.RefreshError == nil {
+				t.Fatal("the unresolved or rejected SIWC grant lost its refresh error")
+			}
+			switch tc.siwcStatus {
+			case http.StatusServiceUnavailable:
+				if !recovered.RequiresCredentialRecovery() || recovered.RequiresSignIn {
+					t.Fatalf("ambiguous SIWC refresh must require credential recovery, not sign-in: %+v", recovered.RefreshError)
+				}
+			case http.StatusBadRequest:
+				if !recovered.RequiresSignIn || recovered.RequiresCredentialRecovery() || recovered.RefreshError.Code != "refresh_token_reused" {
+					t.Fatalf("explicit SIWC grant rejection must require sign-in, not ambiguous recovery: %+v", recovered.RefreshError)
+				}
+			default:
+				t.Fatalf("unhandled SIWC fixture status: %d", tc.siwcStatus)
+			}
+			if recovered.RejectedSIWCRefreshToken != siwcGrant || recovered.RejectedRefreshToken != "" {
+				t.Fatal("refresh did not fence exactly the failed SIWC grant")
 			}
 			request := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"model":"gpt-5.4","input":"hello"}`)}
 			assertSIWCBlocked := func() {

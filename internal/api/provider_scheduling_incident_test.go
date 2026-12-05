@@ -1,5 +1,7 @@
 package api
 
+// fork-requirement: CORE-06
+
 import (
 	"crypto/sha256"
 	"fmt"

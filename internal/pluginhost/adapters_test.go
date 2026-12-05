@@ -1,5 +1,7 @@
 package pluginhost
 
+// fork-requirement: CORE-12
+
 import (
 	"bytes"
 	"context"

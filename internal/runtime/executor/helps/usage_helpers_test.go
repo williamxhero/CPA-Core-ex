@@ -938,8 +938,8 @@ func TestUsageReporterSetTranslatedReasoningEffortDefaultsToAuto(t *testing.T) {
 	reporter.SetTranslatedReasoningEffort([]byte(`{"model":"gpt-6.1-sol"}`), "openai")
 
 	record := reporter.buildRecord(usage.Detail{TotalTokens: 1}, false)
-	if record.ReasoningEffort != usage.AutoReasoningEffort {
-		t.Fatalf("reasoning effort = %q, want %q", record.ReasoningEffort, usage.AutoReasoningEffort)
+	if record.ReasoningEffort != "auto" {
+		t.Fatalf("reasoning effort = %q, want auto", record.ReasoningEffort)
 	}
 }
 

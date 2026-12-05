@@ -1,5 +1,8 @@
 package cliproxy
 
+// fork-requirement: CORE-02
+// fork-requirement: CORE-19
+
 import (
 	"bytes"
 	"context"

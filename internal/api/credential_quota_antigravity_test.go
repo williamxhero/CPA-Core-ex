@@ -1,5 +1,7 @@
 package api
 
+// fork-requirement: CORE-04
+
 import (
 	"fmt"
 	"net/http"

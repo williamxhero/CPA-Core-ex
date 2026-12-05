@@ -1,5 +1,7 @@
 package api
 
+// fork-requirement: CORE-07
+
 import (
 	"context"
 	"crypto/sha256"
