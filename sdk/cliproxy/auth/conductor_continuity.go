@@ -439,6 +439,16 @@ func terminalFailureBlocksRedispatch(err error) bool {
 	return clienterror.IsTerminalFailure(statusCodeFromError(err), err)
 }
 
+func preOutputQuotaContinuityEligible(err error, homeEnabled bool) bool {
+	if !isPositiveQuotaRejectionError(err) {
+		return false
+	}
+	if homeEnabled {
+		return true
+	}
+	return !terminalFailureBlocksRedispatch(err)
+}
+
 func isPositiveQuotaRejectionError(err error) bool {
 	if err == nil {
 		return false

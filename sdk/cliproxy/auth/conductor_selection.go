@@ -2141,6 +2141,12 @@ func isRequestRetryRoundError(err error) bool {
 		return true
 	}
 	status := statusCodeFromError(err)
+	if !isCredentialScopedError(err) && strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), transientTransportErrorCode) {
+		if err == context.Canceled || err == context.DeadlineExceeded {
+			return false
+		}
+		return true
+	}
 	if clienterror.IsTerminalFailure(status, err) {
 		return false
 	}

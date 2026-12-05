@@ -109,6 +109,7 @@ func runUniformTransientRetry(t *testing.T, spec uniformRetrySpec) ([]string, []
 	manager.SetConfig(cfg)
 	manager.SetUpstreamErrorRetryLimit(0)
 	manager.SetRetryConfig(0, time.Hour, 0)
+	manager.SetMinRetryInterval(time.Second)
 	manager.SetContinuityClockForTest(clock)
 
 	suffix := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))

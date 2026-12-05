@@ -1570,6 +1570,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			syncPreferredUpstreamError(&upstreamErr, currentErr)
 			if !result.CredentialScope && !isPilotRouteRejection(bootstrapErr) && (okAction || (idx < len(execModels)-1 && (!pilotCodex(ctx, provider) || budgetCanRepeat(ctx)))) {
 				lastErr = currentErr
+				if m.countStreamAliasFailure(ctx, provider, auth.ID, bootstrapErr, execOpts, idx == len(execModels)-1) {
+					return nil, preferredExecutionAttemptError(lastErr, upstreamErr)
+				}
 				continue
 			}
 			return nil, preferredExecutionAttemptError(currentErr, upstreamErr)

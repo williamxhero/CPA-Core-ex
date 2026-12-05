@@ -525,7 +525,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			eligibility := authSelectionEligibilityForRequest(ctx, opts)
 			pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 			if _, okContinuity := m.canRunCodexContinuity(ctx, normalized); okContinuity &&
-				isPositiveQuotaRejectionError(errExec) && !terminalFailureBlocksRedispatch(errExec) {
+				preOutputQuotaContinuityEligible(errExec, m.HomeEnabled()) {
 				var retryAllowed bool
 				if m.HomeEnabled() {
 					retryAllowed = m.homeRetryAllowed(attempt, -1)
@@ -966,7 +966,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			eligibility := authSelectionEligibilityForRequest(ctx, opts)
 			pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 			if _, okContinuity := m.canRunCodexContinuity(ctx, normalized); okContinuity &&
-				isPositiveQuotaRejectionError(errStream) && !terminalFailureBlocksRedispatch(errStream) {
+				preOutputQuotaContinuityEligible(errStream, m.HomeEnabled()) {
 				var retryAllowed bool
 				if m.HomeEnabled() {
 					retryAllowed = m.homeRetryAllowed(attempt, homeRetryLimit)

@@ -401,9 +401,17 @@ func TestExecuteStream_AliasPoolStopsAtOnePlusN(t *testing.T) {
 		{Name: "alias-b", Alias: alias},
 		{Name: "alias-c", Alias: alias},
 	}, executor)
-	if cfg := manager.runtimeConfigSnapshot(); cfg != nil {
-		cfg.ProviderTransientRetries = 1
-	}
+	manager.SetConfig(&internalconfig.Config{
+		ProviderTransientRetries: 1,
+		OpenAICompatibility: []internalconfig.OpenAICompatibility{{
+			Name: "pool",
+			Models: []internalconfig.OpenAICompatibilityModel{
+				{Name: "alias-a", Alias: alias},
+				{Name: "alias-b", Alias: alias},
+				{Name: "alias-c", Alias: alias},
+			},
+		}},
+	})
 	manager.SetUpstreamErrorRetryLimit(0)
 	manager.SetRetryConfig(0, time.Hour, 0)
 
