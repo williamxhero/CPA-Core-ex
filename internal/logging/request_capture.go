@@ -496,14 +496,14 @@ func (c *DeferredAPICapture) HasUpstreamFailure() bool {
 	if c.closed {
 		return false
 	}
-	for _, attempt := range c.attempts {
-		if attempt == nil {
-			continue
+	for _, raw := range c.diagnostics {
+		if raw != "" && !isDeferredClientCancellation(raw) {
+			return true
 		}
-		for _, raw := range attempt.errors {
-			if !isDeferredClientCancellation(raw) {
-				return true
-			}
+	}
+	for _, attempt := range c.attempts {
+		if attempt != nil && attempt.hasError {
+			return true
 		}
 	}
 	return false

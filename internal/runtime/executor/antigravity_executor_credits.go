@@ -454,9 +454,6 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.credentialScoped = true
 		}
 	}
-	if delay := forwardPositiveTransientRetryAfter(statusCode, optionalHeader(headers)); delay != nil {
-		err.retryAfter = delay
-	}
 	return err
 }
 

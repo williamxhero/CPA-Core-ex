@@ -45,7 +45,7 @@ type startupConfig struct {
 }
 
 func standbyConfig() *Config {
-	cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), UpstreamErrorRetryLimit: -1}
+	cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), RequestRetry: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
 	cfg.NormalizePluginsConfig()
 	cfg.NormalizeClaudeConfig()
 	return cfg
