@@ -7,16 +7,31 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 const persistentRetryPilotModel = "gpt-6.2-sol"
 
-// persistentRetryLimit used to enable a gpt-6.2-sol cadence, sweep limit, and
-// round-exclusion escape. Those differences are gone: every model uses
-// provider-transient-retries and request-retry. The
-// persistent-retry-models key is still parsed so existing files load.
-func (m *Manager) persistentRetryLimit(context.Context, executor.Request, executor.Options) (limit int, enabled, explicit bool) {
-	return 0, false, false
+// persistentRetryLimit enables recoverable-route waiting for enforce-scheduled
+// OpenAI HTTP/SSE streams. request-retry remains the only sweep limit;
+// persistent-retry-models is still parsed so existing files load but does not
+// gate enablement (CPA#161).
+func (m *Manager) persistentRetryLimit(ctx context.Context, req executor.Request, opts executor.Options) (limit int, enabled, explicit bool) {
+	if m.HomeEnabled() || !opts.Stream || opts.Alt != "" || executor.DownstreamWebsocket(ctx) || executor.RequiredUpstreamWebsocket(ctx) {
+		return 0, false, false
+	}
+	path, _ := opts.Metadata[executor.RequestPathMetadataKey].(string)
+	if !(path == "/v1/chat/completions" && opts.SourceFormat == sdktranslator.FormatOpenAI ||
+		path == "/v1/responses" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse) {
+		return 0, false, false
+	}
+	model := authSelectionModelFromOptions(opts, req.Model)
+	if !m.ProviderSchedulingEnforced(ctx, model) {
+		return 0, false, false
+	}
+	// Same numeric meaning as request-retry: -1 unbounded, 0 first sweep only.
+	// explicit=false keeps shared round exclusions (not the retired per-model escape).
+	return m.requestRetryLimit(), true, false
 }
 
 // PersistentRetryPilot reports the enforced request's opt-in pilot scope.

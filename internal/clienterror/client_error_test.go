@@ -366,6 +366,12 @@ func TestIsRequestFault(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "structured catalog denial is not request fault",
+			status: http.StatusBadRequest,
+			err:    errors.New(`{"error":{"type":"invalid_request_error","code":"model_not_in_accessible_catalog","param":"model","message":"The model gpt-5.5 is not in the accessible catalog."}}`),
+			want:   false,
+		},
+		{
 			name:   "rate limit status overrides generic request error code",
 			status: http.StatusTooManyRequests,
 			err:    errors.New(`{"error":{"message":"Rate Limit Reached","type":"unknown_error","param":null,"code":"invalid_request_error"}}`),

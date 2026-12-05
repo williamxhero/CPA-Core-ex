@@ -29,6 +29,11 @@ func TestCodexStructuredModelNotFound_ClassificationAndCooldown(t *testing.T) {
 			status: http.StatusNotFound,
 			body:   `{"error":{"type":"invalid_request_error","code":"model_not_found","message":"The model gpt-5.5 does not exist or you do not have access to it."}}`,
 		},
+		{
+			name:   "status 400 with catalog denial code stays route-local",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"type":"invalid_request_error","code":"model_not_in_accessible_catalog","param":"model","message":"The model gpt-5.5 is not in the accessible catalog."}}`,
+		},
 	}
 
 	for _, tc := range testCases {

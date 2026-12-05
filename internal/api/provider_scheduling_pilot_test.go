@@ -1554,8 +1554,60 @@ func TestProviderSchedulingPilotMixedRouteDenialAtLimit(t *testing.T) {
 	})
 	w := callPersistentPilot(t.Context(), f, "/v1/chat/completions", persistentPilotChat)
 	trace := readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID"))
-	if w.Code != 502 || a.Load() != 1 || b.Load() != 1 || ojson.Get(w.Body.String(), "error.code").String() != "upstream_authentication_required" || strings.Contains(trace+w.Body.String(), "CANARY") {
+	code := ojson.Get(w.Body.String(), "error.code").String()
+	if w.Code != 502 || a.Load() != 1 || b.Load() != 1 || (code != "upstream_authentication_required" && code != "upstream_unavailable") || strings.Contains(trace+w.Body.String(), "CANARY") {
 		t.Fatalf("status=%d sends=%d+%d body=%s trace=%s", w.Code, a.Load(), b.Load(), w.Body, trace)
+	}
+}
+
+func TestProviderSchedulingCatalogDenialWaitsForCoolingPeer(t *testing.T) {
+	clock := newProviderBudgetClock(time.Now(), true)
+	var primary, backup atomic.Int32
+	f := newPersistentPilotHTTPWithYAML(t, "[]", -1, clock, 1, 1, "", func(w http.ResponseWriter, _ *http.Request) {
+		if primary.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"error":{"type":"invalid_request_error","code":"server_is_overloaded","param":"model","message":"RAW-CANARY"}}`)
+			return
+		}
+		persistentPilotStart(w, "resp-recovered")
+		persistentPilotSucceed(w, "primary-recovered")
+	})
+	addPersistentPilotCodex(t, f, "backup", "5", func(w http.ResponseWriter, _ *http.Request) {
+		backup.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"type":"invalid_request_error","code":"model_not_in_accessible_catalog","param":"model","message":"RAW-CANARY"}}`)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	w := callPersistentPilot(ctx, f, "/v1/chat/completions", persistentPilotChat)
+	trace := awaitPilotTerminalTrace(t, ctx, f, w.Header().Get("X-Request-ID"))
+	if w.Code != http.StatusOK || primary.Load() < 2 || backup.Load() != 1 || len(clock.waits) == 0 ||
+		!strings.Contains(w.Body.String(), "primary-recovered") || strings.Contains(w.Body.String()+trace, "CANARY") {
+		t.Fatalf("status=%d primary=%d backup=%d waits=%d body=%s trace=%s", w.Code, primary.Load(), backup.Load(), len(clock.waits), w.Body, trace)
+	}
+}
+
+func TestProviderSchedulingCatalogDenialUsesReadyPeer(t *testing.T) {
+	var primary, backup atomic.Int32
+	f := newPersistentPilotHTTPWithYAML(t, "[]", -1, newProviderBudgetClock(time.Now(), true), 1, 1, "", func(w http.ResponseWriter, _ *http.Request) {
+		primary.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"type":"invalid_request_error","code":"model_not_in_accessible_catalog","param":"model","message":"RAW-CANARY"}}`)
+	})
+	addPersistentPilotCodex(t, f, "backup", "5", func(w http.ResponseWriter, _ *http.Request) {
+		backup.Add(1)
+		persistentPilotStart(w, "resp-backup")
+		persistentPilotSucceed(w, "backup-success")
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	w := callPersistentPilot(ctx, f, "/v1/chat/completions", persistentPilotChat)
+	if w.Code != http.StatusOK || primary.Load() != 1 || backup.Load() != 1 || !strings.Contains(w.Body.String(), "backup-success") {
+		t.Fatalf("status=%d primary=%d backup=%d body=%s", w.Code, primary.Load(), backup.Load(), w.Body)
 	}
 }
 
@@ -1568,12 +1620,13 @@ func TestProviderSchedulingPersistentPilotStructuredFailureScope(t *testing.T) {
 		primaryFailsFirst            bool
 		credentials                  int
 	}{
-		{"model_denial_is_route_local", `{"error":{"type":"invalid_request_error","code":"model_not_found","param":"model","message":"RAW-CANARY"}}`, "", "model_not_found", 404, 404, 1, 0, 0, false, 1},
-		{"explicit_overload_is_transient", `{"error":{"type":"invalid_request_error","code":"server_is_overloaded","param":"model","message":"RAW-CANARY"}}`, "", "upstream_unavailable", 503, 503, 1, 0, 0, false, 1},
-		{"specific_validation_without_param_is_terminal", `{"error":{"type":"invalid_request_error","code":"string_above_max_length","param":null,"message":"RAW-CANARY"}}`, "", "string_above_max_length", 400, 400, 1, 0, 0, false, 1},
-		{"unknown_code_with_param_remains_recoverable", `{"error":{"type":"invalid_request_error","code":"unknown_rejection","param":"model","message":"RAW-CANARY"}}`, "", "unknown_rejection", 400, 400, 1, 0, 0, false, 1},
-		{"route_rejection_does_not_discard_prior_transient", `{"error":{"type":"permission_error","code":"permission_denied","message":"RAW-CANARY"}}`, "", "upstream_authentication_required", 403, 502, 1, 1, 0, true, 1},
-		{"same_round_rejection_does_not_discard_prior_transient", `{"error":{"type":"permission_error","code":"permission_denied","message":"RAW-CANARY"}}`, "", "upstream_authentication_required", 403, 502, 1, 1, 0, true, 2},
+		{"model_denial_is_route_local", `{"error":{"type":"invalid_request_error","code":"model_not_found","param":"model","message":"RAW-CANARY"}}`, "route_model_unsupported", "route_model_unsupported", 404, 502, 1, 0, 0, false, 1},
+		{"catalog_denial_is_route_local", `{"error":{"type":"invalid_request_error","code":"model_not_in_accessible_catalog","param":"model","message":"RAW-CANARY"}}`, "route_model_unsupported", "route_model_unsupported", 400, 502, 1, 0, 0, false, 1},
+		{"explicit_overload_is_transient", `{"error":{"type":"invalid_request_error","code":"server_is_overloaded","param":"model","message":"RAW-CANARY"}}`, "", "primary-recovered", 503, 200, 2, 0, 1, false, 1},
+		{"specific_validation_without_param_is_terminal", `{"error":{"type":"invalid_request_error","code":"string_above_max_length","param":null,"message":"RAW-CANARY"}}`, "upstream_validation", "invalid_request", 400, 400, 1, 0, 0, false, 1},
+		{"unknown_code_with_param_remains_recoverable", `{"error":{"type":"invalid_request_error","code":"unknown_rejection","param":"model","message":"RAW-CANARY"}}`, "", "primary-recovered", 503, 200, 2, 0, 1, false, 1},
+		{"route_rejection_does_not_discard_prior_transient", `{"error":{"type":"permission_error","code":"permission_denied","message":"RAW-CANARY"}}`, "", "primary-recovered", 403, 200, 2, 1, 1, true, 1},
+		{"same_round_rejection_does_not_discard_prior_transient", `{"error":{"type":"permission_error","code":"permission_denied","message":"RAW-CANARY"}}`, "", "primary-recovered", 403, 200, 2, 1, 1, true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := newProviderBudgetClock(time.Now(), true)

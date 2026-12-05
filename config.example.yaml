@@ -202,7 +202,7 @@ routing:
   #   models: ["example-model"]
   #   callers: ["example-caller"]
   #   max-active-wait: "3s"   # 0s disables ordinary scheduler waits.
-  #   persistent-retry-models: ["gpt-6.2-sol"]  # Deprecated no-op. Existing files still parse. Retry count and waits ignore this list.
+  #   persistent-retry-models: ["gpt-6.2-sol"]  # Deprecated list; still parsed. Enforce-scheduled OpenAI HTTP/SSE streams wait for recoverable routes using request-retry as the sweep limit (CPA#161).
   #   persistent-retry: {}                      # Deprecated no-op. Cadence and waiter keys are accepted and do not change retries.
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).

@@ -542,7 +542,8 @@ func hasModelNotFoundErrorBody(err error) bool {
 	return forEachErrorJSONBody(err, func(body string) bool {
 		for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
 			code := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
-			if code == "model_not_found" || code == "model_not_found_error" {
+			if code == "model_not_found" || code == "model_not_found_error" ||
+				code == "model_not_in_accessible_catalog" || code == "model_not_supported" {
 				return true
 			}
 		}

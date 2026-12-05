@@ -230,7 +230,7 @@ func codexPilotFailureFacts(ctx context.Context, err statusErr, headers, eventHe
 		err.pilotCodexFailure, err.code = cliproxyauth.PilotCodexAuth, http.StatusUnauthorized
 	case code == "permission_denied", code == "insufficient_permissions", kind == "permission_error":
 		err.pilotCodexFailure, err.code = cliproxyauth.PilotCodexPermission, http.StatusForbidden
-	case code == "model_not_found", code == "model_not_supported":
+	case code == "model_not_found", code == "model_not_supported", code == "model_not_in_accessible_catalog":
 		err.pilotCodexFailure, err.code = cliproxyauth.PilotCodexModel, http.StatusNotFound
 	default:
 		err.pilotCodexFailure = cliproxyauth.PilotCodexRecoverable
@@ -290,7 +290,8 @@ func codexTerminalFailureStatus(body []byte) int {
 		errorCode == "content_policy_violation",
 		errorCode == "image_content_policy_violation":
 		return http.StatusBadRequest
-	case errorType == "not_found_error", errorCode == "not_found", errorCode == "model_not_found":
+	case errorType == "not_found_error", errorCode == "not_found", errorCode == "model_not_found",
+		errorCode == "model_not_in_accessible_catalog", errorCode == "model_not_supported":
 		return http.StatusNotFound
 	case errorType == "authentication_error", errorCode == "invalid_api_key", errorCode == "unauthorized":
 		return http.StatusUnauthorized

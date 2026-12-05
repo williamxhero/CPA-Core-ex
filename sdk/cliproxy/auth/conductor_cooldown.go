@@ -4721,7 +4721,8 @@ func isModelNotFoundIdentifier(value string) bool {
 	}
 	normalized := strings.NewReplacer("-", "_", " ", "_").Replace(candidate)
 	switch normalized {
-	case "model_not_found", "model_not_found_error", "unknown_model", "model_does_not_exist", "model_not_exist":
+	case "model_not_found", "model_not_found_error", "unknown_model", "model_does_not_exist", "model_not_exist",
+		"model_not_in_accessible_catalog", "model_not_supported":
 		return true
 	default:
 		return false

@@ -10,7 +10,7 @@ Core 负责请求路由、协议转换、接入调度与推理门禁。配合 CP
 - Core 仍按已确认的原生凭证额度保护接入或模型；仅对应额度窗口的新鲜恢复证据可解除保护。付费接入余额不再触发自动暂停或恢复。
 - 同一模型有多个接入时，可在配置的 `routing.provider-scheduling` 按模型或调用方启用统一调度。可先设 `shadow` 对照决策，再设 `enforce` 启用；默认关闭。
 - 流已交付文本或工具调用，或无法确认可以安全重放时，不再透明切换接入。
-- `routing.provider-scheduling.persistent-retry-models: [gpt-6.2-sol]` 是默认关闭的本机试点。它只在 `mode: enforce` 且请求符合调度范围时生效，覆盖通过 Codex HTTP SSE 执行的 `/v1/chat/completions` 和 `/v1/responses` 流式请求。移除该列表即可恢复原策略。请求如携带或被注入可能在上游执行的工具，失败后不会透明重放。
+- `routing.provider-scheduling` 在 `mode: enforce` 且请求落入 models/callers 范围时，对 Codex HTTP SSE 的 `/v1/chat/completions` 与 `/v1/responses` 启用可恢复等待：目录／模型拒绝只排除该路线；仍有未停止派单的合格路线时等待恢复并重试，不以单纯等待时长放弃。`persistent-retry-models` 仍可解析但不再作为开关。请求如携带或被注入可能在上游执行的工具，失败后不会透明重放。
 
 需要 Go 1.26 或更高。在仓库根目录执行：
 
@@ -22,9 +22,9 @@ go build -o cli-proxy-api.exe ./cmd/server
 
 本项目运行在本机 Windows。正式替换使用父项目的 `ops/deploy-local-cpa-core.ps1`，由脚本备份、重启、检查就绪状态，并在失败时自动回退。
 
-## gpt-6.2-sol 持续重试试点
+## 可恢复等待（enforce 调度）
 
-`routing.retry.request-retry` 控制一笔请求在瞬时失败后的追加扫描次数。`0` 不追加，正数为上限，`-1` 允许安全重放的暂时失败持续恢复。调度先试合格且可用的备用路线。同凭证再试的等待是正数 `Retry-After` 与 `routing.retry.min-retry-interval` 的较大者。没有有效 `Retry-After` 时只等最小重试间隔；该值小于等于 0 则不另加本地等待。换凭证或换接入不等这一段。调用方取消或期限仍会停止等待。其他普通选路在无限上游重试模式下也能等合格路线的已知瞬时冷却结束，不因此持续轮询配额耗尽。没有合格路线且尚未实发时返回 `503/no_available_route`。原生试点确实在等待恢复时，下游会收到 SSE 注释心跳，即使未开启通用的 `send-keepalive-before-ft`；无需等待的终止请求仍返回原 HTTP 错误。
+`routing.retry.request-retry` 控制一笔请求在瞬时失败后的追加扫描次数。`0` 不追加，正数为上限，`-1` 允许安全重放的暂时失败持续恢复。调度先试合格且可用的备用路线。同凭证再试的等待是正数 `Retry-After` 与 `routing.retry.min-retry-interval` 的较大者。没有有效 `Retry-After` 时只等最小重试间隔；该值小于等于 0 则不另加本地等待。换凭证或换接入不等这一段。调用方取消或期限仍会停止等待。全部合格路线已停止派单时立即返回明确错误，不探测已停路线；仅冷却／限流／繁忙时继续等待。没有合格路线且尚未实发时返回 `503/no_available_route`。等待恢复时下游会收到 SSE 注释心跳，即使未开启通用的 `send-keepalive-before-ft`；无需等待的终止请求仍返回原 HTTP 错误。
 
 同一路线共用恢复节奏：默认先等 1、2、4、8 秒各探测一次，再按 60 秒探测四次，此后每隔 300 秒探测一次。每档加 0–20% 正向抖动；可信 `Retry-After` 长于本地间隔时仍须等满。默认节奏下，两小时持续失败最多实发 32 次（含首发，假设单笔立即失败）；两小时不是截止时间。
 

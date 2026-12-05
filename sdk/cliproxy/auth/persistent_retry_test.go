@@ -153,8 +153,8 @@ func TestManagerPreexistingCooldownDoesNotOpenPilotWait(t *testing.T) {
 }
 
 func TestManagerPilotRecoverySlotsDoNotDelayTheRequest(t *testing.T) {
-	// Recovery-slot ramp used to queue gpt-6.2-sol until a probe timer. That
-	// wait is not part of the shared retry rule, so a new request still sends.
+	// After the recovery-slot ramp, a free slot must let an enforce-scheduled
+	// stream send immediately (CPA#161). Saturating every slot may wait.
 	m, upstream := setupForceMappingManager(t, "codex", "upstream-fixture", persistentRetryPilotModel)
 	const id = "fee222e4-6116-4cd5-9578-23265074d937"
 	cfg := &internalconfig.Config{}
@@ -187,10 +187,8 @@ func TestManagerPilotRecoverySlotsDoNotDelayTheRequest(t *testing.T) {
 		success.completePersistentProbe()
 		success.release()
 	}
-	for range 2 {
-		hold := pick()
-		defer hold.release()
-	}
+	hold := pick()
+	defer hold.release()
 	before := clock.Now()
 	s, err := m.ExecuteStream(t.Context(), providers, executor.Request{Model: persistentRetryPilotModel}, executor.Options{Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse, Metadata: map[string]any{executor.RequestPathMetadataKey: "/v1/responses"}})
 	if err != nil {
