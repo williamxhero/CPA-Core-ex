@@ -469,12 +469,13 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			var authErr *Error
 			return errors.As(err, &authErr) && authErr != nil && authErr.Code == "stream_recovery_buffer_limit"
 		}
-		recordFailure := func(err error) {
+		creditsStream := canonicalSchedulingProvider(provider) == "antigravity" && AntigravityCreditsRequested(ctx)
+		recordFailure := func(err error) error {
 			// Hold-buffer overflow is an internal recovery signal, not an upstream
 			// credential fault. Recording it would cool the healthy auth and force
 			// an immediate hop onto gated credentials.
 			if isStreamRecoveryBufferLimit(err) {
-				return
+				return err
 			}
 			entry := logEntryWithRequestID(ctx)
 			warnLogUpstreamFailure(ctx, entry, provider, resultModel, auth, time.Since(streamStart), err)
@@ -485,6 +486,23 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			result.CredentialScope = isCredentialScopedError(err)
 			applyRequestScopedActionToResult(action, okAction, &result)
 			m.recordPilotStreamResult(ctx, result, auth, ephemeralResult, err, okAction)
+			if !creditsStream || isRequestStopError(err) {
+				return err
+			}
+			if isRequestScopedStop(action, okAction) {
+				return wrapRequestStopError(err)
+			}
+			// Only the Responses handler knows whether the forwarded fragments
+			// yielded a deliverable frame. Leave that decision to its bootstrap loop.
+			if okAction && isAntigravityValidationRequiredError(err) && !IsTerminalAuthError(err) &&
+				!isTOSViolationError(err) && !isRequestTerminatedError(err) && !isStreamTruncatedError(err) {
+				budget, _ := RequestBudgetSnapshotFromContext(ctx)
+				if budget.ReplayUnsafe || streamReplayForbidden(opts) || requestMayRunHostedTools(opts.OriginalRequest) {
+					return err
+				}
+				return antigravityCreditsBootstrapContinue{error: err, authID: auth.ID}
+			}
+			return err
 		}
 		retryable := func(err error) bool {
 			activeReplay := streamReplayCoordinatorFromContext(ctx)
@@ -595,7 +613,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if RequestBudgetEnforced(ctx) {
 				err = markUpstreamExecutionAttemptFromContext(ctx, err)
 			}
-			recordFailure(err)
+			err = recordFailure(err)
 			if pilotCodex(ctx, provider) && deliveredAny {
 				requestBudgetFromContext(ctx).setRetryStop(retryStopOutputCommitted)
 			}
@@ -603,7 +621,8 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if activeReplay == nil {
 				activeReplay = replay
 			}
-			if retryable(err) {
+			_, creditsContinue := err.(antigravityCreditsBootstrapContinue)
+			if !creditsContinue && !(creditsStream && isRequestStopError(err)) && retryable(err) {
 				// The call that just failed shares the sweep gate with later
 				// replays, so the ladder cannot add another 1+n on top.
 				if g := providerRetryGateFromContext(ctx); g != nil && auth != nil {

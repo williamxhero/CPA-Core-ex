@@ -821,6 +821,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		defaultRequestRetry = 0
 	}
 
+	creditsBootstrapRetry := isAntigravityCreditsBootstrapRetry(ctx)
 	var lastErr error
 	var preferredUpstreamErr error
 	var selectionCooldownDeadline time.Time
@@ -936,7 +937,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			}
 			break
 		}
-		if !continuitySession.priorAttemptSeen && lastErr == nil && preferredUpstreamErr == nil && !upstreamAttempted && isPreAdmissionContinuityError(errStream) {
+		if !creditsBootstrapRetry && !continuitySession.priorAttemptSeen && lastErr == nil && preferredUpstreamErr == nil && !upstreamAttempted && isPreAdmissionContinuityError(errStream) {
 			outcome, errContinuity := m.runCodexContinuityGate(ctx, continuitySession, "pre_admission", normalized, retryModel, opts, attempt, false, defaultRequestRetry)
 			if errContinuity != nil {
 				return nil, errContinuity
@@ -962,6 +963,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		continuitySession.priorAttemptSeen = true
 		terminalRoundRejectedByScheduler = hasRoundEndedBySchedulerReject(errStream)
 		lastErr = keepPreferredCandidateError(lastErr, errStream)
+		// A credits bootstrap continuation buys this selection/admission round
+		// only. Credential or upstream retry policy must not reopen it.
+		if creditsBootstrapRetry {
+			break
+		}
 		if upstreamAttempted && m.isCodexAttemptFailure(errStream, roundAttempted) {
 			eligibility := authSelectionEligibilityForRequest(ctx, opts)
 			pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
@@ -1034,7 +1040,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		}
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallback(m, lastErr, normalized) {
+		// An explicit credits-stream continuation already spends one bootstrap
+		// retry on alternative routes. Do not reopen credits fallback from it.
+		if !creditsBootstrapRetry && !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallback(m, lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopError(errCredits) ||
 					isTOSViolationError(errCredits) || isAntigravityValidationRequiredError(errCredits) {
