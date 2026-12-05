@@ -1,244 +1,616 @@
 {
-  "requirements": [
-    {
-      "id": "CORE-01",
-      "title": "Composed Core version identity",
-      "priority": "P0",
-      "contract": "An ordinary build reports {source}+{ex}; the generated constant, VERSION and Hub update-versions.ps1 -Check agree.",
-      "surface": ["Core startup version banner", "VERSION", "Hub ops/update-versions.ps1 -Check"],
-      "files": ["VERSION", "cmd/server/main.go", "cmd/server/version_generated.go", "internal/buildinfo/buildinfo.go"],
-      "tests": ["./cmd/server::TestGeneratedVersionMatchesFile", "./cmd/server::TestGeneratedVersionShape"],
-      "forbid": ["(?m)^[ \\t]*Version[ \\t]*=[ \\t]*\"dev\"[ \\t]*\\r?\\n[ \\t]*Commit[ \\t]*=[ \\t]*\"none\"[ \\t]*\\r?\\n[ \\t]*BuildDate[ \\t]*=[ \\t]*\"unknown\"[ \\t]*\\r?\\n[ \\t]*DefaultConfigPath[ \\t]*=", "(?m)^[ \\t]*const[ \\t]+generatedVersion[ \\t]*=[ \\t]*\"[0-9]+\\.[0-9]+\\.[0-9]+\""],
-      "guard": {},
-      "notes": "The multiline pattern is v8.1.0 cmd/server/main.go's dev-default block, not the SDK buildinfo fallback. Hub ops/update-versions.ps1 is run separately. Historical Core full suite (#120, bf2399d5354e): go test ./... -count=1 -timeout 20m -json; Go 1.27.0 windows/amd64, CGO_ENABLED=0, offline opt-ins unset. Exit 1 in 809.047 s (14 failed top-level tests in 8 packages); 57 of the then-58 distinct Go mappings passed, CORE-05 failed, and none of those nodes skipped or were missing. Separate CORE-15 Pester and CORE-16 unittest runs are not part of this Go duration. This is not a full-suite result for the mapped candidate."
-    },
-    {
-      "id": "CORE-02",
-      "title": "Resource identity and selected-source fencing",
-      "priority": "P1",
-      "contract": "Discovery, credential bindings and execution identify the same real source. Copying a binding or replacing its authority does not authorize quota observation or model publication on the old source.",
-      "surface": ["GET /v8/management/resources", "GET /v8/management/resource-capabilities", "POST /v8/management/credential-quota/query"],
-      "files": ["internal/api/server_management_v8.go", "internal/api/handlers/management/resources.go", "internal/api/handlers/management/credential_quota.go", "internal/resourcecatalog/catalog.go", "internal/resourcecatalog/binding.go", "internal/resourcecatalog/config_binding.go", "internal/credentialassociation/proof.go"],
-      "tests": ["./internal/api::TestResourceInventoryCompleteSources", "./internal/api::TestResourceIdentityCopiedEnvelopeFencesObservation", "./internal/api::TestCredentialQuotaLateResultFencedBySourceReplacement", "./sdk/cliproxy::TestCodexSelectedCatalogRefreshThroughManagement"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Current identity boundary after 86abf841d; no paid-balance configuration generation. CORE-19 covers the selected model publication path."
-    },
-    {
-      "id": "CORE-03",
-      "title": "Current-binding inference admission",
-      "priority": "P1",
-      "contract": "Current source and whole-provider bindings govern administrative inference gates and route eligibility. Eligibility does not invent route coverage; an active external pause fences requests with no current source attribution without blocking independent current bindings.",
-      "surface": ["POST /v8/management/inference-gates/operations", "POST /v8/management/inference-gates/eligibility", "POST /v8/management/inference-gates/providers/eligibility", "POST /v1/responses", "Catalog.AdmitInference"],
-      "files": ["internal/api/server_management_v8.go", "internal/api/handlers/management/inference_gate.go", "internal/api/handlers/management/provider_inference_gate.go", "internal/api/handlers/management/resources.go", "internal/resourcecatalog/gate.go", "internal/resourcecatalog/provider_gate.go", "internal/resourcecatalog/codex_quota_gate.go"],
-      "tests": ["./internal/api::TestInferenceGateActualNativeHTTPAndSSE", "./internal/api::TestInferenceGateEligibilityNeverInventsRouteCoverage", "./internal/api::TestProviderGateEligibilityUsesWholeCurrentProvider", "./internal/api::TestProviderGateSafeAuthorityAndAdminBoundary", "./internal/resourcecatalog::TestAdmitInferenceFencesUnknownAttributionDuringExternalPause", "./internal/api::TestInferenceGateOrphanAStillAllowsIndependentBReconciliation"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Source eligibility and provider eligibility are distinct routes. The provider checks reject partial or forged groups and do not infer coverage without working routes. At the exported admission boundary, absent and stale bindings are accepted before an external pause and after its clear, rejected while it is active; an independent current binding stays admitted. This is not an end-to-end unattributed HTTP dispatch test. Native quota evidence alone does not extend the unknown-attribution fence. Member key-match and paid funding APIs removed by 86abf841d are out of scope."
-    },
-    {
-      "id": "CORE-04",
-      "title": "Selected-credential quota windows",
-      "priority": "P1",
-      "contract": "Only the selected source contributes actual observed quota windows. Missing windows are not invented; Codex resetCredits are optional evidence from the same read, not a paid balance or a reset action.",
-      "surface": ["POST /v8/management/credential-quota/query"],
-      "files": ["internal/api/handlers/management/credential_quota.go", "internal/credentialquota/query.go", "internal/credentialquota/codex_percent.go", "sdk/cliproxy/resource/quota.go"],
-      "tests": ["./internal/api::TestCredentialQuotaSelectedOAuthAndFailure", "./internal/api::TestQwenCLIHTTPRejectsPositiveRoundingOfExhaustedCache"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Paid credits removed by 86abf841d; the plan and inventory evidence is registered separately as CORE-18."
-    },
-    {
-      "id": "CORE-05",
-      "title": "Scoped quota pause and evidence-based recovery",
-      "priority": "P1",
-      "contract": "Confirmed native quota exhaustion pauses only the covered credential or model scope. A healthy route that is already eligible can proceed while Codex WHAM confirmation is pending; pinning, admission and funding constraints and the confirmation deadline still apply. Only fresh, conclusive evidence for the current binding and credential registration may publish a durable pause. Fresh positive evidence clears that quota pause without lifting independent manual or other holds.",
-      "surface": ["POST /v8/management/inference-gates/quota-auto-stop", "GET /v8/management/inference-gates/auto-stop", "inference dispatch", "POST /v8/management/credential-quota/query", "POST /v8/management/credentials/refresh", "Manager.SetCodexQuotaRejectionObserver", "Handler.CloseResourceCatalog"],
-      "files": ["internal/api/handlers/management/quota_auto_stop.go", "internal/resourcecatalog/quota_auto_stop.go", "internal/resourcecatalog/codex_quota_gate.go", "internal/resourcecatalog/plugin_quota_gate.go", "internal/resourcecatalog/auto_stop.go", "internal/api/handlers/management/codex_quota_gate.go", "internal/api/handlers/management/resources.go", "internal/runtime/executor/codex_quota_gate.go", "sdk/cliproxy/auth/inference_admission.go"],
-      "tests": ["./internal/api::TestQuotaAutoStopActualTransportSendsExhaustedCredentialOnce", "./internal/api::TestScopedCodexQuotaInferenceAndRecovery", "./internal/api::TestWholeCodexQuotaInferenceAndRecovery", "./internal/api::TestAutoStopProjectionPartialPauseIgnoresManualDisable", "./internal/api::TestScopedCodexQuotaRecoveryAfterNativeRenewal", "./internal/api::TestManagerLegacyCodexQuotaObserverKeepsUnconfirmedCooldown", "./internal/api/handlers/management::TestCloseResourceCatalogJoinsConcurrentCallers"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Quota-only lifecycle; 86abf841d removed new paid-balance pauses/observations/recovery without erasing existing holds or historical receipts. Whole/scoped HTTP fixtures cover restart persistence, freshness and window/scope boundaries, manual holds, and certified OAuth renewal. The whole-account test's nested off case installs a plugin host without an active scheduler; enforce checks funding-ineligible fallback, and both modes preserve the pinned confirmation deadline. They also check pending confirmation reuse, cancellation on close, and delayed valid publication. The active scheduler host path was code-reviewed, not run. The legacy Manager observer's false result keeps the credential reset cooldown, and concurrent close callers join the same shutdown before the catalog can be reopened. Supplemental lifecycle evidence (not a mapped public test node): TestCodexQuotaPublicationRejectsStaleRuntimeRegistration in internal/api/handlers/management/codex_quota_lifecycle_test.go calls the unexported observeCodexQuotaRejection method directly to check that stale runtime update/removal cannot publish against an unchanged catalog binding. Historical hung-WHAM failure: about 3.09 s focused and 3.12 s full against a 1 s fallback bound (3.08 s with the 73acb8796 test-source overlay). The failure was not observed in the exact inactive-host parent's scoped green/controls receipts or in the focused off and enforce runs on the mapping base d23d871c. The scoped HTTP recovery/renewal, legacy observer and management update/removal and close fixtures also passed on that base. These are focused results, not a current full-suite pass."
-    },
-    {
-      "id": "CORE-06",
-      "title": "Unified Provider scheduling",
-      "priority": "P1",
-      "contract": "Provider scheduling selects eligible routes for the requested model and caller. Shadow comparison does not dispatch or reserve capacity. Enforcement reports 503 no_available_route when a known model has no available route.",
-      "surface": ["routing.provider-scheduling", "POST /v1/chat/completions", "POST /v1/responses"],
-      "files": ["internal/config/provider_scheduling.go", "sdk/cliproxy/auth/provider_scheduling.go", "sdk/cliproxy/auth/provider_scheduling_capabilities.go", "sdk/api/handlers/handlers_routing.go", "internal/api/server_routes.go"],
-      "tests": ["./internal/api::TestProviderSchedulingShadowComparesWithoutDispatchOrReservation", "./internal/api::TestProviderSchedulingHTTPDistinguishesDisabledKnownModelFromUnknown", "./internal/api::TestProviderSchedulingHardAffinityDoesNotLoseLowerPriorityBinding"],
-      "forbid": [],
-      "guard": {},
-      "notes": ""
-    },
-    {
-      "id": "CORE-07",
-      "title": "Persistent Codex SSE recovery pilot",
-      "priority": "P1",
-      "contract": "The configured gpt-6.2-sol HTTP SSE pilot paces safe recovery within its retry budget. At waiter capacity it reports 503 local_backpressure; admitted requests are traceable by X-Request-ID.",
-      "surface": ["routing.provider-scheduling.persistent-retry-models", "POST /v1/responses", "GET /v8/management/observability/routing/:id"],
-      "files": ["internal/config/provider_scheduling.go", "internal/api/server_management_v8.go", "internal/api/handlers/management/routing_trace.go", "sdk/cliproxy/auth/conductor_stream.go", "sdk/cliproxy/auth/persistent_retry.go", "sdk/cliproxy/auth/routing_trace.go"],
-      "tests": ["./internal/api::TestProviderSchedulingPersistentPilotTwoHourCadence", "./internal/api::TestProviderSchedulingPersistentPilotBoundedWaiters", "./internal/api::TestProviderSchedulingPersistentPilotEmptyAllowlist", "./internal/api::TestProviderSchedulingPilotValidationUpstreamCode"],
-      "forbid": [],
-      "guard": {},
-      "notes": "No paid-balance pilot branch after 86abf841d. Structured rejection is terminal, not a retry opportunity (CORE-08/21). The model allowlist is configuration, not a hardcoded model restriction. Host follow-up: the existing TestProviderSchedulingPersistentPilotChatIncident/gpt-6.2-sol full-suite case returned 502 after two sends, not a successful stream after four sends. The selected cadence, capacity and diagnostic nodes passed; they do not negate that failure."
-    },
-    {
-      "id": "CORE-08",
-      "title": "Bounded recovery before output commitment",
-      "priority": "P1",
-      "contract": "Capacity failures and incomplete streams can recover within Core before delivery and within budget. Committed output, unsafe replay, or an exact structured request-validation rejection prevents transparent replay or switching routes.",
-      "surface": ["POST /v1/responses", "GET /v1/responses (WebSocket)", "inference error responses"],
-      "files": ["internal/api/buffered_conn.go", "sdk/cliproxy/auth/conductor_stream.go", "internal/runtime/executor/helps/json_retry_helpers.go", "sdk/api/handlers/openai/openai_responses_websocket.go"],
-      "tests": ["./sdk/api/handlers/openai::TestCapacityRoutingBeforeOutput", "./sdk/api/handlers/openai::TestCapacityRoutingNeverReplaysOutput", "./sdk/api/handlers/openai::TestCapacityRoutingBootstrapBudgetDoesNotReplay", "./sdk/api/handlers/openai::TestResponsesWebsocketMirrorsUpstreamMessageTooBigDisconnect", "./internal/api::TestProviderSchedulingHTTPDoesNotRepeatObservableOrUnsafeExecution", "./internal/api::TestProviderSchedulingPilotValidationUpstreamCode", "./internal/api::TestProviderSchedulingPilotValidationWithoutStructuredCode", "./sdk/cliproxy/auth::TestExecuteStream_BootstrapOverload_StopsAtPerRoundCredentialCap"],
-      "forbid": [],
-      "guard": {},
-      "notes": "The #104 comment keeps the validation matrix and the independent committed/WebSocket stream checks; no #112 work. The added Manager.ExecuteStream fixture disables cross-round upstream-error retries explicitly and checks one sweep: four distinct sends and the upstream 503 before cancellation. It passed on the exact mapping base d23d871c; the mapping adds only a comment to the fixture. The unchanged default-policy TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget historically failed to terminate within 30 s after six sends and remains unresolved. The new fixture proves neither default cross-round termination nor a default request cap. Historical full-suite Codex bootstrap bufferability, Gemini/OpenAI-compat missing-terminal recovery and empty Responses stream results are separate from this per-round check."
-    },
-    {
-      "id": "CORE-09",
-      "title": "Chat Completions and Responses compatibility",
-      "priority": "P1",
-      "contract": "The compatibility bridge carries tool results, images, delayed tool search and reasoning across Chat Completions and Responses; compatibility image routes keep their image endpoint.",
-      "surface": ["POST /v1/chat/completions", "POST /v1/responses", "OpenAI-compatible executor"],
-      "files": ["internal/translator/openai/openai/responses/init.go", "internal/translator/openai/openai/responses/openai_openai-responses_bridge.go", "internal/translator/openai/openai/responses/openai_openai-responses_request.go", "internal/runtime/executor/openai_compat_executor.go", "internal/runtime/executor/openai_compat_model_modes.go"],
-      "tests": ["./internal/translator/openai/openai/responses::TestConvertOpenAIChatCompletionsRequestToOpenAIResponsesPreservesReasoningTools", "./internal/translator/openai/openai/responses::TestChatToolSearch_NonStreamResponseRestoresSearchAndLoadedToolCalls", "./internal/runtime/executor::TestOpenAICompatExecutorToolResultContentByInputModalities", "./internal/runtime/executor::TestOpenAICompatExecutorGPTImage26ChatRequestUsesImageEndpoint", "./internal/runtime/executor::TestOpenAICompatModelModeSurvivesRetryFallback"],
-      "forbid": [],
-      "guard": {},
-      "notes": "v8.1.0 registers Responses-to-Chat through RegisterRequestEnvelope to retain context and translate errors; the exported bridge and wire-level cases are still present."
-    },
-    {
-      "id": "CORE-10",
-      "title": "Safe ChatGPT/Codex TLS fallback",
-      "priority": "P1",
-      "contract": "ChatGPT/Codex uses Chrome uTLS first and allows one standard TLS fallback after an eligible transport failure. An already received response, cancellation, or an unreplayable body must not cause fallback.",
-      "surface": ["ChatGPT/Codex outbound HTTP via NewUtlsHTTPClient"],
-      "files": ["internal/runtime/executor/helps/utls_client.go"],
-      "tests": ["./internal/runtime/executor/helps::TestNewUtlsHTTPClientChatGPTReplaySafety"],
-      "forbid": [],
-      "guard": {},
-      "notes": "#104's wording (retry with uTLS on TLS failure) conflicts with delivered history. At ae6e26763b55^ (68f2337c20ce), ChatGPT HTTPS called Chrome uTLS directly, without a second ChatGPT transport. ae6e26763b55 wraps that same primary and adds one fallback to the standard Go transport via the same proxy/direct route. bf2399d5354e retains that order; the persistent pilot additionally requires a proven pre-HTTP primary failure. Proposed #104 wording: ChatGPT/Codex HTTPS uses Chrome uTLS first and may retry once with standard TLS after an eligible transport failure, without replaying an unreplayable request. The public client test injects one synthetic transport for both attempts; it verifies exact body replay and no replay for a one-shot body, an HTTP response, or cancellation, not TLS fingerprint/order. Private wrapper cases are supplemental, not order evidence."
-    },
-    {
-      "id": "CORE-12",
-      "title": "Plugin executor continuity and dispatch accounting",
-      "priority": "P1",
-      "contract": "Plugin-owned executors remain available, missing model registrations can be repaired, and a host HTTP dispatch is counted once. Locally denied attempts do not count as upstream failures.",
-      "surface": ["Plugin executor registration", "plugin host HTTP dispatch", "usage records and routing receipts"],
-      "files": ["sdk/cliproxy/service_executors.go", "sdk/cliproxy/service_model_repair.go", "internal/pluginhost/adapters_executors.go", "internal/pluginhost/executor_route.go"],
-      "tests": ["./internal/pluginhost::TestRegisterExecutorsKeepsPluginModelsForNativeProviderWithoutOverwritingExecutor", "./internal/api::TestProviderSchedulingPluginHTTPBridgeCountsOneSend", "./internal/api::TestProviderSchedulingPluginHTTPBridgeSharesRouteCap", "./sdk/cliproxy::TestPluginModelRegistrationWritebackRecomputesLatestOnce_Issue6718"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Uses in-process plugin fixtures; does not claim a non-Windows binary DLL/loader matrix."
-    },
-    {
-      "id": "CORE-13",
-      "title": "Reasoning effort in usage records",
-      "priority": "P1",
-      "contract": "Usage records use the finalized outbound reasoning effort when present, otherwise the requested effort (including none), otherwise auto. Conflicting upstream response metadata does not change it.",
-      "surface": ["Inference request metadata", "CodexExecutor.Execute", "published usage.Record.ReasoningEffort"],
-      "files": ["sdk/api/handlers/handlers.go", "sdk/cliproxy/usage/manager.go", "internal/runtime/executor/codex_executor_execute.go", "internal/runtime/executor/helps/usage_helpers.go"],
-      "tests": ["./internal/runtime/executor::TestCodexExecutorExecuteRecordsRequestEffortNotResponseEffort"],
-      "forbid": [],
-      "guard": {},
-      "notes": "The Codex Responses fixture visibly returns medium in each case, while the published usage event reports literal auto, explicit none retained when the target field is filtered out, explicit high, or the finalized high override. A configured outbound value is not an upstream response override. Proposed #104 clarification: record auto when neither the request nor the finalized outbound payload supplies an effort; the upstream response never sets it. This is not a claim about omissions on paths that supply a concrete outbound default."
-    },
-    {
-      "id": "CORE-14",
-      "title": "Hidden preamble recovery and DeepSeek equivalence",
-      "priority": "P1",
-      "contract": "A hidden reasoning preamble does not commit the response, allowing safe retry. DeepSeek Flash model lookup prefers the exact registration and may resolve to the registered peer when the requested ID is not registered.",
-      "surface": ["POST /v1/responses", "ResolveRegisteredModel"],
-      "files": ["internal/util/responses_bootstrap.go", "internal/util/model_equivalence.go", "sdk/api/handlers/handlers_routing.go", "sdk/cliproxy/auth/conductor_stream.go"],
-      "tests": ["./sdk/api/handlers/openai::TestResponsesIncompletePreambleRetriesInsideCPA", "./sdk/api/handlers/openai::TestResponsesIncompletePreambleRetriesWithoutReplay", "./internal/util::TestResolveRegisteredModelMaps1017ToFlash", "./internal/util::TestResolveRegisteredModelMapsFlashTo1017", "./internal/util::TestResolveRegisteredModelPrefersExactDeepSeekRegistration"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Unresolved #104 conflict: the issue calls for identical routing and billing identity. The delivered lookup (eab6f173a) is peer fallback in either direction; when both IDs are registered, each can select its own provider and resolved ID. The original requested alias can also remain distinct in usage. The tests do not establish a common wire request identity, credential, billing identity, or Keeper price. Proposed #104 wording: DeepSeek Flash and Flash-1017 fall back to one another for route lookup when the requested registration is absent; exact registrations take precedence. Confirm that wording or specify the intended cross-provider billing identity separately; do not treat it as satisfied."
-    },
-    {
-      "id": "CORE-15",
-      "title": "Offline-verifiable local Windows deployment rollback",
-      "priority": "P0",
-      "contract": "Local Windows Core replacement backs up the old binary, replaces it, restarts the stack and requires readiness. A failure after replacement restores the verified old binary and restarts the old stack.",
-      "surface": ["Hub ops/deploy-local-cpa-core.ps1", "GET /management.html (Core readiness)"],
-      "files": ["hub:ops/deploy-local-cpa-core.ps1", "hub:ops/tests/DeployLocalCpaCore.Tests.ps1", "cmd/server/main.go", "internal/api/server_routes.go", "internal/api/server_management.go", "sdk/cliproxy/service_lifecycle.go", "internal/registry/catalog_sources.go"],
-      "tests": ["hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:restores the old binary and restarts in order when replacement readiness fails"],
-      "forbid": ["(?im)^[ \\t]*if[ \\t]*\\(\\$replaced\\)[ \\t]*\\{[ \\t]*\\r?\\n(?:[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n)*[ \\t]*\\$rollbackHash[ \\t]*=[ \\t]*\\(Get-FileHash[ \\t]+-LiteralPath[ \\t]+\\$liveBinary\\b"],
-      "guard": {},
-      "notes": "Hub owns backup, sequencing, readiness and rollback. L1 checks only hub:ops/deploy-local-cpa-core.ps1 for the known missing-restore form: the replaced branch hashes the live binary immediately, allowing only blank or comment lines before the hash. In the core15-red mutation of the script at Hub c2fb20eba3134722f5ecf5a4e961c4dfb2887760, removing the backup-to-live copy leaves the replacement hash in place and trips the mapped Pester case at the restored-hash assertion. Run ops/tests/run-tests.ps1 -Path ops/tests/DeployLocalCpaCore.Tests.ps1 in Hub for offline execution proof of backup and restored hashes and restart/readiness order; the mutation is not a historical revert. Separately, Core serves /management.html only when enabled and the asset is available. The Core catalog startup policy is not guarded by this rollback rule; neither check proves live readiness."
-    },
-    {
-      "id": "CORE-16",
-      "title": "TypeSafe PR and issue triage",
-      "priority": "P2",
-      "contract": "The TypeSafe triage entrypoint passes repository rules to Jev and labels PRs and issues from the result; without an API key it exits without GitHub actions.",
-      "surface": [".github/workflows/typesafe-triage.yml", "typesafe_triage.py pr", "typesafe_triage.py issue-batch"],
-      "files": [".github/workflows/typesafe-triage.yml", ".github/scripts/typesafe_triage.py", ".github/triage_rules.json"],
-      "tests": [".github/scripts/test_typesafe_triage.py::unittest:TypeSafeTriageTests.test_pr_and_issue_triage_use_rules_and_apply_labels", ".github/scripts/test_typesafe_triage.py::unittest:TypeSafeTriageTests.test_without_api_key_exits_before_network_or_github"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Run python.exe -I -B .github/scripts/test_typesafe_triage.py -v. The offline CLI test stubs Jev and gh at the system boundaries; it does not execute the hosted workflow or verify secret provisioning."
-    },
-    {
-      "id": "CORE-17",
-      "title": "Gemini stream methods and Claude tool errors",
-      "priority": "P2",
-      "contract": "Gemini streaming dispatch uses a route with the matching protocol method, and Claude tool_result error semantics survive conversion to Gemini.",
-      "surface": ["Gemini streamGenerateContent", "Claude tool_result translation"],
-      "files": ["sdk/cliproxy/auth/provider_scheduling_capabilities.go", "internal/runtime/executor/helps/json_retry_helpers.go", "internal/translator/gemini/claude/gemini_claude_request.go", "internal/util/claude_tool_result.go"],
-      "tests": ["./internal/api::TestProviderSchedulingGeminiStreamUsesCompatibleUpstream", "./internal/translator/gemini/claude::TestConvertClaudeRequestToGemini_PreservesToolResultErrors"],
-      "forbid": [],
-      "guard": {},
-      "notes": "v8.1.0 also handles document media in tool results; error semantics are still tested at the conversion boundary."
-    },
-    {
-      "id": "CORE-18",
-      "title": "Codex selected plan and window inventory evidence",
-      "priority": "P0",
-      "contract": "A successful WHAM read may publish an explicit recognized plan for the selected Codex account and certify complete window inventory only with sufficient upstream shape evidence. Omission or ambiguity never invents a window or authorizes pruning.",
-      "surface": ["POST /v8/management/credential-quota/query", "planType", "windowInventoryComplete"],
-      "files": ["internal/api/handlers/management/credential_quota.go", "internal/credentialquota/query.go", "internal/credentialquota/codex_inventory.go", "sdk/cliproxy/resource/quota.go"],
-      "tests": ["./internal/api::TestCodexSelectedWindowInventoryEvidence", "./internal/api::TestCredentialQuotaSelectedOAuthAndFailure"],
-      "forbid": ["(?m)^[ \\t]*ResetCredits[ \\t]+\\*QuotaResetCredits[ \\t]+`json:\"resetCredits,omitempty\"`[ \\t]*\\r?\\n[ \\t]*Complete[ \\t]+bool[ \\t]+`json:\"complete\"`", "(?m)^[ \\t]*obs\\.Complete[ \\t]*=[ \\t]*true[ \\t]*\\r?\\n[ \\t]*\\}[ \\t]*\\r?\\n[ \\t]*obs\\.StandardOnlyNoCredits[ \\t]*=[ \\t]*codexStandardOnlyNoCredits\\(data,[ \\t]*single\\)"],
-      "guard": {},
-      "notes": "The pre-4af479d64 response layout and success-path adjacency are taken from sdk/cliproxy/resource/quota.go and internal/credentialquota/query.go at 4af479d64^; neither pattern keys on the retired paid-balance fields."
-    },
-    {
-      "id": "CORE-19",
-      "title": "Selected Codex credential model refresh",
-      "priority": "P1",
-      "contract": "refreshModels uses the current selected Codex account, applies plan and local model policy, and publishes only for the current binding and registration generation. Unknown plan or failed refresh does not replace the last valid list.",
-      "surface": ["POST /v8/management/credential-quota/query (refreshModels)", "GET /v0/management/auth-files/models", "modelQueryStatus and catalog_source"],
-      "files": ["internal/api/handlers/management/credential_quota.go", "internal/credentialquota/codex_models.go", "sdk/cliproxy/service_codex_catalog.go", "internal/resourcecatalog/config_binding.go"],
-      "tests": ["./sdk/cliproxy::TestCodexSelectedCatalogRefreshThroughManagement"],
-      "forbid": [],
-      "guard": {},
-      "notes": "The existing integration test covers success, stale binding, failure, invalid payload and plan-policy cases without provider traffic."
-    },
-    {
-      "id": "CORE-20",
-      "title": "Legacy Codex upload preserves quota source",
-      "priority": "P1",
-      "contract": "A successful legacy Codex auth upload, including token rotation or removal of a legacy model exclusion, leaves the selected credential's quota source available after reconciliation.",
-      "surface": ["POST /v0/management/auth-files", "v8 credential quota source binding"],
-      "files": ["internal/api/server_management.go", "internal/api/handlers/management/auth_files_crud.go", "internal/resourcecatalog/owned_auth.go"],
-      "tests": ["./internal/api/handlers/management::TestUploadAuthFile_CodexPreservesReadyQuotaSource"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Legacy compatibility only; no change to deprecated endpoint behavior."
-    },
-    {
-      "id": "CORE-21",
-      "title": "Safe pilot upstream validation diagnostics",
-      "priority": "P1",
-      "contract": "Only exact allowlisted structured upstream validation codes from the pilot become upstream_code in its routing trace and error event. Clients receive safe fixed explanations, not the upstream code or raw upstream message.",
-      "surface": ["POST /v1/chat/completions", "POST /v1/responses", "GET /v8/management/observability/routing/:id", "routing error events"],
-      "files": ["internal/runtime/executor/codex_executor_terminal.go", "sdk/cliproxy/auth/conductor_stream.go", "sdk/cliproxy/auth/routing_trace.go", "sdk/cliproxy/auth/error_events.go"],
-      "tests": ["./internal/api::TestProviderSchedulingPilotValidationUpstreamCode", "./internal/api::TestProviderSchedulingPilotValidationWithoutStructuredCode"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Both HTTP and SSE validation cases from the #104 comment are mapped."
-    }
-  ]
+    "requirements":  [
+                         {
+                             "id":  "CORE-01",
+                             "title":  "Composed Core version identity",
+                             "priority":  "P0",
+                             "contract":  "An ordinary build reports {source}+{ex}; the generated constant, VERSION and Hub update-versions.ps1 -Check agree.",
+                             "surface":  [
+                                             "Core startup version banner",
+                                             "VERSION",
+                                             "Hub ops/update-versions.ps1 -Check"
+                                         ],
+                             "files":  [
+                                           "VERSION",
+                                           "cmd/server/main.go",
+                                           "cmd/server/version_generated.go",
+                                           "internal/buildinfo/buildinfo.go"
+                                       ],
+                             "tests":  [
+                                           "./cmd/server::TestGeneratedVersionMatchesFile",
+                                           "./cmd/server::TestGeneratedVersionShape"
+                                       ],
+                             "forbid":  [
+                                            "(?m)^[ \\t]*Version[ \\t]*=[ \\t]*\"dev\"[ \\t]*\\r?\\n[ \\t]*Commit[ \\t]*=[ \\t]*\"none\"[ \\t]*\\r?\\n[ \\t]*BuildDate[ \\t]*=[ \\t]*\"unknown\"[ \\t]*\\r?\\n[ \\t]*DefaultConfigPath[ \\t]*=",
+                                            "(?m)^[ \\t]*const[ \\t]+generatedVersion[ \\t]*=[ \\t]*\"[0-9]+\\.[0-9]+\\.[0-9]+\""
+                                        ],
+                             "guard":  {
+                                           "verified":  "2026-12-05",
+                                           "command":  "upstream-washout origin/main on protected files ; ./cmd/server::TestGeneratedVersionMatchesFile \u0026\u0026 ./cmd/server::TestGeneratedVersionShape",
+                                           "result":  "washout -\u003e red; restore worktree discarded",
+                                           "proof_method":  "upstream-washout",
+                                           "upstream_ref":  "origin/main",
+                                           "reason":  "no separable introduce commit; proved via upstream-washout against origin/main"
+                                       },
+                             "notes":  "The multiline pattern is v8.1.0 cmd/server/main.go\u0027s dev-default block, not the SDK buildinfo fallback. Hub ops/update-versions.ps1 is run separately. Historical Core full suite (#120, bf2399d5354e): go test ./... -count=1 -timeout 20m -json; Go 1.27.0 windows/amd64, CGO_ENABLED=0, offline opt-ins unset. Exit 1 in 809.047 s (14 failed top-level tests in 8 packages); 57 of the then-58 distinct Go mappings passed, CORE-05 failed, and none of those nodes skipped or were missing. Separate CORE-15 Pester and CORE-16 unittest runs are not part of this Go duration. This is not a full-suite result for the mapped candidate."
+                         },
+                         {
+                             "id":  "CORE-02",
+                             "title":  "Resource identity and selected-source fencing",
+                             "priority":  "P1",
+                             "contract":  "Discovery, credential bindings and execution identify the same real source. Copying a binding or replacing its authority does not authorize quota observation or model publication on the old source.",
+                             "surface":  [
+                                             "GET /v8/management/resources",
+                                             "GET /v8/management/resource-capabilities",
+                                             "POST /v8/management/credential-quota/query"
+                                         ],
+                             "files":  [
+                                           "internal/api/server_management_v8.go",
+                                           "internal/api/handlers/management/resources.go",
+                                           "internal/api/handlers/management/credential_quota.go",
+                                           "internal/resourcecatalog/catalog.go",
+                                           "internal/resourcecatalog/binding.go",
+                                           "internal/resourcecatalog/config_binding.go",
+                                           "internal/credentialassociation/proof.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestResourceInventoryCompleteSources",
+                                           "./internal/api::TestResourceIdentityCopiedEnvelopeFencesObservation",
+                                           "./internal/api::TestCredentialQuotaLateResultFencedBySourceReplacement",
+                                           "./sdk/cliproxy::TestCodexSelectedCatalogRefreshThroughManagement"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Current identity boundary after 86abf841d; no paid-balance configuration generation. CORE-19 covers the selected model publication path."
+                         },
+                         {
+                             "id":  "CORE-03",
+                             "title":  "Current-binding inference admission",
+                             "priority":  "P1",
+                             "contract":  "Current source and whole-provider bindings govern administrative inference gates and route eligibility. Eligibility does not invent route coverage; an active external pause fences requests with no current source attribution without blocking independent current bindings.",
+                             "surface":  [
+                                             "POST /v8/management/inference-gates/operations",
+                                             "POST /v8/management/inference-gates/eligibility",
+                                             "POST /v8/management/inference-gates/providers/eligibility",
+                                             "POST /v1/responses",
+                                             "Catalog.AdmitInference"
+                                         ],
+                             "files":  [
+                                           "internal/api/server_management_v8.go",
+                                           "internal/api/handlers/management/inference_gate.go",
+                                           "internal/api/handlers/management/provider_inference_gate.go",
+                                           "internal/api/handlers/management/resources.go",
+                                           "internal/resourcecatalog/gate.go",
+                                           "internal/resourcecatalog/provider_gate.go",
+                                           "internal/resourcecatalog/codex_quota_gate.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestInferenceGateActualNativeHTTPAndSSE",
+                                           "./internal/api::TestInferenceGateEligibilityNeverInventsRouteCoverage",
+                                           "./internal/api::TestProviderGateEligibilityUsesWholeCurrentProvider",
+                                           "./internal/api::TestProviderGateSafeAuthorityAndAdminBoundary",
+                                           "./internal/resourcecatalog::TestAdmitInferenceFencesUnknownAttributionDuringExternalPause",
+                                           "./internal/api::TestInferenceGateOrphanAStillAllowsIndependentBReconciliation"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Source eligibility and provider eligibility are distinct routes. The provider checks reject partial or forged groups and do not infer coverage without working routes. At the exported admission boundary, absent and stale bindings are accepted before an external pause and after its clear, rejected while it is active; an independent current binding stays admitted. This is not an end-to-end unattributed HTTP dispatch test. Native quota evidence alone does not extend the unknown-attribution fence. Member key-match and paid funding APIs removed by 86abf841d are out of scope."
+                         },
+                         {
+                             "id":  "CORE-04",
+                             "title":  "Selected-credential quota windows",
+                             "priority":  "P1",
+                             "contract":  "Only the selected source contributes actual observed quota windows. Missing windows are not invented; Codex resetCredits are optional evidence from the same read, not a paid balance or a reset action.",
+                             "surface":  [
+                                             "POST /v8/management/credential-quota/query"
+                                         ],
+                             "files":  [
+                                           "internal/api/handlers/management/credential_quota.go",
+                                           "internal/credentialquota/query.go",
+                                           "internal/credentialquota/codex_percent.go",
+                                           "sdk/cliproxy/resource/quota.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestCredentialQuotaSelectedOAuthAndFailure",
+                                           "./internal/api::TestQwenCLIHTTPRejectsPositiveRoundingOfExhaustedCache"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Paid credits removed by 86abf841d; the plan and inventory evidence is registered separately as CORE-18."
+                         },
+                         {
+                             "id":  "CORE-05",
+                             "title":  "Scoped quota pause and evidence-based recovery",
+                             "priority":  "P1",
+                             "contract":  "Confirmed native quota exhaustion pauses only the covered credential or model scope. A healthy route that is already eligible can proceed while Codex WHAM confirmation is pending; pinning, admission and funding constraints and the confirmation deadline still apply. Only fresh, conclusive evidence for the current binding and credential registration may publish a durable pause. Fresh positive evidence clears that quota pause without lifting independent manual or other holds.",
+                             "surface":  [
+                                             "POST /v8/management/inference-gates/quota-auto-stop",
+                                             "GET /v8/management/inference-gates/auto-stop",
+                                             "inference dispatch",
+                                             "POST /v8/management/credential-quota/query",
+                                             "POST /v8/management/credentials/refresh",
+                                             "Manager.SetCodexQuotaRejectionObserver",
+                                             "Handler.CloseResourceCatalog"
+                                         ],
+                             "files":  [
+                                           "internal/api/handlers/management/quota_auto_stop.go",
+                                           "internal/resourcecatalog/quota_auto_stop.go",
+                                           "internal/resourcecatalog/codex_quota_gate.go",
+                                           "internal/resourcecatalog/plugin_quota_gate.go",
+                                           "internal/resourcecatalog/auto_stop.go",
+                                           "internal/api/handlers/management/codex_quota_gate.go",
+                                           "internal/api/handlers/management/resources.go",
+                                           "internal/runtime/executor/codex_quota_gate.go",
+                                           "sdk/cliproxy/auth/inference_admission.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestQuotaAutoStopActualTransportSendsExhaustedCredentialOnce",
+                                           "./internal/api::TestScopedCodexQuotaInferenceAndRecovery",
+                                           "./internal/api::TestWholeCodexQuotaInferenceAndRecovery",
+                                           "./internal/api::TestAutoStopProjectionPartialPauseIgnoresManualDisable",
+                                           "./internal/api::TestScopedCodexQuotaRecoveryAfterNativeRenewal",
+                                           "./internal/api::TestManagerLegacyCodexQuotaObserverKeepsUnconfirmedCooldown",
+                                           "./internal/api/handlers/management::TestCloseResourceCatalogJoinsConcurrentCallers"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Quota-only lifecycle; 86abf841d removed new paid-balance pauses/observations/recovery without erasing existing holds or historical receipts. Whole/scoped HTTP fixtures cover restart persistence, freshness and window/scope boundaries, manual holds, and certified OAuth renewal. The whole-account test\u0027s nested off case installs a plugin host without an active scheduler; enforce checks funding-ineligible fallback, and both modes preserve the pinned confirmation deadline. They also check pending confirmation reuse, cancellation on close, and delayed valid publication. The active scheduler host path was code-reviewed, not run. The legacy Manager observer\u0027s false result keeps the credential reset cooldown, and concurrent close callers join the same shutdown before the catalog can be reopened. Supplemental lifecycle evidence (not a mapped public test node): TestCodexQuotaPublicationRejectsStaleRuntimeRegistration in internal/api/handlers/management/codex_quota_lifecycle_test.go calls the unexported observeCodexQuotaRejection method directly to check that stale runtime update/removal cannot publish against an unchanged catalog binding. Historical hung-WHAM failure: about 3.09 s focused and 3.12 s full against a 1 s fallback bound (3.08 s with the 73acb8796 test-source overlay). The failure was not observed in the exact inactive-host parent\u0027s scoped green/controls receipts or in the focused off and enforce runs on the mapping base d23d871c. The scoped HTTP recovery/renewal, legacy observer and management update/removal and close fixtures also passed on that base. These are focused results, not a current full-suite pass."
+                         },
+                         {
+                             "id":  "CORE-06",
+                             "title":  "Unified Provider scheduling",
+                             "priority":  "P1",
+                             "contract":  "Provider scheduling selects eligible routes for the requested model and caller. Shadow comparison does not dispatch or reserve capacity. Enforcement reports 503 no_available_route when a known model has no available route.",
+                             "surface":  [
+                                             "routing.provider-scheduling",
+                                             "POST /v1/chat/completions",
+                                             "POST /v1/responses"
+                                         ],
+                             "files":  [
+                                           "internal/config/provider_scheduling.go",
+                                           "sdk/cliproxy/auth/provider_scheduling.go",
+                                           "sdk/cliproxy/auth/provider_scheduling_capabilities.go",
+                                           "sdk/api/handlers/handlers_routing.go",
+                                           "internal/api/server_routes.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestProviderSchedulingShadowComparesWithoutDispatchOrReservation",
+                                           "./internal/api::TestProviderSchedulingHTTPDistinguishesDisabledKnownModelFromUnknown",
+                                           "./internal/api::TestProviderSchedulingHardAffinityDoesNotLoseLowerPriorityBinding"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  ""
+                         },
+                         {
+                             "id":  "CORE-07",
+                             "title":  "Persistent Codex SSE recovery pilot",
+                             "priority":  "P1",
+                             "contract":  "The configured gpt-6.2-sol HTTP SSE pilot paces safe recovery within its retry budget. At waiter capacity it reports 503 local_backpressure; admitted requests are traceable by X-Request-ID.",
+                             "surface":  [
+                                             "routing.provider-scheduling.persistent-retry-models",
+                                             "POST /v1/responses",
+                                             "GET /v8/management/observability/routing/:id"
+                                         ],
+                             "files":  [
+                                           "internal/config/provider_scheduling.go",
+                                           "internal/api/server_management_v8.go",
+                                           "internal/api/handlers/management/routing_trace.go",
+                                           "sdk/cliproxy/auth/conductor_stream.go",
+                                           "sdk/cliproxy/auth/persistent_retry.go",
+                                           "sdk/cliproxy/auth/routing_trace.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestProviderSchedulingPersistentPilotTwoHourCadence",
+                                           "./internal/api::TestProviderSchedulingPersistentPilotBoundedWaiters",
+                                           "./internal/api::TestProviderSchedulingPersistentPilotEmptyAllowlist",
+                                           "./internal/api::TestProviderSchedulingPilotValidationUpstreamCode"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "No paid-balance pilot branch after 86abf841d. Structured rejection is terminal, not a retry opportunity (CORE-08/21). The model allowlist is configuration, not a hardcoded model restriction. Host follow-up: the existing TestProviderSchedulingPersistentPilotChatIncident/gpt-6.2-sol full-suite case returned 502 after two sends, not a successful stream after four sends. The selected cadence, capacity and diagnostic nodes passed; they do not negate that failure."
+                         },
+                         {
+                             "id":  "CORE-08",
+                             "title":  "Bounded recovery before output commitment",
+                             "priority":  "P1",
+                             "contract":  "Capacity failures and incomplete streams can recover within Core before delivery and within budget. Committed output, unsafe replay, or an exact structured request-validation rejection prevents transparent replay or switching routes.",
+                             "surface":  [
+                                             "POST /v1/responses",
+                                             "GET /v1/responses (WebSocket)",
+                                             "inference error responses"
+                                         ],
+                             "files":  [
+                                           "internal/api/buffered_conn.go",
+                                           "sdk/cliproxy/auth/conductor_stream.go",
+                                           "internal/runtime/executor/helps/json_retry_helpers.go",
+                                           "sdk/api/handlers/openai/openai_responses_websocket.go"
+                                       ],
+                             "tests":  [
+                                           "./sdk/api/handlers/openai::TestCapacityRoutingBeforeOutput",
+                                           "./sdk/api/handlers/openai::TestCapacityRoutingNeverReplaysOutput",
+                                           "./sdk/api/handlers/openai::TestCapacityRoutingBootstrapBudgetDoesNotReplay",
+                                           "./sdk/api/handlers/openai::TestResponsesWebsocketMirrorsUpstreamMessageTooBigDisconnect",
+                                           "./internal/api::TestProviderSchedulingHTTPDoesNotRepeatObservableOrUnsafeExecution",
+                                           "./internal/api::TestProviderSchedulingPilotValidationUpstreamCode",
+                                           "./internal/api::TestProviderSchedulingPilotValidationWithoutStructuredCode",
+                                           "./sdk/cliproxy/auth::TestExecuteStream_BootstrapOverload_StopsAtPerRoundCredentialCap"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "The #104 comment keeps the validation matrix and the independent committed/WebSocket stream checks; no #112 work. The added Manager.ExecuteStream fixture disables cross-round upstream-error retries explicitly and checks one sweep: four distinct sends and the upstream 503 before cancellation. It passed on the exact mapping base d23d871c; the mapping adds only a comment to the fixture. The unchanged default-policy TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget historically failed to terminate within 30 s after six sends and remains unresolved. The new fixture proves neither default cross-round termination nor a default request cap. Historical full-suite Codex bootstrap bufferability, Gemini/OpenAI-compat missing-terminal recovery and empty Responses stream results are separate from this per-round check."
+                         },
+                         {
+                             "id":  "CORE-09",
+                             "title":  "Chat Completions and Responses compatibility",
+                             "priority":  "P1",
+                             "contract":  "The compatibility bridge carries tool results, images, delayed tool search and reasoning across Chat Completions and Responses; compatibility image routes keep their image endpoint.",
+                             "surface":  [
+                                             "POST /v1/chat/completions",
+                                             "POST /v1/responses",
+                                             "OpenAI-compatible executor"
+                                         ],
+                             "files":  [
+                                           "internal/translator/openai/openai/responses/init.go",
+                                           "internal/translator/openai/openai/responses/openai_openai-responses_bridge.go",
+                                           "internal/translator/openai/openai/responses/openai_openai-responses_request.go",
+                                           "internal/runtime/executor/openai_compat_executor.go",
+                                           "internal/runtime/executor/openai_compat_model_modes.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/translator/openai/openai/responses::TestConvertOpenAIChatCompletionsRequestToOpenAIResponsesPreservesReasoningTools",
+                                           "./internal/translator/openai/openai/responses::TestChatToolSearch_NonStreamResponseRestoresSearchAndLoadedToolCalls",
+                                           "./internal/runtime/executor::TestOpenAICompatExecutorToolResultContentByInputModalities",
+                                           "./internal/runtime/executor::TestOpenAICompatExecutorGPTImage26ChatRequestUsesImageEndpoint",
+                                           "./internal/runtime/executor::TestOpenAICompatModelModeSurvivesRetryFallback"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "v8.1.0 registers Responses-to-Chat through RegisterRequestEnvelope to retain context and translate errors; the exported bridge and wire-level cases are still present."
+                         },
+                         {
+                             "id":  "CORE-10",
+                             "title":  "Safe ChatGPT/Codex TLS fallback",
+                             "priority":  "P1",
+                             "contract":  "ChatGPT/Codex uses Chrome uTLS first and allows one standard TLS fallback after an eligible transport failure. An already received response, cancellation, or an unreplayable body must not cause fallback.",
+                             "surface":  [
+                                             "ChatGPT/Codex outbound HTTP via NewUtlsHTTPClient"
+                                         ],
+                             "files":  [
+                                           "internal/runtime/executor/helps/utls_client.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/runtime/executor/helps::TestNewUtlsHTTPClientChatGPTReplaySafety"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "#104\u0027s wording (retry with uTLS on TLS failure) conflicts with delivered history. At ae6e26763b55^ (68f2337c20ce), ChatGPT HTTPS called Chrome uTLS directly, without a second ChatGPT transport. ae6e26763b55 wraps that same primary and adds one fallback to the standard Go transport via the same proxy/direct route. bf2399d5354e retains that order; the persistent pilot additionally requires a proven pre-HTTP primary failure. Proposed #104 wording: ChatGPT/Codex HTTPS uses Chrome uTLS first and may retry once with standard TLS after an eligible transport failure, without replaying an unreplayable request. The public client test injects one synthetic transport for both attempts; it verifies exact body replay and no replay for a one-shot body, an HTTP response, or cancellation, not TLS fingerprint/order. Private wrapper cases are supplemental, not order evidence."
+                         },
+                         {
+                             "id":  "CORE-12",
+                             "title":  "Plugin executor continuity and dispatch accounting",
+                             "priority":  "P1",
+                             "contract":  "Plugin-owned executors remain available, missing model registrations can be repaired, and a host HTTP dispatch is counted once. Locally denied attempts do not count as upstream failures.",
+                             "surface":  [
+                                             "Plugin executor registration",
+                                             "plugin host HTTP dispatch",
+                                             "usage records and routing receipts"
+                                         ],
+                             "files":  [
+                                           "sdk/cliproxy/service_executors.go",
+                                           "sdk/cliproxy/service_model_repair.go",
+                                           "internal/pluginhost/adapters_executors.go",
+                                           "internal/pluginhost/executor_route.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/pluginhost::TestRegisterExecutorsKeepsPluginModelsForNativeProviderWithoutOverwritingExecutor",
+                                           "./internal/api::TestProviderSchedulingPluginHTTPBridgeCountsOneSend",
+                                           "./internal/api::TestProviderSchedulingPluginHTTPBridgeSharesRouteCap",
+                                           "./sdk/cliproxy::TestPluginModelRegistrationWritebackRecomputesLatestOnce_Issue6718"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Uses in-process plugin fixtures; does not claim a non-Windows binary DLL/loader matrix."
+                         },
+                         {
+                             "id":  "CORE-13",
+                             "title":  "Reasoning effort in usage records",
+                             "priority":  "P1",
+                             "contract":  "Usage records use the finalized outbound reasoning effort when present, otherwise the requested effort (including none), otherwise auto. Conflicting upstream response metadata does not change it.",
+                             "surface":  [
+                                             "Inference request metadata",
+                                             "CodexExecutor.Execute",
+                                             "published usage.Record.ReasoningEffort"
+                                         ],
+                             "files":  [
+                                           "sdk/api/handlers/handlers.go",
+                                           "sdk/cliproxy/usage/manager.go",
+                                           "internal/runtime/executor/codex_executor_execute.go",
+                                           "internal/runtime/executor/helps/usage_helpers.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/runtime/executor::TestCodexExecutorExecuteRecordsRequestEffortNotResponseEffort"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "The Codex Responses fixture visibly returns medium in each case, while the published usage event reports literal auto, explicit none retained when the target field is filtered out, explicit high, or the finalized high override. A configured outbound value is not an upstream response override. Proposed #104 clarification: record auto when neither the request nor the finalized outbound payload supplies an effort; the upstream response never sets it. This is not a claim about omissions on paths that supply a concrete outbound default."
+                         },
+                         {
+                             "id":  "CORE-14",
+                             "title":  "Hidden preamble recovery and DeepSeek equivalence",
+                             "priority":  "P1",
+                             "contract":  "A hidden reasoning preamble does not commit the response, allowing safe retry. DeepSeek Flash model lookup prefers the exact registration and may resolve to the registered peer when the requested ID is not registered.",
+                             "surface":  [
+                                             "POST /v1/responses",
+                                             "ResolveRegisteredModel"
+                                         ],
+                             "files":  [
+                                           "internal/util/responses_bootstrap.go",
+                                           "internal/util/model_equivalence.go",
+                                           "sdk/api/handlers/handlers_routing.go",
+                                           "sdk/cliproxy/auth/conductor_stream.go"
+                                       ],
+                             "tests":  [
+                                           "./sdk/api/handlers/openai::TestResponsesIncompletePreambleRetriesInsideCPA",
+                                           "./sdk/api/handlers/openai::TestResponsesIncompletePreambleRetriesWithoutReplay",
+                                           "./internal/util::TestResolveRegisteredModelMaps1017ToFlash",
+                                           "./internal/util::TestResolveRegisteredModelMapsFlashTo1017",
+                                           "./internal/util::TestResolveRegisteredModelPrefersExactDeepSeekRegistration"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Unresolved #104 conflict: the issue calls for identical routing and billing identity. The delivered lookup (eab6f173a) is peer fallback in either direction; when both IDs are registered, each can select its own provider and resolved ID. The original requested alias can also remain distinct in usage. The tests do not establish a common wire request identity, credential, billing identity, or Keeper price. Proposed #104 wording: DeepSeek Flash and Flash-1017 fall back to one another for route lookup when the requested registration is absent; exact registrations take precedence. Confirm that wording or specify the intended cross-provider billing identity separately; do not treat it as satisfied."
+                         },
+                         {
+                             "id":  "CORE-15",
+                             "title":  "Offline-verifiable local Windows deployment rollback",
+                             "priority":  "P0",
+                             "contract":  "Local Windows Core replacement backs up the old binary, replaces it, restarts the stack and requires readiness. A failure after replacement restores the verified old binary and restarts the old stack.",
+                             "surface":  [
+                                             "Hub ops/deploy-local-cpa-core.ps1",
+                                             "GET /management.html (Core readiness)"
+                                         ],
+                             "files":  [
+                                           "hub:ops/deploy-local-cpa-core.ps1",
+                                           "hub:ops/tests/DeployLocalCpaCore.Tests.ps1",
+                                           "cmd/server/main.go",
+                                           "internal/api/server_routes.go",
+                                           "internal/api/server_management.go",
+                                           "sdk/cliproxy/service_lifecycle.go",
+                                           "internal/registry/catalog_sources.go"
+                                       ],
+                             "tests":  [
+                                           "hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:restores the old binary and restarts in order when replacement readiness fails"
+                                       ],
+                             "forbid":  [
+                                            "(?im)^[ \\t]*if[ \\t]*\\(\\$replaced\\)[ \\t]*\\{[ \\t]*\\r?\\n(?:[ \\t]*(?:#[^\\r\\n]*)?\\r?\\n)*[ \\t]*\\$rollbackHash[ \\t]*=[ \\t]*\\(Get-FileHash[ \\t]+-LiteralPath[ \\t]+\\$liveBinary\\b"
+                                        ],
+                             "guard":  {
+                                           "verified":  "2026-12-05",
+                                           "command":  "targeted-mutation on protected files ; hub:ops/tests/DeployLocalCpaCore.Tests.ps1::pester:restores the old binary and restarts in order when replacement readiness fails",
+                                           "result":  "mutation -\u003e red; restore worktree discarded",
+                                           "proof_method":  "targeted-mutation",
+                                           "upstream_ref":  "origin/main",
+                                           "reason":  "history not separable / washout insufficient; proved via targeted-mutation on protected files"
+                                       },
+                             "notes":  "Hub owns backup, sequencing, readiness and rollback. L1 checks only hub:ops/deploy-local-cpa-core.ps1 for the known missing-restore form: the replaced branch hashes the live binary immediately, allowing only blank or comment lines before the hash. In the core15-red mutation of the script at Hub c2fb20eba3134722f5ecf5a4e961c4dfb2887760, removing the backup-to-live copy leaves the replacement hash in place and trips the mapped Pester case at the restored-hash assertion. Run ops/tests/run-tests.ps1 -Path ops/tests/DeployLocalCpaCore.Tests.ps1 in Hub for offline execution proof of backup and restored hashes and restart/readiness order; the mutation is not a historical revert. Separately, Core serves /management.html only when enabled and the asset is available. The Core catalog startup policy is not guarded by this rollback rule; neither check proves live readiness."
+                         },
+                         {
+                             "id":  "CORE-16",
+                             "title":  "TypeSafe PR and issue triage",
+                             "priority":  "P2",
+                             "contract":  "The TypeSafe triage entrypoint passes repository rules to Jev and labels PRs and issues from the result; without an API key it exits without GitHub actions.",
+                             "surface":  [
+                                             ".github/workflows/typesafe-triage.yml",
+                                             "typesafe_triage.py pr",
+                                             "typesafe_triage.py issue-batch"
+                                         ],
+                             "files":  [
+                                           ".github/workflows/typesafe-triage.yml",
+                                           ".github/scripts/typesafe_triage.py",
+                                           ".github/triage_rules.json"
+                                       ],
+                             "tests":  [
+                                           ".github/scripts/test_typesafe_triage.py::unittest:TypeSafeTriageTests.test_pr_and_issue_triage_use_rules_and_apply_labels",
+                                           ".github/scripts/test_typesafe_triage.py::unittest:TypeSafeTriageTests.test_without_api_key_exits_before_network_or_github"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Run python.exe -I -B .github/scripts/test_typesafe_triage.py -v. The offline CLI test stubs Jev and gh at the system boundaries; it does not execute the hosted workflow or verify secret provisioning."
+                         },
+                         {
+                             "id":  "CORE-17",
+                             "title":  "Gemini stream methods and Claude tool errors",
+                             "priority":  "P2",
+                             "contract":  "Gemini streaming dispatch uses a route with the matching protocol method, and Claude tool_result error semantics survive conversion to Gemini.",
+                             "surface":  [
+                                             "Gemini streamGenerateContent",
+                                             "Claude tool_result translation"
+                                         ],
+                             "files":  [
+                                           "sdk/cliproxy/auth/provider_scheduling_capabilities.go",
+                                           "internal/runtime/executor/helps/json_retry_helpers.go",
+                                           "internal/translator/gemini/claude/gemini_claude_request.go",
+                                           "internal/util/claude_tool_result.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestProviderSchedulingGeminiStreamUsesCompatibleUpstream",
+                                           "./internal/translator/gemini/claude::TestConvertClaudeRequestToGemini_PreservesToolResultErrors"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "v8.1.0 also handles document media in tool results; error semantics are still tested at the conversion boundary."
+                         },
+                         {
+                             "id":  "CORE-18",
+                             "title":  "Codex selected plan and window inventory evidence",
+                             "priority":  "P0",
+                             "contract":  "A successful WHAM read may publish an explicit recognized plan for the selected Codex account and certify complete window inventory only with sufficient upstream shape evidence. Omission or ambiguity never invents a window or authorizes pruning.",
+                             "surface":  [
+                                             "POST /v8/management/credential-quota/query",
+                                             "planType",
+                                             "windowInventoryComplete"
+                                         ],
+                             "files":  [
+                                           "internal/api/handlers/management/credential_quota.go",
+                                           "internal/credentialquota/query.go",
+                                           "internal/credentialquota/codex_inventory.go",
+                                           "sdk/cliproxy/resource/quota.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestCodexSelectedWindowInventoryEvidence",
+                                           "./internal/api::TestCredentialQuotaSelectedOAuthAndFailure"
+                                       ],
+                             "forbid":  [
+                                            "(?m)^[ \\t]*ResetCredits[ \\t]+\\*QuotaResetCredits[ \\t]+`json:\"resetCredits,omitempty\"`[ \\t]*\\r?\\n[ \\t]*Complete[ \\t]+bool[ \\t]+`json:\"complete\"`",
+                                            "(?m)^[ \\t]*obs\\.Complete[ \\t]*=[ \\t]*true[ \\t]*\\r?\\n[ \\t]*\\}[ \\t]*\\r?\\n[ \\t]*obs\\.StandardOnlyNoCredits[ \\t]*=[ \\t]*codexStandardOnlyNoCredits\\(data,[ \\t]*single\\)"
+                                        ],
+                             "guard":  {
+                                           "verified":  "2026-12-05",
+                                           "command":  "upstream-washout origin/main on protected files ; ./internal/api::TestCodexSelectedWindowInventoryEvidence \u0026\u0026 ./internal/api::TestCredentialQuotaSelectedOAuthAndFailure",
+                                           "result":  "washout -\u003e red; restore worktree discarded",
+                                           "proof_method":  "upstream-washout",
+                                           "upstream_ref":  "origin/main",
+                                           "reason":  "no separable introduce commit; proved via upstream-washout against origin/main"
+                                       },
+                             "notes":  "The pre-4af479d64 response layout and success-path adjacency are taken from sdk/cliproxy/resource/quota.go and internal/credentialquota/query.go at 4af479d64^; neither pattern keys on the retired paid-balance fields."
+                         },
+                         {
+                             "id":  "CORE-19",
+                             "title":  "Selected Codex credential model refresh",
+                             "priority":  "P1",
+                             "contract":  "refreshModels uses the current selected Codex account, applies plan and local model policy, and publishes only for the current binding and registration generation. Unknown plan or failed refresh does not replace the last valid list.",
+                             "surface":  [
+                                             "POST /v8/management/credential-quota/query (refreshModels)",
+                                             "GET /v0/management/auth-files/models",
+                                             "modelQueryStatus and catalog_source"
+                                         ],
+                             "files":  [
+                                           "internal/api/handlers/management/credential_quota.go",
+                                           "internal/credentialquota/codex_models.go",
+                                           "sdk/cliproxy/service_codex_catalog.go",
+                                           "internal/resourcecatalog/config_binding.go"
+                                       ],
+                             "tests":  [
+                                           "./sdk/cliproxy::TestCodexSelectedCatalogRefreshThroughManagement"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "The existing integration test covers success, stale binding, failure, invalid payload and plan-policy cases without provider traffic."
+                         },
+                         {
+                             "id":  "CORE-20",
+                             "title":  "Legacy Codex upload preserves quota source",
+                             "priority":  "P1",
+                             "contract":  "A successful legacy Codex auth upload, including token rotation or removal of a legacy model exclusion, leaves the selected credential\u0027s quota source available after reconciliation.",
+                             "surface":  [
+                                             "POST /v0/management/auth-files",
+                                             "v8 credential quota source binding"
+                                         ],
+                             "files":  [
+                                           "internal/api/server_management.go",
+                                           "internal/api/handlers/management/auth_files_crud.go",
+                                           "internal/resourcecatalog/owned_auth.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api/handlers/management::TestUploadAuthFile_CodexPreservesReadyQuotaSource"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Legacy compatibility only; no change to deprecated endpoint behavior."
+                         },
+                         {
+                             "id":  "CORE-21",
+                             "title":  "Safe pilot upstream validation diagnostics",
+                             "priority":  "P1",
+                             "contract":  "Only exact allowlisted structured upstream validation codes from the pilot become upstream_code in its routing trace and error event. Clients receive safe fixed explanations, not the upstream code or raw upstream message.",
+                             "surface":  [
+                                             "POST /v1/chat/completions",
+                                             "POST /v1/responses",
+                                             "GET /v8/management/observability/routing/:id",
+                                             "routing error events"
+                                         ],
+                             "files":  [
+                                           "internal/runtime/executor/codex_executor_terminal.go",
+                                           "sdk/cliproxy/auth/conductor_stream.go",
+                                           "sdk/cliproxy/auth/routing_trace.go",
+                                           "sdk/cliproxy/auth/error_events.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/api::TestProviderSchedulingPilotValidationUpstreamCode",
+                                           "./internal/api::TestProviderSchedulingPilotValidationWithoutStructuredCode"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Both HTTP and SSE validation cases from the #104 comment are mapped."
+                         }
+                     ]
 }
