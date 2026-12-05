@@ -757,6 +757,37 @@ func TestPluginTokenStorageRejectsEmptyPayload(t *testing.T) {
 	}
 }
 
+type recordingIdentityWriter struct {
+	calls int
+}
+
+func (r *recordingIdentityWriter) BindAuths(string, []byte, []*coreauth.Auth) error { return nil }
+
+func (r *recordingIdentityWriter) SaveAuthFile(path string, data []byte) ([]byte, error) {
+	r.calls++
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), data...), nil
+}
+
+func TestPluginTokenStorageKeepsIdentityWriterWhenHostBinderNil(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	writer := &recordingIdentityWriter{}
+	storage := &pluginTokenStorage{
+		provider:       "plugin-provider",
+		rawJSON:        []byte(`{"api_key":"oc_sk_1"}`),
+		identityWriter: writer,
+		identityHost:   New(), // binder intentionally unset
+	}
+	if errSave := storage.SaveTokenToFile(path); errSave != nil {
+		t.Fatalf("SaveTokenToFile() error = %v", errSave)
+	}
+	if writer.calls != 1 {
+		t.Fatalf("SaveAuthFile calls = %d, want 1 (identityWriter must not be cleared)", writer.calls)
+	}
+}
+
 func TestRefreshAuth_MergesAttributesAndPreservesPath_Issue6119(t *testing.T) {
 	filePath := filepath.Join(t.TempDir(), "plugin.json")
 	host := newHostWithRecords(capabilityRecord{

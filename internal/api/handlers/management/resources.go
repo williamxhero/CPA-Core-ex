@@ -61,6 +61,9 @@ func (h *Handler) initializeResourceCatalog() {
 	if store, ok := h.authManager.Storage().(*sdkAuth.FileTokenStore); ok {
 		store.SetSourceIdentityBinder(catalog)
 	}
+	if h.pluginHost != nil {
+		h.pluginHost.SetSourceIdentityBinder(catalog)
+	}
 	// Opening an opted-in catalog can enroll markers in the source. Bind only
 	// that writer receipt after migration, without replacing runtime settings.
 	if data, errRead := os.ReadFile(h.configFilePath); errRead == nil {

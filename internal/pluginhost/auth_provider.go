@@ -1276,7 +1276,9 @@ func (s *pluginTokenStorage) SaveTokenToFile(path string) error {
 		s.identityHost.mu.Lock()
 		binder := s.identityHost.identityBinder
 		s.identityHost.mu.Unlock()
-		writer, _ = binder.(coreauth.SourceIdentityWriter)
+		if hostWriter, okWriter := binder.(coreauth.SourceIdentityWriter); okWriter {
+			writer = hostWriter
+		}
 	}
 	if writer != nil {
 		enrolled, errSave := writer.SaveAuthFile(path, payload)

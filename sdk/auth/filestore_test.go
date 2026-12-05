@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -860,6 +861,89 @@ func TestFileTokenStoreMetadataSaveUsesSourceIdentityWriter(t *testing.T) {
 		t.Fatalf("read saved auth file: %v", errRead)
 	}
 	expected := []byte(`{"type":"antigravity","access_token":"new-token","disabled":false}`)
+	if !jsonEqual(persisted, expected) {
+		t.Fatalf("saved auth file = %s, want JSON equal to %s", persisted, expected)
+	}
+}
+
+type recordingPluginTokenStorage struct {
+	meta             map[string]any
+	saveTokenCalls   int
+	rawJSONCalls     int
+	forbidTokenSave  bool
+}
+
+func (s *recordingPluginTokenStorage) SetMetadata(meta map[string]any) {
+	s.meta = meta
+}
+
+func (s *recordingPluginTokenStorage) RawJSON() []byte {
+	s.rawJSONCalls++
+	raw, err := json.Marshal(s.meta)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func (s *recordingPluginTokenStorage) SaveTokenToFile(path string) error {
+	s.saveTokenCalls++
+	if s.forbidTokenSave {
+		return fmt.Errorf("SaveTokenToFile must not run when catalog writer is present")
+	}
+	return os.WriteFile(path, s.RawJSON(), 0o600)
+}
+
+func TestFileTokenStorePluginStorageSaveUsesSourceIdentityWriter(t *testing.T) {
+	baseDir := t.TempDir()
+	fileName := "plugin-owned.json"
+	path := filepath.Join(baseDir, fileName)
+	existing := []byte(`{"type":"opencode-go","api_key":"oc_sk_old","disabled":false,"resource_id":"res-1"}`)
+	if errWrite := os.WriteFile(path, existing, 0o600); errWrite != nil {
+		t.Fatalf("write existing auth file: %v", errWrite)
+	}
+
+	writer := &recordingSourceIdentityWriter{}
+	storage := &recordingPluginTokenStorage{
+		meta: map[string]any{
+			"type":        "opencode-go",
+			"api_key":     "oc_sk_old",
+			"resource_id": "res-1",
+		},
+		forbidTokenSave: true,
+	}
+	store := NewFileTokenStore()
+	store.SetBaseDir(baseDir)
+	store.SetSourceIdentityBinder(writer)
+	auth := &cliproxyauth.Auth{
+		ID:             fileName,
+		FileName:       fileName,
+		SourcePluginID: "cpa-credential-opencode",
+		Storage:        storage,
+		Metadata: map[string]any{
+			"type":        "opencode-go",
+			"api_key":     "oc_sk_new",
+			"resource_id": "res-1",
+		},
+	}
+
+	if _, errSave := store.Save(context.Background(), auth); errSave != nil {
+		t.Fatalf("Save() error = %v", errSave)
+	}
+	if writer.saveAuthFileCalls != 1 {
+		t.Fatalf("SaveAuthFile calls = %d, want 1", writer.saveAuthFileCalls)
+	}
+	if storage.saveTokenCalls != 0 {
+		t.Fatalf("SaveTokenToFile calls = %d, want 0", storage.saveTokenCalls)
+	}
+	if storage.rawJSONCalls < 1 {
+		t.Fatalf("RawJSON calls = %d, want at least 1", storage.rawJSONCalls)
+	}
+	persisted, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatalf("read saved auth file: %v", errRead)
+	}
+	expected := []byte(`{"type":"opencode-go","api_key":"oc_sk_new","disabled":false,"resource_id":"res-1"}`)
 	if !jsonEqual(persisted, expected) {
 		t.Fatalf("saved auth file = %s, want JSON equal to %s", persisted, expected)
 	}

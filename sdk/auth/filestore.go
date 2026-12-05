@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io/fs"
@@ -170,8 +171,34 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (sav
 			if setter, ok := auth.Storage.(metadataSetter); ok {
 				setter.SetMetadata(auth.Metadata)
 			}
-			if err = auth.Storage.SaveTokenToFile(path); err != nil {
-				return "", err
+			// Plugin TokenStorage often falls back to atomic rename when its own
+			// host binder is missing after watcher re-registration. Prefer the
+			// store-level catalog writer so FileSeal stays continuous.
+			s.dirLock.RLock()
+			binder := s.identityBinder
+			s.dirLock.RUnlock()
+			ownedSaved := false
+			if writer, okWriter := binder.(cliproxyauth.SourceIdentityWriter); okWriter {
+				if rawer, okRaw := auth.Storage.(interface{ RawJSON() []byte }); okRaw {
+					if payload := rawer.RawJSON(); len(bytes.TrimSpace(payload)) > 0 {
+						enrolled, errWrite := writer.SaveAuthFile(path, payload)
+						if errWrite != nil {
+							return "", fmt.Errorf("auth filestore: owned write failed: %w", errWrite)
+						}
+						if setter, okSetter := auth.Storage.(metadataSetter); okSetter {
+							var meta map[string]any
+							if json.Unmarshal(enrolled, &meta) == nil {
+								setter.SetMetadata(meta)
+							}
+						}
+						ownedSaved = true
+					}
+				}
+			}
+			if !ownedSaved {
+				if err = auth.Storage.SaveTokenToFile(path); err != nil {
+					return "", err
+				}
 			}
 		case auth.Metadata != nil:
 			auth.Metadata["disabled"] = auth.Disabled
