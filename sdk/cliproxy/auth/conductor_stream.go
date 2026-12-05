@@ -517,7 +517,12 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				return false
 			}
 			if okAction {
-				// Pre-output continue rules must rotate via stream recovery.
+				// Antigravity credits VALIDATION_REQUIRED rotation is owned by the
+				// Responses handler bootstrap loop (or stays terminal when fenced).
+				if creditsStream && isAntigravityValidationRequiredError(err) {
+					return false
+				}
+				// Other pre-output continue rules rotate via stream recovery.
 				return true
 			}
 			if RequestBudgetEnforced(ctx) {
@@ -755,7 +760,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if holdUntilComplete {
 				discardPending()
 			} else if len(pending) > 0 {
-				if shouldDeferUnbufferedBootstrapFlush(activeReplay, m) || !deliveredAny {
+				if shouldDeferUnbufferedBootstrapFlush(activeReplay, m) || (!deliveredAny && !creditsContinue && !IsRequestScopedContinueError(err)) {
 					// Uncommitted bootstrap frames must not leak after a terminal
 					// pre-output failure; bootstrap retries / continue rules own recovery.
 					discardPending()
@@ -770,7 +775,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if okAction && !isRequestTerminatedError(err) && !isRequestStopError(err) && !isTOSViolationError(err) {
 				if isRequestScopedStop(action, okAction) {
 					err = wrapRequestStopError(err)
-				} else {
+				} else if !(creditsStream && isAntigravityValidationRequiredError(err) && !creditsContinue) {
+					// Fenced Antigravity credits validation stays terminal unless
+					// recordFailure already marked a handler-owned continuation.
 					err = wrapRequestScopedContinueError(err)
 				}
 			}
