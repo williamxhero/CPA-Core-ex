@@ -26,3 +26,46 @@ func warnIgnoredUpstreamErrorRetryLimit(node *yaml.Node) {
 		log.Warn("upstream-error-retry-limit is ignored; request-retry is the only outer sweep limit")
 	})
 }
+
+// migrateDeprecatedRetryKeys rewrites removed retry knobs before v8 flattening.
+// max-retry-interval fills min-retry-interval only when the new key is absent.
+// transient-error-cooldown-seconds is reported and left unused.
+func migrateDeprecatedRetryKeys(root *yaml.Node) {
+	if root == nil {
+		return
+	}
+	if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+		root = root.Content[0]
+	}
+	if root == nil || root.Kind != yaml.MappingNode {
+		return
+	}
+	warnIgnoredTransientErrorCooldown(root)
+	adoptDeprecatedMaxRetryInterval(root)
+}
+
+func warnIgnoredTransientErrorCooldown(root *yaml.Node) {
+	if yamlPath(root, "routing.cooldown.transient-error-cooldown-seconds") == nil && yamlPath(root, "transient-error-cooldown-seconds") == nil {
+		return
+	}
+	log.Warn("transient-error-cooldown-seconds is ignored; same-credential waits use max(Retry-After, min-retry-interval)")
+}
+
+func adoptDeprecatedMaxRetryInterval(root *yaml.Node) {
+	oldNested := yamlPath(root, "routing.retry.max-retry-interval")
+	oldFlat := yamlPath(root, "max-retry-interval")
+	if oldNested == nil && oldFlat == nil {
+		return
+	}
+	log.Warn("max-retry-interval is deprecated; use min-retry-interval")
+	if yamlPath(root, "routing.retry.min-retry-interval") == nil && yamlPath(root, "min-retry-interval") == nil {
+		switch {
+		case oldNested != nil:
+			setYAMLPath(root, "routing.retry.min-retry-interval", deepCopyNode(oldNested))
+		default:
+			setYAMLPath(root, "min-retry-interval", deepCopyNode(oldFlat))
+		}
+	}
+	deleteYAMLPath(root, "routing.retry.max-retry-interval")
+	deleteYAMLPath(root, "max-retry-interval")
+}

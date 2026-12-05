@@ -1554,14 +1554,14 @@ func TestReloadConfigTriggersCallbackForMaxRetryCredentialsChange(t *testing.T) 
 		CredentialInFlight:  config.DefaultCredentialInFlightConfig(),
 		MaxRetryCredentials: 0,
 		RequestRetry:        1,
-		MaxRetryInterval:    5,
+		MinRetryInterval:    5,
 	}
 	newCfg := &config.Config{
 		AuthDir:             authDir,
 		CredentialInFlight:  config.DefaultCredentialInFlightConfig(),
 		MaxRetryCredentials: 2,
 		RequestRetry:        1,
-		MaxRetryInterval:    5,
+		MinRetryInterval:    5,
 	}
 	data, errMarshal := yaml.Marshal(newCfg)
 	if errMarshal != nil {

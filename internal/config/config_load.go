@@ -199,7 +199,6 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	cfg.RedisUsageQueueRetentionSeconds = 60
 	cfg.DisableCooling = false
 	cfg.SaveCooldownStatus = false
-	cfg.TransientErrorCooldownSeconds = 0
 	cfg.RequestRetry = -1
 	cfg.ProviderTransientRetries = DefaultProviderTransientRetries
 	cfg.DisableImageGeneration = DisableImageGenerationOff

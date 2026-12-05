@@ -114,10 +114,6 @@ type Config struct {
 	// SaveCooldownStatus persists runtime cooldown status next to auth files when true.
 	SaveCooldownStatus bool `yaml:"save-cooldown-status" json:"save-cooldown-status"`
 
-	// TransientErrorCooldownSeconds controls cooldowns for transient upstream errors (408/500/502/503/504/520-526).
-	// 0 keeps the legacy default cooldown. Negative values disable these cooldowns.
-	TransientErrorCooldownSeconds int `yaml:"transient-error-cooldown-seconds" json:"transient-error-cooldown-seconds"`
-
 	// AuthAutoRefreshWorkers overrides the size of the core auth auto-refresh and manual refresh-all worker pool.
 	// When <= 0, the default worker count is used.
 	AuthAutoRefreshWorkers int `yaml:"auth-auto-refresh-workers" json:"auth-auto-refresh-workers"`
@@ -130,11 +126,11 @@ type Config struct {
 	// try in each credential retry round.
 	// Set to 0 or a negative value to keep trying all available credentials (legacy behavior).
 	MaxRetryCredentials int `yaml:"max-retry-credentials" json:"max-retry-credentials"`
-	// MaxRetryInterval defines the maximum positive cooldown wait, in seconds,
-	// allowed before starting another credential retry round. A non-positive value
-	// forbids positive cooldown waits; it does not disable same-round credential
-	// failover or immediate additional rounds allowed by RequestRetry.
-	MaxRetryInterval int `yaml:"max-retry-interval" json:"max-retry-interval"`
+	// MinRetryInterval is the minimum same-credential retry wait, in seconds.
+	// The wait is the larger of this value and a positive Retry-After.
+	// A non-positive value adds no local wait; a positive Retry-After is still
+	// honored. A missing key may be filled from the deprecated max-retry-interval.
+	MinRetryInterval int `yaml:"min-retry-interval" json:"min-retry-interval"`
 	// ProviderTransientRetries is how many times one request may retry a
 	// transient failure on the same provider. 0 switches provider immediately.
 	// The legal range is 0 through MaxProviderTransientRetries. A missing key

@@ -18,17 +18,14 @@ import (
 // The gate only counts, locks, and decides the wait. It does not know whether
 // the call was streaming, scheduled, or a token count.
 //
-// Same-credential wait: a positive Retry-After wins. Otherwise the wait is the
-// effective transient cooldown from recoverableFailureRetryAfter — configured
-// transient-error-cooldown-seconds, the default minute when that setting is
-// unset, or zero when cooling is disabled. A positive
-// Retry-After that exceeds max-retry-interval (or any positive Retry-After
-// when the ceiling is non-positive) is not waited; the provider is exhausted
-// for the rest of the sweep. Selecting a different credential of the same
-// provider does not wait.
+// Same-credential wait is max(positive Retry-After, min-retry-interval).
+// A missing or invalid Retry-After counts as zero. A non-positive minimum
+// adds no local wait, and a longer Retry-After is still waited in full.
+// The gate does not exhaust the provider because Retry-After exceeds a local
+// cap. Selecting a different credential or provider does not wait.
 type providerRetryGate struct {
 	n                int
-	maxRetryInterval time.Duration
+	minRetryInterval time.Duration
 	calls            map[string]int
 	// traceCalls counts every upstream call in the sweep. It does not drive the
 	// 1+n cap; calls remains the transient-only budget.
@@ -57,18 +54,21 @@ type providerRetryGateKey struct{}
 
 type frozenProviderRetries struct {
 	n                int
-	maxRetryInterval time.Duration
+	minRetryInterval time.Duration
 }
 
 type frozenProviderRetriesKey struct{}
 
-func newProviderRetryGate(n int, maxRetryInterval time.Duration) *providerRetryGate {
+func newProviderRetryGate(n int, minRetryInterval time.Duration) *providerRetryGate {
 	if n < 0 {
 		n = 0
 	}
+	if minRetryInterval < 0 {
+		minRetryInterval = 0
+	}
 	return &providerRetryGate{
 		n:                n,
-		maxRetryInterval: maxRetryInterval,
+		minRetryInterval: minRetryInterval,
 		calls:            make(map[string]int),
 		traceCalls:       make(map[string]int),
 		lastAuth:         make(map[string]string),
@@ -77,8 +77,8 @@ func newProviderRetryGate(n int, maxRetryInterval time.Duration) *providerRetryG
 	}
 }
 
-// withFrozenProviderRetries captures n and the retry ceiling once. Later
-// config reloads do not change an in-flight request.
+// withFrozenProviderRetries captures n and the same-credential minimum once.
+// Later config reloads do not change an in-flight request.
 func (m *Manager) withFrozenProviderRetries(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -87,12 +87,12 @@ func (m *Manager) withFrozenProviderRetries(ctx context.Context) context.Context
 		return ctx
 	}
 	n := 0
-	var maxWait time.Duration
+	var minWait time.Duration
 	if m != nil {
 		n = m.ProviderTransientRetries()
-		_, _, maxWait = m.retrySettings()
+		minWait = m.minRetryIntervalSetting()
 	}
-	return context.WithValue(ctx, frozenProviderRetriesKey{}, frozenProviderRetries{n: n, maxRetryInterval: maxWait})
+	return context.WithValue(ctx, frozenProviderRetriesKey{}, frozenProviderRetries{n: n, minRetryInterval: minWait})
 }
 
 func withProviderRetryGate(ctx context.Context, gate *providerRetryGate) context.Context {
@@ -130,10 +130,6 @@ func (g *providerRetryGate) suppressStay() {
 // calls on the provider. It is not retry_limit, which stops further sweeps.
 const providerSwitchRetriesExhausted = "provider_retries_exhausted"
 
-// providerSwitchRetryAfterExceeded means the provider's Retry-After is past
-// max-retry-interval, so this sweep will not wait on that credential.
-const providerSwitchRetryAfterExceeded = "provider_retry_after_exceeded"
-
 func (g *providerRetryGate) bindSweep(sweep int) {
 	if g == nil || g.sweep > 0 {
 		return
@@ -147,7 +143,7 @@ func (g *providerRetryGate) bindSweep(sweep int) {
 func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate {
 	ctx = m.withFrozenProviderRetries(ctx)
 	frozen, _ := ctx.Value(frozenProviderRetriesKey{}).(frozenProviderRetries)
-	gate := newProviderRetryGate(frozen.n, frozen.maxRetryInterval)
+	gate := newProviderRetryGate(frozen.n, frozen.minRetryInterval)
 	gate.requestCtx = ctx
 	return gate
 }
@@ -307,21 +303,26 @@ func (g *providerRetryGate) lastFailedAuth() string {
 }
 
 // SameCredentialWait is the delay before calling the credential that just
-// failed. exhaust means Retry-After is past the ceiling: do not wait.
-func (g *providerRetryGate) SameCredentialWait(cooldown time.Duration) (wait time.Duration, exhaust bool) {
-	if !g.staying() {
-		return 0, false
+// failed. Retry-After is a remaining duration: delay-seconds, or a future
+// HTTP-date already converted to remaining seconds. Absent or invalid hints
+// contribute zero. The result is the larger of that hint and the configured
+// minimum, and it is never turned into provider exhaustion.
+func (g *providerRetryGate) SameCredentialWait() time.Duration {
+	if g == nil || !g.staying() {
+		return 0
 	}
+	retryAfter := time.Duration(0)
 	if hint := g.retryAfter[g.lock]; hint > 0 {
-		if g.maxRetryInterval <= 0 || hint > g.maxRetryInterval {
-			return 0, true
-		}
-		return hint, false
+		retryAfter = hint
 	}
-	if cooldown < 0 {
-		return 0, false
+	floor := g.minRetryInterval
+	if floor < 0 {
+		floor = 0
 	}
-	return cooldown, false
+	if retryAfter > floor {
+		return retryAfter
+	}
+	return floor
 }
 
 func (g *providerRetryGate) markRearmed(authID string) {
@@ -359,44 +360,15 @@ func providerTransientConsumesRetry(err error) bool {
 	return clienterror.IsTransientFailure(statusCodeFromError(err), err)
 }
 
-func (m *Manager) transientRetryCooldown(auth *Auth) time.Duration {
-	disable := false
-	if m != nil {
-		disable = m.cooldownDisabledForAuth(auth)
-	}
-	now := time.Now()
-	if m != nil {
-		now = m.getContinuityClock().Now()
-	}
-	deadline := recoverableFailureRetryAfter(now, disable)
-	if deadline.IsZero() || !deadline.After(now) {
-		return 0
-	}
-	return deadline.Sub(now)
-}
-
 // rearmSameProviderCredential waits out a same-credential retry and makes that
 // credential selectable again. again reports that the sweep loop should pick
-// once more; a too-long Retry-After exhausts the provider and still continues
-// so another provider can be selected.
+// once more.
 func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *providerRetryGate, tried map[string]struct{}, model string) (bool, error) {
 	if m == nil || !gate.wantsRearm() {
 		return false, nil
 	}
 	authID := gate.lastFailedAuth()
-	var auth *Auth
-	if authID != "" {
-		m.mu.RLock()
-		auth = m.auths[authID]
-		m.mu.RUnlock()
-	}
-	wait, exhaust := gate.SameCredentialWait(m.transientRetryCooldown(auth))
-	if exhaust {
-		gate.switchReason = providerSwitchRetryAfterExceeded
-		gate.exhaust(gate.lock)
-		recordProviderRetryGate(ctx, gate)
-		return true, nil
-	}
+	wait := gate.SameCredentialWait()
 	if wait > 0 {
 		// The same signal the scheduler uses, so a long cooldown still emits
 		// downstream keep-alives for every provider.

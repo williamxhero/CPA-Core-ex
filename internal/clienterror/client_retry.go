@@ -40,8 +40,8 @@ const (
 const HiddenClientRetryMinimum = 2
 
 // HiddenClientRetryExtra is how many further rounds CPA keeps after the
-// configured request-retry budget, including rounds that max-retry-interval
-// would otherwise hand back to the client.
+// configured request-retry budget, including rounds that the round-wait
+// ceiling would otherwise hand back to the client.
 const HiddenClientRetryExtra = 30
 
 // HiddenClientRetryGap is the pause between those extra rounds.

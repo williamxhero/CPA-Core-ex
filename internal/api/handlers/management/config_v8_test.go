@@ -635,7 +635,7 @@ server: {port: 8317}
 routing:
   retry:
     request-retry: 3
-    max-retry-interval: 30
+    min-retry-interval: 30
 plugins:
   configs:
     sample:
@@ -702,14 +702,14 @@ plugins:
 	// Simulate a new sibling written on the server after the first deletion.
 	// The next request must use the latest file, not a stale runtime projection.
 	data, _ := read()
-	data = []byte(strings.Replace(string(data), "max-retry-interval: 30", "max-retry-interval: 30\n        max-retry-credentials: 7 # Keep new sibling", 1))
+	data = []byte(strings.Replace(string(data), "min-retry-interval: 30", "min-retry-interval: 30\n        max-retry-credentials: 7 # Keep new sibling", 1))
 	if err = os.WriteFile(file, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	request(http.MethodDelete, "routing/retry/max-retry-interval", http.StatusOK, "")
+	request(http.MethodDelete, "routing/retry/min-retry-interval", http.StatusOK, "")
 	checkReload()
 	data, root := read()
-	for _, path := range []string{"routing/retry/request-retry", "routing/retry/max-retry-interval", "observability", "server/host"} {
+	for _, path := range []string{"routing/retry/request-retry", "routing/retry/min-retry-interval", "observability", "server/host"} {
 		if configV8Node(root, strings.Split(path, "/")) != nil {
 			t.Fatalf("absent field was materialized: %s", path)
 		}
@@ -724,7 +724,7 @@ plugins:
 	retry.Content = append(retry.Content,
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "max-retry-credentials"},
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "7"})
-	deleteConfigV8Path(expected, []string{"routing", "retry", "max-retry-interval"})
+	deleteConfigV8Path(expected, []string{"routing", "retry", "min-retry-interval"})
 	var expectedValue, actualValue any
 	if err = expected.Decode(&expectedValue); err != nil {
 		t.Fatal(err)

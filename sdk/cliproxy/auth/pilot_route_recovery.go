@@ -122,9 +122,6 @@ func (r *routeReservation) notePersistentFailure(ctx context.Context, err error)
 	base, tier := state.cadence.Delay(state.step)
 	state.tier = tier
 	wait, source := pilotJitter(base, state.cadence.JitterPercent), "local_backoff"
-	if cfg.TransientErrorCooldownSeconds > 0 {
-		state.tier = "transient"
-	}
 	if hint := trustedRetryAfterHint(err); hint != nil && *hint > 0 {
 		wait, source = *hint, "retry_after"
 	}
@@ -212,13 +209,7 @@ func (r *routeReservation) finishPersistentRecovery(u *providerSchedulingUse) pi
 
 // Keep the advertised cadence aligned with the actual local retry timer.
 func effectivePilotRetryCadence(cfg *internalconfig.Config) internalconfig.PersistentRetryCadence {
-	cadence := cfg.Routing.ProviderScheduling.PersistentRetry.Cadence()
-	if seconds := cfg.TransientErrorCooldownSeconds; seconds > 0 {
-		interval := (time.Duration(seconds) * time.Second).String()
-		cadence.ProbeBackoff = [4]string{interval, interval, interval, interval}
-		cadence.MinuteBackoff, cadence.LongBackoff, cadence.JitterPercent = interval, interval, 0
-	}
-	return cadence
+	return cfg.Routing.ProviderScheduling.PersistentRetry.Cadence()
 }
 
 func pilotJitter(base time.Duration, percent int) time.Duration {

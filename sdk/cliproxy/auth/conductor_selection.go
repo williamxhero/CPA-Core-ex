@@ -1895,15 +1895,24 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if !m.HomeEnabled() && transientUpstream && !hiddenRetry && sweepLimit >= 0 && attempt >= sweepLimit {
 		return 0, false
 	}
-	// Unlimited request-retry keeps recovering transient failures. Honor
-	// Retry-After, or a bounded gap when the provider omitted one, so the
-	// loop cannot spin. A finite limit still obeys max-retry-interval below.
+	// Unlimited request-retry keeps recovering transient failures. The wait is
+	// the larger of Retry-After and min-retry-interval. With neither, a safety
+	// gap keeps the loop from spinning. A finite limit still obeys the round
+	// wait ceiling below.
 	if transientUpstream && !credentialSelection && sweepLimit < 0 {
-		if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
-			return *retryAfter, true
+		retryAfter := time.Duration(0)
+		if hint := retryAfterFromError(err); hint != nil && *hint > 0 {
+			retryAfter = *hint
 		}
-		if seconds := m.runtimeConfigSnapshot().TransientErrorCooldownSeconds; seconds > 0 {
-			return time.Duration(seconds) * time.Second, true
+		floor := time.Duration(0)
+		if m != nil {
+			floor = m.minRetryIntervalSetting()
+		}
+		if retryAfter > floor {
+			return retryAfter, true
+		}
+		if floor > 0 {
+			return floor, true
 		}
 		return unlimitedUpstreamRetrySafetyGap(maxWait), true
 	}
@@ -1982,14 +1991,6 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 			pinnedAuthID = boundAuthID
 		}
 	}
-	// A new request may find a live route still pacing a previous transient
-	// failure. Use the recorded deadline, not the legacy round wait ceiling.
-	// Never turn known quota blocks or a route-less request into a retry loop.
-	if sweepLimit < 0 && credentialSelection && m.runtimeConfigSnapshot().TransientErrorCooldownSeconds > 0 {
-		if wait, found := m.closestEligibleCooldownWait(ctx, providers, model, 0, eligibility, pinnedAuthID, defaultRequestRetry, status, nil, true, opts.Headers); found && wait > 0 {
-			return wait, true
-		}
-	}
 	if !isRequestRetryRoundError(err) || !m.retryAllowedForRequest(ctx, attempt, providers, model, eligibility, pinnedAuthID, defaultRequestRetry, opts.Headers) {
 		return giveUp()
 	}
@@ -2012,12 +2013,8 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	return 0, true
 }
 
-func (m *Manager) retryAfterSelectionFailure(ctx context.Context, opts cliproxyexecutor.Options, selectionErr, previousErr error, attempt int, providers []string, model string, maxWait time.Duration, homeRetryLimit, defaultRequestRetry int, attempted map[string]struct{}) (time.Duration, bool) {
-	cause := previousErr
-	if defaultRequestRetry < 0 && m.runtimeConfigSnapshot().TransientErrorCooldownSeconds > 0 {
-		cause = selectionErr
-	}
-	return m.shouldRetryAfterErrorWithAttempted(ctx, opts, cause, attempt, providers, model, maxWait, homeRetryLimit, defaultRequestRetry, attempted)
+func (m *Manager) retryAfterSelectionFailure(ctx context.Context, opts cliproxyexecutor.Options, _, previousErr error, attempt int, providers []string, model string, maxWait time.Duration, homeRetryLimit, defaultRequestRetry int, attempted map[string]struct{}) (time.Duration, bool) {
+	return m.shouldRetryAfterErrorWithAttempted(ctx, opts, previousErr, attempt, providers, model, maxWait, homeRetryLimit, defaultRequestRetry, attempted)
 }
 
 func isRetryableUpstreamFailure(err error, class clienterror.FailureClass) bool {

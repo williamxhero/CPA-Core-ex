@@ -247,7 +247,7 @@ var flatToV8ConfigPath = map[string]string{
 	"usage-statistics-enabled":            "observability/usage/usage-statistics-enabled",
 	"proxy-url":                           "requests/proxy-url",
 	"request-retry":                       "routing/retry/request-retry",
-	"max-retry-interval":                  "routing/retry/max-retry-interval",
+	"min-retry-interval":                  "routing/retry/min-retry-interval",
 	"max-retry-credentials":               "routing/retry/max-retry-credentials",
 	"force-model-prefix":                  "routing/force-model-prefix",
 	"ws-auth":                             "oauth/providers/aistudio/ws-auth",
@@ -359,7 +359,7 @@ func flattenV8Config(v8 map[string]any) map[string]any {
 	setDef("debug", get("observability", "logs", "debug"), false)
 	setDef("proxy-url", get("requests", "proxy-url"), "")
 	setDef("request-retry", get("routing", "retry", "request-retry"), float64(0))
-	setDef("max-retry-interval", get("routing", "retry", "max-retry-interval"), float64(0))
+	setDef("min-retry-interval", get("routing", "retry", "min-retry-interval"), float64(0))
 	setDef("force-model-prefix", get("routing", "force-model-prefix"), false)
 	setDef("logging-to-file", get("observability", "logs", "logging-to-file"), false)
 	setDef("logs-max-total-size-mb", get("observability", "logs", "logs-max-total-size-mb"), float64(0))

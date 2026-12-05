@@ -8346,7 +8346,7 @@ func TestXAIExecutorExecuteIncompleteStreamDoesNotCooldownCredential(t *testing.
 
 	cfg := &config.Config{
 		RequestRetry:     3,
-		MaxRetryInterval: 30,
+		MinRetryInterval: 30,
 	}
 	manager := cliproxyauth.NewManager(nil, nil, nil)
 	manager.SetConfig(cfg)

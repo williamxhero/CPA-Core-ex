@@ -89,15 +89,16 @@ func TestProviderSchedulingPersistentPilotTwoHourCadence(t *testing.T) {
 }
 
 func TestProviderSchedulingPersistentPilotTransientConfigAndWireHint(t *testing.T) {
-	// n=2 stays on the provider for two retries. A positive Retry-After within
-	// the ceiling replaces the 3s cooldown. The request stops after 1+n calls.
+	// n=2 stays on the provider for two retries. The wait is the larger of
+	// Retry-After and the 3s minimum, including a hint past the old 30s ceiling.
+	// The request stops after 1+n calls.
 	clock := newManualPersistentPilotClock()
 	guard, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	sends := make(chan struct{}, 8)
-	hints := []string{"", "1", "12"}
+	hints := []string{"", "60", "12"}
 	count := 0
 	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, func(w http.ResponseWriter, _ *http.Request) {
 		if count < len(hints) && hints[count] != "" {
@@ -114,7 +115,7 @@ func TestProviderSchedulingPersistentPilotTransientConfigAndWireHint(t *testing.
 		servePersistentPilot(ctx, f, rec, "/v1/chat/completions", persistentPilotChat, "open")
 		done <- rec
 	}()
-	for i, seconds := range []int{3, 1} {
+	for i, seconds := range []int{3, 60} {
 		select {
 		case <-sends:
 		case w := <-done:

@@ -68,6 +68,7 @@ func saveConfigPreserveComments(configFile string, cfg *Config, managementJSON, 
 	}
 	original.Content[0] = flat
 	layout = expandConfigAliases(layout)
+	migrateDeprecatedRetryKeys(layout)
 	migrating = migrating || IsV8ConfigLayout(layout)
 
 	// Marshal the current cfg to YAML, then unmarshal to a yaml.Node we can merge from.

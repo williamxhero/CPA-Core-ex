@@ -273,19 +273,12 @@ type persistentRetryHint struct {
 func (e persistentRetryHint) RetryAfter() *time.Duration { return &e.after }
 func (e persistentRetryHint) Unwrap() error              { return e.error }
 
-func TestPersistentRouteBackoffUsesConfiguredTransientCooldownAndUpstreamHint(t *testing.T) {
+func TestPersistentRouteBackoffHonorsUpstreamHintWithoutTransientCooldown(t *testing.T) {
 	start := time.Unix(1_800_000_000, 0)
-	m, clock, r, ctx, snapshot := newPersistentBackoffTest(t, start)
-	cfg := &internalconfig.Config{}
-	cfg.TransientErrorCooldownSeconds = 3
-	m.SetConfig(cfg)
-	for i := range 12 {
-		r.notePersistentFailure(ctx, persistentTestFailure())
-		if got := snapshot().UpstreamRetryAt.Sub(clock.Now()); got != 3*time.Second {
-			t.Fatalf("failure %d: wait = %v, want 3s", i+1, got)
-		}
-		clock.Advance(3 * time.Second)
-	}
+	_, clock, r, ctx, snapshot := newPersistentBackoffTest(t, start)
+	r.notePersistentFailure(ctx, persistentTestFailure())
+	assertPersistentBaseWait(t, snapshot().UpstreamRetryAt.Sub(clock.Now()))
+	clock.Advance(time.Second)
 	for _, hint := range []time.Duration{time.Second, 6 * time.Minute} {
 		r.notePersistentFailure(ctx, persistentRetryHint{persistentTestFailure(), hint})
 		state := snapshot()

@@ -58,9 +58,6 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.SaveCooldownStatus != newCfg.SaveCooldownStatus {
 		changes = append(changes, fmt.Sprintf("save-cooldown-status: %t -> %t", oldCfg.SaveCooldownStatus, newCfg.SaveCooldownStatus))
 	}
-	if oldCfg.TransientErrorCooldownSeconds != newCfg.TransientErrorCooldownSeconds {
-		changes = append(changes, fmt.Sprintf("transient-error-cooldown-seconds: %d -> %d", oldCfg.TransientErrorCooldownSeconds, newCfg.TransientErrorCooldownSeconds))
-	}
 	if oldCfg.DisableClaudeCloakMode != newCfg.DisableClaudeCloakMode {
 		changes = append(changes, fmt.Sprintf("disable-claude-cloak-mode: %t -> %t", oldCfg.DisableClaudeCloakMode, newCfg.DisableClaudeCloakMode))
 	}
@@ -88,8 +85,8 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.MaxRetryCredentials != newCfg.MaxRetryCredentials {
 		changes = append(changes, fmt.Sprintf("max-retry-credentials: %d -> %d", oldCfg.MaxRetryCredentials, newCfg.MaxRetryCredentials))
 	}
-	if oldCfg.MaxRetryInterval != newCfg.MaxRetryInterval {
-		changes = append(changes, fmt.Sprintf("max-retry-interval: %d -> %d", oldCfg.MaxRetryInterval, newCfg.MaxRetryInterval))
+	if oldCfg.MinRetryInterval != newCfg.MinRetryInterval {
+		changes = append(changes, fmt.Sprintf("min-retry-interval: %d -> %d", oldCfg.MinRetryInterval, newCfg.MinRetryInterval))
 	}
 	if oldCfg.ProviderTransientRetries != newCfg.ProviderTransientRetries {
 		changes = append(changes, fmt.Sprintf("provider-transient-retries: %d -> %d", oldCfg.ProviderTransientRetries, newCfg.ProviderTransientRetries))

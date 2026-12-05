@@ -263,10 +263,12 @@ routing:
     # so the cap does not guarantee a fixed number of actual retries per credential.
     max-retry-credentials: 0
 
-    # Maximum cooldown wait in seconds between retry rounds.
-    # Set to 0 or below to never wait for credential cooldown.
-    # Retry rounds that need no wait remain controlled by request-retry.
-    max-retry-interval: 30
+    # Minimum seconds before retrying the same credential after a transient
+    # failure. The wait is the larger of this value and a positive Retry-After
+    # (delay-seconds, or a future HTTP-date converted to remaining seconds).
+    # 0 adds no local wait; a positive Retry-After is still honored.
+    # Another credential or provider does not wait.
+    min-retry-interval: 0
 
     # Extra attempts on the same provider after a transient failure
     # (408/500/502/503/504/520-526, or a dropped connection before any client
@@ -282,10 +284,6 @@ routing:
     # When true, persist per-auth cooldown status as .cds files next to auth files.
     # Default is false; when false, cooldown status is kept in memory only.
     save-cooldown-status: false
-
-    # Cooldown duration in seconds for transient upstream errors (408/500/502/503/504/520-526).
-    # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
-    transient-error-cooldown-seconds: 0
 
 # Shared request/response behavior.
 requests:

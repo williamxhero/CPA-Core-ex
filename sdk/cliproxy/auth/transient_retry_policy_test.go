@@ -15,10 +15,9 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	old := transientErrorCooldownSeconds.Load()
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(old) })
-	cfg := &internalconfig.Config{}
-	cfg.TransientErrorCooldownSeconds = 3
+	cfg := &internalconfig.Config{MinRetryInterval: 3}
 	m.SetConfig(cfg)
-	SetTransientErrorCooldownSeconds(3)
+	m.SetMinRetryInterval(3 * time.Second)
 	m.SetRetryConfig(10, time.Second, 0)
 	m.SetUpstreamErrorRetryLimit(-1)
 	m.RegisterExecutor(&mockCustomErrorExecutor{identifier: provider})
@@ -33,28 +32,23 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 			t.Fatalf("unhinted 502 wait = %v, retry = %t", wait, ok)
 		}
 		for _, hint := range []time.Duration{time.Second, 6 * time.Minute} {
-			if wait, ok := retry(persistentRetryHint{cause, hint}); !ok || wait != hint {
-				t.Fatalf("hint %v: wait = %v, retry = %t", hint, wait, ok)
+			want := 3 * time.Second
+			if hint > want {
+				want = hint
+			}
+			if wait, ok := retry(persistentRetryHint{cause, hint}); !ok || wait != want {
+				t.Fatalf("hint %v: wait = %v, retry = %t, want %v", hint, wait, ok, want)
 			}
 		}
 	})
-	t.Run("new request waits for transient route", func(t *testing.T) {
-		for _, hint := range []time.Duration{0, 6 * time.Minute} {
-			result := Result{AuthID: id, Provider: provider, Model: model, Error: cause}
-			want := 3 * time.Second
-			if hint > 0 {
-				result.RetryAfter = &hint
-				want = hint
-			}
-			m.MarkResult(ctx, result)
-			_, err := m.SelectAuth(ctx, provider, model, executor.Options{})
-			if err == nil {
-				t.Fatal("SelectAuth succeeded during cooldown")
-			}
-			wait, ok := retry(err)
-			if !ok || wait <= want-time.Second || wait > want {
-				t.Fatalf("hint %v: cold route wait = %v, retry = %t; selector error: %v", hint, wait, ok, err)
-			}
+	t.Run("new request does not use removed transient cooldown", func(t *testing.T) {
+		m.MarkResult(ctx, Result{AuthID: id, Provider: provider, Model: model, Error: cause})
+		_, err := m.SelectAuth(ctx, provider, model, executor.Options{})
+		if err == nil {
+			t.Fatal("SelectAuth succeeded during cooldown")
+		}
+		if wait, ok := retry(err); ok {
+			t.Fatalf("selection failure waited %v after transient-error-cooldown-seconds was removed", wait)
 		}
 	})
 	t.Run("no eligible route stops", func(t *testing.T) {
@@ -68,8 +62,9 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 		if wait, ok := retry(err); ok {
 			t.Fatalf("disabled route retried after %v", wait)
 		}
-		if wait, ok := m.retryAfterSelectionFailure(ctx, executor.Options{}, err, cause, 1, []string{provider}, model, time.Second, -1, -1, nil); ok {
-			t.Fatalf("previous 502 revived disabled route after %v", wait)
+		wait, ok := m.retryAfterSelectionFailure(ctx, executor.Options{}, err, cause, 1, []string{provider}, model, time.Second, -1, -1, nil)
+		if !ok || wait != 3*time.Second {
+			t.Fatalf("previous 502 wait = %v retry %t, want the 3s minimum", wait, ok)
 		}
 	})
 }

@@ -103,19 +103,30 @@ routing:
 	return f
 }
 
-// useUniformProviderRetry installs the shared same-provider count, cooldown,
-// and sweep limit. persistent-retry-* keys already in the file stay parsed
-// and do not change this count or wait.
+// useUniformProviderRetry installs the same-provider count, the same-credential
+// minimum wait, and the outer sweep limit. A positive cooldownSeconds is the
+// minimum retry interval: same-credential waits use max(Retry-After, this).
+// maxIntervalSeconds remains only the between-round ceiling. It does not cap
+// Retry-After and it does not add a local wait. persistent-retry-* keys already
+// in the file stay parsed and do not change this count or wait.
 func useUniformProviderRetry(t *testing.T, f *inventoryHarness, n, cooldownSeconds, maxIntervalSeconds, upstreamLimit int) {
 	t.Helper()
 	cfg := f.server.cfg.CloneForRuntime()
 	cfg.ProviderTransientRetries = n
-	cfg.TransientErrorCooldownSeconds = cooldownSeconds
-	if maxIntervalSeconds > 0 {
-		cfg.MaxRetryInterval = maxIntervalSeconds
+	if cooldownSeconds > 0 {
+		cfg.MinRetryInterval = cooldownSeconds
 	}
 	f.manager.SetConfig(cfg)
-	f.manager.SetRetryConfig(cfg.RequestRetry, time.Duration(cfg.MaxRetryInterval)*time.Second, cfg.MaxRetryCredentials)
+	ceiling := time.Duration(0)
+	if maxIntervalSeconds > 0 {
+		ceiling = time.Duration(maxIntervalSeconds) * time.Second
+	}
+	f.manager.SetRetryConfig(cfg.RequestRetry, ceiling, cfg.MaxRetryCredentials)
+	floor := time.Duration(0)
+	if cooldownSeconds > 0 {
+		floor = time.Duration(cooldownSeconds) * time.Second
+	}
+	f.manager.SetMinRetryInterval(floor)
 	f.manager.SetUpstreamErrorRetryLimit(upstreamLimit)
 	coreauth.SetTransientErrorCooldownSeconds(cooldownSeconds)
 	t.Cleanup(func() { coreauth.SetTransientErrorCooldownSeconds(0) })
@@ -1697,11 +1708,12 @@ func TestProviderSchedulingPersistentPilotResponsesRetryAfter(t *testing.T) {
 	}
 	select {
 	case wait := <-clock.waits:
-		if wait > 42*time.Second || 42*time.Second-wait > time.Second {
-			t.Fatalf("Retry-After not honored: waited %v", wait)
+		// 42s is shorter than the 60s minimum, so the same credential waits 60s.
+		if wait > 60*time.Second || 60*time.Second-wait > time.Second {
+			t.Fatalf("same-credential wait = %v, want 60s", wait)
 		}
 	default:
-		t.Fatal("missing Retry-After wait")
+		t.Fatal("missing same-credential wait")
 	}
 }
 
