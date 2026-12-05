@@ -1962,9 +1962,6 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	// return the failure instead of HiddenClientRetryGap idle spins.
 	// Explicit upstream-error retry policies keep their own path above.
 	giveUp := func() (time.Duration, bool) {
-		if hiddenRetry && attempt >= 0 && (defaultRequestRetry < 0 || attempt < defaultRequestRetry+clienterror.HiddenClientRetryExtra) {
-			return clienterror.HiddenClientRetryGap, true
-		}
 		return 0, false
 	}
 	if m.HomeEnabled() {
