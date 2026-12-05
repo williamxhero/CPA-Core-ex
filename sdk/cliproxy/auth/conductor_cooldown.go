@@ -3177,16 +3177,18 @@ func resultErrorFromError(err error) *Error {
 		if resultErr.Code == "" || resultErr.Code == requestScopedErrorCode {
 			resultErr.Code = "model_not_found"
 		}
+	case isConfiguredTLSHandshakeTimeoutError(err):
+		// An internal TLS establishment deadline is a transient transport
+		// failure, not a caller-owned context lifecycle event. It wraps
+		// context.DeadlineExceeded, so it must be classified before request
+		// faults and connection lifecycle.
+		if resultErr.Code == "" || resultErr.Code == transientTransportErrorCode {
+			resultErr.Code = transientTransportErrorCode
+		}
 	case isRequestScopedError(err) || isRequestInvalidError(err):
 		// Prefer true request-scoped faults (including Claude OAuth cancellation)
 		// over the broader connection-lifecycle classification.
 		resultErr.Code = requestScopedErrorCode
-	case isConfiguredTLSHandshakeTimeoutError(err):
-		// An internal TLS establishment deadline is a transient transport
-		// failure, not a caller-owned context lifecycle event.
-		if resultErr.Code == "" || resultErr.Code == transientTransportErrorCode {
-			resultErr.Code = transientTransportErrorCode
-		}
 	case isConnectionLifecycleError(err):
 		// Preserve lifecycle classification for MarkResult without making the error
 		// request-scoped (which would also stop credential fallback).
@@ -3316,9 +3318,6 @@ func isHTTP2ClosedConnectionMessage(lower string) bool {
 // based on error identity rather than message text and that any
 // caller-owned context error outside a configured-timeout subtree wins.
 func isConfiguredTLSHandshakeTimeoutError(err error) bool {
-	if err == nil || statusCodeFromError(err) != 0 {
-		return false
-	}
 	return cliproxyexecutor.IsConfiguredTLSHandshakeTimeoutError(err)
 }
 

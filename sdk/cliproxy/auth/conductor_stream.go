@@ -256,7 +256,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 	// Unlimited upstream retries prefer hold-until-complete buffering so a
 	// mid-stream transient failure can discard partial output and replay
 	// without duplicating content already shown to the client.
-	holdUntilComplete := !RequestBudgetEnforced(ctx) && replay != nil && m.configuredUpstreamErrorRetryLimit() == -1 && replayState.holdUntilComplete()
+	holdUntilComplete := !RequestBudgetEnforced(ctx) && replay != nil && m.requestRetryLimit() < 0 && replayState.holdUntilComplete()
 	if replayState != nil {
 		replayState.noteProvider(provider)
 	}
@@ -563,7 +563,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						excludedAuthIDs = append(excludedAuthIDs, auth.ID)
 					}
 				}
-				if replayState != nil && m.configuredUpstreamErrorRetryLimit() == -1 {
+				if replayState != nil && m.requestRetryLimit() < 0 {
 					scopeProviders := replayState.replayProvidersSnapshot()
 					stageModel := replayState.replayModelSnapshot()
 					if stageModel == "" {
@@ -584,7 +584,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						stageExhausted = m.streamReplayStageExhausted(exhaustionProviders, stageModel, replayState.excludedAuthIDs())
 					}
 					excludedAuthIDs = replayState.excludedAuthIDs()
-					holdUntilComplete = activeReplay != nil && m.configuredUpstreamErrorRetryLimit() == -1 && replayState.holdUntilComplete()
+					holdUntilComplete = activeReplay != nil && m.requestRetryLimit() < 0 && replayState.holdUntilComplete()
 				}
 				retryCtx := withStreamReplayExcludedAuthIDs(ctx, excludedAuthIDs)
 				if replayState != nil {
@@ -603,14 +603,14 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						deliveredAny = false
 						replayed = true
 						replayState = streamReplayStateFromContext(retryCtx)
-						holdUntilComplete = activeReplay != nil && m.configuredUpstreamErrorRetryLimit() == -1 && replayState != nil && replayState.holdUntilComplete()
+						holdUntilComplete = activeReplay != nil && m.requestRetryLimit() < 0 && replayState != nil && replayState.holdUntilComplete()
 						resetBootstrapTimer()
 						return retryResult.Chunks, true
 					}
 					if retryErr != nil && !isCredentialSelectionFailure(retryErr) {
 						err = retryErr
 					}
-					if replayState == nil || m.configuredUpstreamErrorRetryLimit() != -1 {
+					if replayState == nil || m.requestRetryLimit() >= 0 {
 						break
 					}
 					scopeProviders := replayState.replayProvidersSnapshot()
@@ -911,7 +911,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 }
 
 func shouldDeferUnbufferedBootstrapFlush(replay streamReplayCoordinator, m *Manager) bool {
-	return replay != nil && m != nil && m.configuredUpstreamErrorRetryLimit() == -1
+	return replay != nil && m != nil && m.requestRetryLimit() < 0
 }
 
 func streamPayloadCommitsOutput(payload []byte) bool {

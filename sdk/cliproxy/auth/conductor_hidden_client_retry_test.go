@@ -162,8 +162,7 @@ func TestHiddenNestedIncompleteStreamRetryStaysInsideCPA(t *testing.T) {
 
 func TestUnifiedUpstreamRetryLimitCountsAdditionalAttempts(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
-	manager.SetRetryConfig(5, 0, 0)
-	manager.SetUpstreamErrorRetryLimit(2)
+	manager.SetRetryConfig(2, 0, 0)
 	executor := &authFallbackExecutor{id: "codex"}
 	manager.RegisterExecutor(executor)
 	model := "retry-limit-unified-model"
@@ -173,21 +172,21 @@ func TestUnifiedUpstreamRetryLimitCountsAdditionalAttempts(t *testing.T) {
 	if _, errRegister := manager.Register(context.Background(), &Auth{ID: authID, Provider: "codex"}); errRegister != nil {
 		t.Fatalf("register auth: %v", errRegister)
 	}
-	cause := hiddenRetryStatusError{msg: "exceeded retry limit, last status: 429 Too Many Requests", status: http.StatusTooManyRequests}
+	cause := hiddenRetryStatusError{msg: "bad gateway", status: http.StatusBadGateway}
 	for attempt := 0; attempt < 2; attempt++ {
-		if _, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, cause, attempt, []string{"codex"}, model, 0, -1, 5, nil); !retry {
+		if _, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, cause, attempt, []string{"codex"}, model, 0, -1, 2, nil); !retry {
 			t.Fatalf("attempt %d should retry under limit 2", attempt)
 		}
 	}
-	if _, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, cause, 2, []string{"codex"}, model, 0, -1, 5, nil); retry {
+	if _, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, cause, 2, []string{"codex"}, model, 0, -1, 2, nil); retry {
 		t.Fatal("attempt 2 must stop after two additional retries")
 	}
 }
 
 func TestUnlimitedTransientRetryHasSafetyBackoff(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
-	manager.SetUpstreamErrorRetryLimit(-1)
-	cause := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "inference admission unavailable or restricted", Retryable: true}
+	manager.SetRetryConfig(-1, 0, 0)
+	cause := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "upstream unavailable", Retryable: true}
 
 	wait, retry := manager.shouldRetryAfterErrorWithAttempted(
 		context.Background(),
@@ -198,7 +197,7 @@ func TestUnlimitedTransientRetryHasSafetyBackoff(t *testing.T) {
 		"gpt-6.1-sol",
 		0,
 		-1,
-		0,
+		-1,
 		nil,
 	)
 	if !retry {

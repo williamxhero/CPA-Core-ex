@@ -31,7 +31,7 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	cfg.DisableCooling = false
 	cfg.SaveCooldownStatus = false
 	cfg.TransientErrorCooldownSeconds = 0
-	cfg.UpstreamErrorRetryLimit = -1
+	cfg.RequestRetry = -1
 	cfg.ProviderTransientRetries = DefaultProviderTransientRetries
 	cfg.DisableImageGeneration = DisableImageGenerationOff
 	cfg.WebsocketAuth = true
@@ -106,8 +106,9 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	if cfg.MaxRetryCredentials < 0 {
 		cfg.MaxRetryCredentials = 0
 	}
-	if cfg.UpstreamErrorRetryLimit < -1 {
-		cfg.UpstreamErrorRetryLimit = -1
+	if cfg.RequestRetry < -1 {
+		log.WithField("value", cfg.RequestRetry).Warn("request-retry below -1; clamping to -1")
+		cfg.RequestRetry = -1
 	}
 
 	cfg.NormalizePluginsConfig()

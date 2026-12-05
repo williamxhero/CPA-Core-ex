@@ -28,7 +28,7 @@ func ClassifyRetryDisposition(status int, err error) RetryDisposition {
 	if err == nil && status == 0 {
 		return RetryDispositionUnknown
 	}
-	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+	if isClientContextStop(err) {
 		return RetryDispositionTerminal
 	}
 	if isTypedTerminalFailure(err) {
@@ -84,6 +84,13 @@ func IsTransientFailure(status int, err error) bool {
 // another sweep by itself.
 func IsTerminalFailure(status int, err error) bool {
 	return ClassifyRetryDisposition(status, err) == RetryDispositionTerminal
+}
+
+func isClientContextStop(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func failureText(err error) string {

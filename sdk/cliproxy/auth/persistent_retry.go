@@ -13,7 +13,7 @@ const persistentRetryPilotModel = "gpt-6.2-sol"
 
 // persistentRetryLimit used to enable a gpt-6.2-sol cadence, sweep limit, and
 // round-exclusion escape. Those differences are gone: every model uses
-// provider-transient-retries and upstream-error-retry-limit. The
+// provider-transient-retries and request-retry. The
 // persistent-retry-models key is still parsed so existing files load.
 func (m *Manager) persistentRetryLimit(context.Context, executor.Request, executor.Options) (limit int, enabled, explicit bool) {
 	return 0, false, false

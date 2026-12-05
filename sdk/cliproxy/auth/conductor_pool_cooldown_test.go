@@ -54,6 +54,10 @@ func newIssue7521Auth(id string) *Auth {
 
 func newIssue7521Upstream429(msg string, retryAfter time.Duration) error {
 	hint := retryAfter
+	lower := strings.ToLower(msg)
+	if !strings.Contains(lower, "quota") && !strings.Contains(lower, "spend limit") {
+		msg += ": quota exhausted"
+	}
 	return customStatusError{
 		code:       http.StatusTooManyRequests,
 		msg:        msg,

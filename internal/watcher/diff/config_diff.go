@@ -91,9 +91,6 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.MaxRetryInterval != newCfg.MaxRetryInterval {
 		changes = append(changes, fmt.Sprintf("max-retry-interval: %d -> %d", oldCfg.MaxRetryInterval, newCfg.MaxRetryInterval))
 	}
-	if oldCfg.UpstreamErrorRetryLimit != newCfg.UpstreamErrorRetryLimit {
-		changes = append(changes, fmt.Sprintf("upstream-error-retry-limit: %d -> %d", oldCfg.UpstreamErrorRetryLimit, newCfg.UpstreamErrorRetryLimit))
-	}
 	if oldCfg.ProviderTransientRetries != newCfg.ProviderTransientRetries {
 		changes = append(changes, fmt.Sprintf("provider-transient-retries: %d -> %d", oldCfg.ProviderTransientRetries, newCfg.ProviderTransientRetries))
 	}

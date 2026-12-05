@@ -251,17 +251,11 @@ routing:
   force-model-prefix: false
 
   retry:
-    # Number of additional credential retry rounds after the first round exhausts
-    # its eligible credentials. Round 0 is the initial round; round r only admits
-    # credentials whose effective request-retry is at least r. Explicit non-negative
-    # credential/provider overrides take precedence; omitted or negative overrides
-    # inherit this global value, and explicit 0 only admits round 0. New CPA nodes
-    # send retry_round=0 for the initial round and increment it for additional rounds;
-    # legacy dispatch methods omit the field and keep old semantics.
-    # Additional rounds apply to HTTP 403, 408, 429, 500, 502, 503, and 504 failures.
-    # Individual credential/provider overrides take precedence; 0 disables additional
-    # rounds, while an omitted or negative override inherits this global setting.
-    request-retry: 3
+    # Additional sweeps after the first, for transient failures only.
+    # -1 unlimited, 0 first sweep only, positive = that many additional sweeps.
+    # A credential override of 0 admits only the first sweep. Nil or negative
+    # inherits this value.
+    request-retry: -1
 
     # Maximum number of different credentials to try in each credential retry round
     # after per-credential round filtering. Set to 0 to try all available
@@ -273,11 +267,6 @@ routing:
     # Set to 0 or below to never wait for credential cooldown.
     # Retry rounds that need no wait remain controlled by request-retry.
     max-retry-interval: 30
-
-    # Transient upstream failures stay inside CPA by default until success,
-    # client cancellation, or an explicit resource-exhausted result.
-    # -1 = unlimited, 0 = no additional retry, positive values count retries.
-    upstream-error-retry-limit: -1
 
     # Extra attempts on the same provider after a transient failure
     # (408/500/502/503/504/520-526, or a dropped connection before any client

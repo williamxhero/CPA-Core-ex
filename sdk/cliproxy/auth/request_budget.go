@@ -389,17 +389,13 @@ func scheduledUpstreamTransient(err error) bool {
 }
 
 func (m *Manager) canOpenScheduledRound(ctx context.Context, opts executor.Options, err error, round, defaultRetry, homeLimit int, providers []string, model string) bool {
-	if defaultRetry == 0 || !budgetCanRepeat(ctx) || !scheduledUpstreamTransient(err) {
+	if !budgetCanRepeat(ctx) || !scheduledUpstreamTransient(err) {
 		return false
 	}
-	if explicit := m.configuredUpstreamErrorRetryLimit(); explicit != -2 {
-		return explicit == -1 || round < explicit
+	if defaultRetry < 0 {
+		return true
 	}
-	if m.HomeEnabled() {
-		return m.homeRetryAllowed(round, homeLimit)
-	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	return m.retryAllowedForRequest(ctx, round, providers, model, eligibility, pinnedAuthIDFromMetadata(opts.Metadata), defaultRetry, opts.Headers)
+	return round < defaultRetry
 }
 
 // scheduledTrustedRecovery matches the governing deadline against explicit,
@@ -617,10 +613,8 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 	}
 	defaultRetry, maxCredentials, maxWait := m.retrySettings()
 	roundLimit := defaultRetry
-	if upstream := m.configuredUpstreamErrorRetryLimit(); upstream == -1 {
+	if defaultRetry < 0 {
 		roundLimit = int(^uint(0) >> 1)
-	} else if upstream > roundLimit {
-		roundLimit = upstream
 	}
 	model := authSelectionModelFromOptions(opts, req.Model)
 	homeLimit := -1
@@ -935,7 +929,7 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 			break
 		}
 		opportunity := m.scheduledOpportunity(ctx, providers, model, opts, nil, roundCause)
-		if m.configuredUpstreamErrorRetryLimit() == -1 && opportunity.ready &&
+		if m.requestRetryLimit() < 0 && opportunity.ready &&
 			(m.HomeEnabled() || !m.scheduledOpportunity(ctx, providers, model, opts, attempted, nil).ready) {
 			// Unlimited means bounded recovery from actual transient failure.
 			// Do not turn disabled cooldown/no hint into an unbounded tight loop.

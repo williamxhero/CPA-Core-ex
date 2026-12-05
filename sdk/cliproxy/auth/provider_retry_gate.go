@@ -180,7 +180,7 @@ func (g *providerRetryGate) Observe(provider, authID string, err error) (stopMod
 	// non-transient failure and a sweep that must not stay on the provider.
 	// The transient cap below is unchanged.
 	g.noteTraceCall(provider)
-	if clienterror.IsTerminalFailure(statusCodeFromError(err), err) {
+	if !isConfiguredTLSHandshakeTimeoutError(err) && clienterror.IsTerminalFailure(statusCodeFromError(err), err) {
 		noteRequestTerminalAuth(g.requestCtx, authID)
 	}
 	if g.suppressed {

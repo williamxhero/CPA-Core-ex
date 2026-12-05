@@ -837,10 +837,11 @@ func TestManager_Issue6416_NonSecretUpdate_PreservesVersionAndAppliesCooldown(t 
 	close(allowExecToFail)
 	<-reqDone
 
-	// Because secret was not replaced, 429 should cool down the credential.
+	// Because secret was not replaced, a plain 429 still cools the model.
+	// Quota-shaped bodies are terminal quota; this message is a transient rate limit.
 	finalAuth, _ := m.GetByID(authID)
 	ms := finalAuth.ModelStates[model]
-	if ms == nil || !ms.Quota.Exceeded {
-		t.Fatalf("expected model to be in quota cooldown when secrets were unchanged, got %+v", ms)
+	if ms == nil || !ms.Unavailable || ms.NextRetryAfter.IsZero() {
+		t.Fatalf("expected model cooldown when secrets were unchanged, got %+v", ms)
 	}
 }

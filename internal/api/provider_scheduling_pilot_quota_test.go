@@ -126,7 +126,6 @@ routing:
   retry:
     request-retry: 1
     max-retry-credentials: 1
-    upstream-error-retry-limit: 1
   provider-scheduling:
     mode: enforce
     models: [gpt-6.2-sol]

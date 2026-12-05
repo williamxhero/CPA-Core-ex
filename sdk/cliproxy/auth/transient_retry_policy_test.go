@@ -25,7 +25,7 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 	registerQuotaSelectionModel(t, provider, model, id)
 	registerQuotaSelectionAuths(t, m, &Auth{ID: id, Provider: provider})
 	retry := func(err error) (time.Duration, bool) {
-		return m.shouldRetryAfterErrorWithAttempted(ctx, executor.Options{}, err, 0, []string{provider}, model, time.Second, -1, 10, nil)
+		return m.shouldRetryAfterErrorWithAttempted(ctx, executor.Options{}, err, 0, []string{provider}, model, time.Second, -1, -1, nil)
 	}
 	cause := &Error{HTTPStatus: http.StatusBadGateway, Message: "temporary upstream rejection"}
 	t.Run("actual upstream failure", func(t *testing.T) {
@@ -68,7 +68,7 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 		if wait, ok := retry(err); ok {
 			t.Fatalf("disabled route retried after %v", wait)
 		}
-		if wait, ok := m.retryAfterSelectionFailure(ctx, executor.Options{}, err, cause, 1, []string{provider}, model, time.Second, -1, 10, nil); ok {
+		if wait, ok := m.retryAfterSelectionFailure(ctx, executor.Options{}, err, cause, 1, []string{provider}, model, time.Second, -1, -1, nil); ok {
 			t.Fatalf("previous 502 revived disabled route after %v", wait)
 		}
 	})

@@ -81,7 +81,6 @@ func buildV8Paths() []configPath {
 		{"force-model-prefix", "routing.force-model-prefix"},
 		{"request-retry", "routing.retry.request-retry"}, {"max-retry-credentials", "routing.retry.max-retry-credentials"},
 		{"max-retry-interval", "routing.retry.max-retry-interval"},
-		{"upstream-error-retry-limit", "routing.retry.upstream-error-retry-limit"},
 		{"provider-transient-retries", "routing.retry.provider-transient-retries"},
 		{"disable-cooling", "routing.cooldown.disable-cooling"}, {"save-cooldown-status", "routing.cooldown.save-cooldown-status"},
 		{"transient-error-cooldown-seconds", "routing.cooldown.transient-error-cooldown-seconds"},
@@ -274,6 +273,7 @@ func (cfg *Config) SyncServerResponseCompression() {
 // UnmarshalYAML accepts both layouts, including partially migrated documents.
 // Presence, rather than Go zero values, determines which setting wins.
 func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
+	warnIgnoredUpstreamErrorRetryLimit(node)
 	if err := rejectInvalidProviderTransientRetries(node); err != nil {
 		return err
 	}

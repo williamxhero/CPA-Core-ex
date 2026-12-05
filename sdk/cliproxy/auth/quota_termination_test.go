@@ -190,20 +190,14 @@ func TestQuotaErrorStopsOnlyWhenAllCandidatesHaveBothResourcesExhausted(t *testi
 	}
 }
 
-func TestFiniteQuotaRetryWaitsPastMaxInterval(t *testing.T) {
+func TestFinitePlain429RespectsMaxRetryInterval(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
-	manager.SetUpstreamErrorRetryLimit(2)
-	manager.auths["quota-partial-finite"] = &Auth{
-		ID: "quota-partial-finite", Provider: "codex",
-		Quota: QuotaState{ObservedAt: time.Now(), Signals: map[string]string{
-			"X-Codex-5h-Used-Percent": "100", "X-Codex-Credits-Balance": "1",
-		}},
-	}
+	manager.SetRetryConfig(2, 0, 0)
 	retryAfter := 2 * time.Second
 	err := withTrustedRetryAfter(quotaTestStatusError{status: 429, msg: "slow down"}, &retryAfter)
-	wait, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, err, 0, []string{"codex"}, "model", time.Second, -1, 0, nil)
-	if !retry || wait != retryAfter {
-		t.Fatalf("finite plain 429 retry = wait %s retry %t, want %s/true", wait, retry, retryAfter)
+	wait, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, err, 0, []string{"codex"}, "model", time.Second, -1, 2, nil)
+	if retry || wait != 0 {
+		t.Fatalf("finite plain 429 = wait %s retry %t, want 0/false", wait, retry)
 	}
 }
 

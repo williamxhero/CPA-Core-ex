@@ -19,8 +19,8 @@ func (m *Manager) SetRetryConfig(retry int, maxRetryInterval time.Duration, maxR
 	if m == nil {
 		return
 	}
-	if retry < 0 {
-		retry = 0
+	if retry < -1 {
+		retry = -1
 	}
 	if maxRetryCredentials < 0 {
 		maxRetryCredentials = 0
@@ -48,16 +48,15 @@ func (m *Manager) ProviderTransientRetries() int {
 	return cfg.ProviderTransientRetries
 }
 
-// SetUpstreamErrorRetryLimit configures the shared transient-upstream retry
-// policy. A negative value other than -1 is normalized to unlimited (-1).
+// SetUpstreamErrorRetryLimit is deprecated. upstream-error-retry-limit was
+// removed. This writes request-retry, the only outer sweep limit, and keeps
+// the other retry settings. -1 is unlimited additional sweeps.
 func (m *Manager) SetUpstreamErrorRetryLimit(limit int) {
 	if m == nil {
 		return
 	}
-	if limit < -1 {
-		limit = -1
-	}
-	m.upstreamErrorRetryLimit.Store(int32(limit))
+	_, maxCredentials, maxInterval := m.retrySettings()
+	m.SetRetryConfig(limit, maxInterval, maxCredentials)
 }
 
 // unwrapProviderExecutor follows ExecutorUnwrapper chains to the innermost

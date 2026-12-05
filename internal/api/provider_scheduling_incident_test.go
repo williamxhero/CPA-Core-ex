@@ -138,7 +138,8 @@ api-keys:
 	}
 	policy := fmt.Sprintf(`
 routing:
-  upstream-error-retry-limit: -1
+  retry:
+    request-retry: -1
   provider-scheduling:
     mode: enforce
     models: [gpt-6.2-sol]

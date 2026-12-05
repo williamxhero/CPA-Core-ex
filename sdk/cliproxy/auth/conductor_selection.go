@@ -1530,19 +1530,19 @@ func (m *Manager) retrySettings() (int, int, time.Duration) {
 	return int(m.requestRetry.Load()), int(m.maxRetryCredentials.Load()), time.Duration(m.maxRetryInterval.Load())
 }
 
-func (m *Manager) configuredUpstreamErrorRetryLimit() int {
+func (m *Manager) requestRetryLimit() int {
 	if m == nil {
-		return -2
+		return 0
 	}
-	return int(m.upstreamErrorRetryLimit.Load())
+	return int(m.requestRetry.Load())
 }
 
 func effectiveRequestRetryLimit(auth *Auth, defaultRetry int) int {
-	if defaultRetry < 0 {
-		defaultRetry = 0
-	}
 	if override, ok := auth.RequestRetryOverride(); ok {
 		return override
+	}
+	if defaultRetry < -1 {
+		return -1
 	}
 	return defaultRetry
 }
@@ -1558,16 +1558,14 @@ func (m *Manager) roundExclusions(retryRound int, defaultRequestRetry int) map[s
 	if m == nil || retryRound <= 0 {
 		return excluded
 	}
-	if defaultRequestRetry < 0 {
-		defaultRequestRetry = 0
-	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, auth := range m.auths {
 		if auth == nil || strings.TrimSpace(auth.ID) == "" {
 			continue
 		}
-		if effectiveRequestRetryLimit(auth, defaultRequestRetry) < retryRound {
+		limit := effectiveRequestRetryLimit(auth, defaultRequestRetry)
+		if limit >= 0 && limit < retryRound {
 			excluded[auth.ID] = struct{}{}
 		}
 	}
@@ -1686,9 +1684,6 @@ func (m *Manager) closestEligibleCooldownWait(ctx context.Context, providers []s
 		return 0, false
 	}
 	now := time.Now()
-	if defaultRequestRetry < 0 {
-		defaultRequestRetry = 0
-	}
 	providerSet := make(map[string]struct{}, len(providers))
 	for i := range providers {
 		key := strings.TrimSpace(strings.ToLower(providers[i]))
@@ -1727,7 +1722,7 @@ func (m *Manager) closestEligibleCooldownWait(ctx context.Context, providers []s
 			continue
 		}
 		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
-		if attempt >= effectiveRetry {
+		if effectiveRetry >= 0 && attempt >= effectiveRetry {
 			continue
 		}
 		checkModel := model
@@ -1805,9 +1800,6 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 		return false
 	}
 	now := time.Now()
-	if defaultRequestRetry < 0 {
-		defaultRequestRetry = 0
-	}
 	providerSet := make(map[string]struct{}, len(providers))
 	for i := range providers {
 		key := strings.TrimSpace(strings.ToLower(providers[i]))
@@ -1841,7 +1833,7 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 			continue
 		}
 		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
-		if attempt >= effectiveRetry {
+		if effectiveRetry >= 0 && attempt >= effectiveRetry {
 			continue
 		}
 		checkModel := model
@@ -1886,8 +1878,8 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	hiddenRetry := clienterror.IsHiddenClientRetry(err.Error()) &&
 		(status != 0 || hasUpstreamExecutionAttempt(err)) &&
 		!isTransientRateLimitError(err) && !credentialSelection
-	configuredUpstreamLimit := m.configuredUpstreamErrorRetryLimit()
-	if !credentialSelection && clienterror.IsTerminalFailure(status, err) {
+	sweepLimit := defaultRequestRetry
+	if !credentialSelection && !isConfiguredTLSHandshakeTimeoutError(err) && clienterror.IsTerminalFailure(status, err) {
 		return 0, false
 	}
 	if m.allRequestCandidatesTerminal(ctx, providers, model) {
@@ -1897,19 +1889,16 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if status == http.StatusOK && !hiddenRetry {
 		return 0, false
 	}
-	if isRequestInvalidError(err) || isRequestStopError(err) || isSchedulerRejectError(err) || cliproxyexecutor.IsInferenceAdmissionError(err) {
+	if !isConfiguredTLSHandshakeTimeoutError(err) && (isRequestInvalidError(err) || isRequestStopError(err) || isSchedulerRejectError(err) || cliproxyexecutor.IsInferenceAdmissionError(err)) {
 		return 0, false
 	}
-	if configuredUpstreamLimit != -2 && transientUpstream && configuredUpstreamLimit >= 0 && attempt >= configuredUpstreamLimit {
+	if !m.HomeEnabled() && transientUpstream && !hiddenRetry && sweepLimit >= 0 && attempt >= sweepLimit {
 		return 0, false
 	}
-	// An explicit upstream policy is authoritative. It bypasses the
-	// legacy request-retry/max-retry-interval ceilings while preserving the
-	// existing credential cooldown and rotation machinery. A bounded safety gap
-	// is still required when the provider omitted Retry-After: disabling
-	// credential cooling must never turn an unlimited retry policy into a hot
-	// loop that starves the CPA process.
-	if configuredUpstreamLimit != -2 && transientUpstream && !credentialSelection {
+	// Unlimited request-retry keeps recovering transient failures. Honor
+	// Retry-After, or a bounded gap when the provider omitted one, so the
+	// loop cannot spin. A finite limit still obeys max-retry-interval below.
+	if transientUpstream && !credentialSelection && sweepLimit < 0 {
 		if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
 			return *retryAfter, true
 		}
@@ -1918,14 +1907,11 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		}
 		return unlimitedUpstreamRetrySafetyGap(maxWait), true
 	}
-	if hiddenRetry && defaultRequestRetry < clienterror.HiddenClientRetryMinimum {
+	if hiddenRetry && defaultRequestRetry >= 0 && defaultRequestRetry < clienterror.HiddenClientRetryMinimum {
 		defaultRequestRetry = clienterror.HiddenClientRetryMinimum
 	}
 	giveUp := func() (time.Duration, bool) {
-		if configuredUpstreamLimit != -2 && transientUpstream {
-			return 0, false
-		}
-		if hiddenRetry && attempt >= 0 && attempt < defaultRequestRetry+clienterror.HiddenClientRetryExtra {
+		if hiddenRetry && attempt >= 0 && (defaultRequestRetry < 0 || attempt < defaultRequestRetry+clienterror.HiddenClientRetryExtra) {
 			return clienterror.HiddenClientRetryGap, true
 		}
 		return 0, false
@@ -1957,10 +1943,13 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if m.HomeEnabled() {
 		if hiddenRetry {
 			limit := homeRetryLimit
-			if limit < clienterror.HiddenClientRetryMinimum {
+			if limit < 0 {
+				limit = m.requestRetryLimit()
+			}
+			if limit >= 0 && limit < clienterror.HiddenClientRetryMinimum {
 				limit = clienterror.HiddenClientRetryMinimum
 			}
-			if attempt < limit {
+			if limit < 0 || attempt < limit {
 				return 0, true
 			}
 		}
@@ -1996,7 +1985,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	// A new request may find a live route still pacing a previous transient
 	// failure. Use the recorded deadline, not the legacy round wait ceiling.
 	// Never turn known quota blocks or a route-less request into a retry loop.
-	if configuredUpstreamLimit == -1 && credentialSelection && m.runtimeConfigSnapshot().TransientErrorCooldownSeconds > 0 {
+	if sweepLimit < 0 && credentialSelection && m.runtimeConfigSnapshot().TransientErrorCooldownSeconds > 0 {
 		if wait, found := m.closestEligibleCooldownWait(ctx, providers, model, 0, eligibility, pinnedAuthID, defaultRequestRetry, status, nil, true, opts.Headers); found && wait > 0 {
 			return wait, true
 		}
@@ -2025,7 +2014,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 
 func (m *Manager) retryAfterSelectionFailure(ctx context.Context, opts cliproxyexecutor.Options, selectionErr, previousErr error, attempt int, providers []string, model string, maxWait time.Duration, homeRetryLimit, defaultRequestRetry int, attempted map[string]struct{}) (time.Duration, bool) {
 	cause := previousErr
-	if m.configuredUpstreamErrorRetryLimit() == -1 && m.runtimeConfigSnapshot().TransientErrorCooldownSeconds > 0 {
+	if defaultRequestRetry < 0 && m.runtimeConfigSnapshot().TransientErrorCooldownSeconds > 0 {
 		cause = selectionErr
 	}
 	return m.shouldRetryAfterErrorWithAttempted(ctx, opts, cause, attempt, providers, model, maxWait, homeRetryLimit, defaultRequestRetry, attempted)
@@ -2054,9 +2043,9 @@ func (m *Manager) homeRetryAllowed(attempt int, retryLimit int) bool {
 	}
 	if retryLimit < 0 {
 		retryLimit = int(m.requestRetry.Load())
-		if retryLimit < 0 {
-			retryLimit = 0
-		}
+	}
+	if retryLimit < 0 {
+		return true
 	}
 	return attempt < retryLimit
 }
@@ -2077,7 +2066,7 @@ func (m *Manager) observeHomeRetryLimit(auth *Auth, selection *HomeDispatchSelec
 		limit = override
 	}
 	if limit < 0 {
-		limit = 0
+		return
 	}
 	if *retryLimit < 0 || limit > *retryLimit {
 		*retryLimit = limit
@@ -2111,6 +2100,9 @@ func isCredentialRetryRoundStatus(status int) bool {
 func isRequestRetryRoundError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if isConfiguredTLSHandshakeTimeoutError(err) {
+		return true
 	}
 	status := statusCodeFromError(err)
 	if clienterror.IsTerminalFailure(status, err) {

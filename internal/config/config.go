@@ -122,8 +122,9 @@ type Config struct {
 	// When <= 0, the default worker count is used.
 	AuthAutoRefreshWorkers int `yaml:"auth-auto-refresh-workers" json:"auth-auto-refresh-workers"`
 
-	// RequestRetry defines the number of additional credential retry rounds after
-	// the first round has exhausted its eligible credentials.
+	// RequestRetry is the number of additional sweeps after the first for
+	// transient failures only. -1 is unlimited, 0 is the first sweep only,
+	// and a positive value is that many additional sweeps. The default is -1.
 	RequestRetry int `yaml:"request-retry" json:"request-retry"`
 	// MaxRetryCredentials defines the maximum number of different credentials to
 	// try in each credential retry round.
@@ -134,11 +135,6 @@ type Config struct {
 	// forbids positive cooldown waits; it does not disable same-round credential
 	// failover or immediate additional rounds allowed by RequestRetry.
 	MaxRetryInterval int `yaml:"max-retry-interval" json:"max-retry-interval"`
-	// UpstreamErrorRetryLimit controls retries for transient upstream failures.
-	// -1 means unlimited; 0 means no additional retry; positive values count
-	// additional attempts. The default is -1.
-	UpstreamErrorRetryLimit int `yaml:"upstream-error-retry-limit" json:"upstream-error-retry-limit"`
-
 	// ProviderTransientRetries is how many times one request may retry a
 	// transient failure on the same provider. 0 switches provider immediately.
 	// The legal range is 0 through MaxProviderTransientRetries. A missing key

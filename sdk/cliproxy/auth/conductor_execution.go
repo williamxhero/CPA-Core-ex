@@ -344,13 +344,6 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
-	if limit := m.configuredUpstreamErrorRetryLimit(); limit != -2 {
-		if limit < 0 {
-			defaultRequestRetry = int(^uint(0) >> 1)
-		} else if limit > defaultRequestRetry {
-			defaultRequestRetry = limit
-		}
-	}
 	if streamReplayDisabled(ctx) {
 		defaultRequestRetry = 0
 	}
@@ -533,13 +526,6 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
-	if limit := m.configuredUpstreamErrorRetryLimit(); limit != -2 {
-		if limit < 0 {
-			defaultRequestRetry = int(^uint(0) >> 1)
-		} else if limit > defaultRequestRetry {
-			defaultRequestRetry = limit
-		}
-	}
 	var lastErr error
 	var preferredUpstreamErr error
 	var selectionCooldownDeadline time.Time
@@ -636,7 +622,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if streamReplayDisabled(ctx) {
 		if replayState := streamReplayStateFromContext(ctx); replayState != nil {
 			ctx = withStreamReplayState(ctx, replayState)
-			if m.configuredUpstreamErrorRetryLimit() == -1 {
+			if m.requestRetryLimit() < 0 {
 				normalized = replayState.filterProviders(normalized)
 			}
 		}
@@ -676,13 +662,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		replayOpts.Metadata = storeStreamReplayStateMetadata(replayOpts.Metadata, replayState)
 		replayState.setReplayScope(replayProviders, authSelectionModelFromOptions(replayOpts, replayReq.Model))
 		ctx = withStreamReplayCoordinator(ctx, func(replayCtx context.Context, cause error) (*cliproxyexecutor.StreamResult, error) {
-			limit := m.configuredUpstreamErrorRetryLimit()
-			if limit == -2 {
-				limit, _, _ = m.retrySettings()
-				if limit < 0 {
-					limit = 0
-				}
-			}
+			limit := m.requestRetryLimit()
 			for {
 				replayState.syncExcludedFromContext(replayCtx)
 				if limit >= 0 && int(replayState.attempts.Load()) >= limit {
@@ -724,17 +704,8 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		})
 	}
 
-	if limit := m.configuredUpstreamErrorRetryLimit(); limit != -2 {
-		if limit < 0 {
-			defaultRequestRetry = int(^uint(0) >> 1)
-		} else if limit > defaultRequestRetry {
-			defaultRequestRetry = limit
-		}
-	}
-	// Replay executions consume the request-wide upstream retry budget. Keep
-	// the legacy retry loop disabled after applying the configured limit above;
-	// otherwise one replay can start an additional retry round and exceed the
-	// finite budget.
+	// Replay executions consume the request-wide retry budget. Keep the outer
+	// retry loop disabled so one replay cannot start another sweep.
 	if streamReplayDisabled(ctx) {
 		defaultRequestRetry = 0
 	}

@@ -161,7 +161,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 		if optional {
 			if os.IsNotExist(err) || errors.Is(err, syscall.EISDIR) {
 				// Missing and optional: return empty config (cloud deploy standby).
-				cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), UpstreamErrorRetryLimit: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
+				cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), RequestRetry: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
 				cfg.NormalizePluginsConfig()
 				cfg.NormalizeClaudeConfig()
 				return cfg, nil
@@ -172,7 +172,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 
 	// In cloud deploy mode (optional=true), if file is empty or contains only whitespace, return empty config.
 	if optional && len(bytes.TrimSpace(data)) == 0 {
-		cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), UpstreamErrorRetryLimit: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
+		cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), RequestRetry: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
 		cfg.NormalizePluginsConfig()
 		cfg.NormalizeClaudeConfig()
 		return cfg, nil
@@ -180,7 +180,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 
 	if errValidate := validateCredentialWeightYAML(data); errValidate != nil {
 		if optional {
-			cfgOptional := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), UpstreamErrorRetryLimit: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
+			cfgOptional := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), RequestRetry: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
 			cfgOptional.NormalizePluginsConfig()
 			cfgOptional.NormalizeClaudeConfig()
 			return cfgOptional, nil
@@ -200,7 +200,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	cfg.DisableCooling = false
 	cfg.SaveCooldownStatus = false
 	cfg.TransientErrorCooldownSeconds = 0
-	cfg.UpstreamErrorRetryLimit = -1
+	cfg.RequestRetry = -1
 	cfg.ProviderTransientRetries = DefaultProviderTransientRetries
 	cfg.DisableImageGeneration = DisableImageGenerationOff
 	cfg.WebsocketAuth = true
@@ -219,7 +219,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	if err != nil {
 		if optional {
 			// In cloud deploy mode, if YAML parsing fails, return empty config instead of error.
-			cfgOptional := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), UpstreamErrorRetryLimit: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
+			cfgOptional := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), RequestRetry: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
 			cfgOptional.NormalizePluginsConfig()
 			cfgOptional.NormalizeClaudeConfig()
 			return cfgOptional, nil
@@ -291,8 +291,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	if cfg.MaxRetryCredentials < 0 {
 		cfg.MaxRetryCredentials = 0
 	}
-	if cfg.UpstreamErrorRetryLimit < -1 {
-		cfg.UpstreamErrorRetryLimit = -1
+	if cfg.RequestRetry < -1 {
+		log.WithField("value", cfg.RequestRetry).Warn("request-retry below -1; clamping to -1")
+		cfg.RequestRetry = -1
 	}
 
 	cfg.NormalizePluginsConfig()

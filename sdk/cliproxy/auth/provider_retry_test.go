@@ -140,8 +140,7 @@ func repeatIDs(id string, n int) []string {
 func newProviderRetryManager(n, upstreamLimit, maxCredentials int, maxInterval time.Duration) *Manager {
 	manager := NewManager(nil, &FillFirstSelector{}, nil)
 	manager.SetConfig(&internalconfig.Config{ProviderTransientRetries: n})
-	manager.SetUpstreamErrorRetryLimit(upstreamLimit)
-	manager.SetRetryConfig(0, maxInterval, maxCredentials)
+	manager.SetRetryConfig(upstreamLimit, maxInterval, maxCredentials)
 	return manager
 }
 
@@ -200,6 +199,7 @@ func TestProviderRetryExampleTable(t *testing.T) {
 		{name: "n0-limit0", n: 0, limit: 0, failA: 5, failB: 5, sweeps: 1, perA: 1, perB: 1, wantErr: true},
 		{name: "n2-limit0", n: 2, limit: 0, failA: 9, failB: 9, sweeps: 1, perA: 3, perB: 3, wantErr: true},
 		{name: "n2-limit1", n: 2, limit: 1, failA: 9, failB: 9, sweeps: 2, perA: 3, perB: 3, wantErr: true},
+		{name: "n2-limit2", n: 2, limit: 2, failA: 9, failB: 9, sweeps: 3, perA: 3, perB: 3, wantErr: true},
 		{name: "n0-limit1", n: 0, limit: 1, failA: 9, failB: 9, sweeps: 2, perA: 1, perB: 1, wantErr: true},
 		{name: "single-n2-limit0", n: 2, limit: 0, single: true, failA: 9, sweeps: 1, perA: 3, wantErr: true},
 		{name: "default-n6-limit0", limit: 0, failA: 20, failB: 20, sweeps: 1, perA: 7, perB: 7, wantErr: true, parsed: true},
@@ -221,8 +221,7 @@ func TestProviderRetryExampleTable(t *testing.T) {
 						}
 						manager = NewManager(nil, &FillFirstSelector{}, nil)
 						manager.SetConfig(cfg)
-						manager.SetUpstreamErrorRetryLimit(tc.limit)
-						manager.SetRetryConfig(0, time.Hour, 0)
+						manager.SetRetryConfig(tc.limit, time.Hour, 0)
 					} else {
 						manager = newProviderRetryManager(tc.n, tc.limit, 0, time.Hour)
 					}
@@ -791,6 +790,41 @@ func TestExecuteProviderRetry_RequestRetryStillAddsSweepsWhenNIsZero(t *testing.
 		t.Fatal("expected terminal error")
 	}
 	requireCallOrder(t, log.snapshot(), repeatIDs(authA.ID, 2))
+}
+
+func TestExecuteProviderRetry_UnlimitedRequestRetryStopsOnSuccess(t *testing.T) {
+	disableTransientCooldown(t)
+	const model = "provider-retry-unlimited"
+	manager := newProviderRetryManager(0, -1, 0, time.Hour)
+	authA := &Auth{ID: "unlimited-a", Provider: "provider-retry-unlimited-a", Status: StatusActive}
+	registerProviderRetryAuth(t, manager, authA, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: authA.Provider, log: log, failRemaining: map[string]int{authA.ID: 3}})
+	if _, err := manager.Execute(context.Background(), []string{authA.Provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	requireCallOrder(t, log.snapshot(), repeatIDs(authA.ID, 4))
+}
+
+func TestExecuteProviderRetry_TerminalCredentialIsNotReselected(t *testing.T) {
+	disableTransientCooldown(t)
+	const model = "provider-retry-terminal-reselect"
+	manager := newProviderRetryManager(0, -1, 0, time.Hour)
+	authA := &Auth{ID: "terminal-a", Provider: "provider-retry-terminal-a", Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	authB := &Auth{ID: "terminal-b", Provider: "provider-retry-terminal-b", Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, authA, model)
+	registerProviderRetryAuth(t, manager, authB, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{
+		provider: authA.Provider,
+		log:      log,
+		onCall:   func(string, int) error { return &Error{HTTPStatus: http.StatusUnauthorized, Message: "nope"} },
+	})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: authB.Provider, log: log, failRemaining: map[string]int{authB.ID: 2}})
+	if _, err := manager.Execute(context.Background(), []string{authA.Provider, authB.Provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID, authB.ID, authB.ID})
 }
 
 type recordingContinuityClock struct {

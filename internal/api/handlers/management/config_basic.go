@@ -285,7 +285,21 @@ func (h *Handler) GetRequestRetry(c *gin.Context) {
 	c.JSON(200, gin.H{"request-retry": h.cfg.RequestRetry})
 }
 func (h *Handler) PutRequestRetry(c *gin.Context) {
-	h.updateIntField(c, func(v int) { h.cfg.RequestRetry = v })
+	var body struct {
+		Value *int `json:"value"`
+	}
+	if errBindJSON := c.ShouldBindJSON(&body); errBindJSON != nil || body.Value == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		return
+	}
+	if *body.Value < -1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "request-retry must be -1 or greater"})
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cfg.RequestRetry = *body.Value
+	h.persistLocked(c)
 }
 
 // Max retry credentials
@@ -302,28 +316,6 @@ func (h *Handler) GetMaxRetryInterval(c *gin.Context) {
 }
 func (h *Handler) PutMaxRetryInterval(c *gin.Context) {
 	h.updateIntField(c, func(v int) { h.cfg.MaxRetryInterval = v })
-}
-
-// Upstream error retry limit
-func (h *Handler) GetUpstreamErrorRetryLimit(c *gin.Context) {
-	c.JSON(200, gin.H{"upstream-error-retry-limit": h.cfg.UpstreamErrorRetryLimit})
-}
-func (h *Handler) PutUpstreamErrorRetryLimit(c *gin.Context) {
-	var body struct {
-		Value *int `json:"value"`
-	}
-	if errBindJSON := c.ShouldBindJSON(&body); errBindJSON != nil || body.Value == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
-		return
-	}
-	if *body.Value < -1 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "upstream-error-retry-limit must be -1 or greater"})
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.cfg.UpstreamErrorRetryLimit = *body.Value
-	h.persistLocked(c)
 }
 
 // ForceModelPrefix

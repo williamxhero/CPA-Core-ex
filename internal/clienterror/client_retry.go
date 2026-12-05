@@ -138,7 +138,7 @@ func isQuotaExhausted(lower string) bool {
 		return true
 	}
 	for _, phrase := range []string{
-		"usage_limit_reached", "quota exhausted",
+		"usage_limit_reached", "quota exhausted", "spend limit", "monthly spend",
 		"usage limit has been reached", "credit balance too low", "insufficient credits",
 		"overage_limit_reached", "no credits remaining", "you've reached your usage limit",
 	} {

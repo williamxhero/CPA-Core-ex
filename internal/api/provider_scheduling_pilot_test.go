@@ -56,6 +56,10 @@ func newPersistentPilotHTTPWithYAML(t *testing.T, allowlist string, retries int,
 	other := sha256.Sum256([]byte(sdkaccess.DefaultAccessProviderName + "\x00second-pilot"))
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
+	requestRetry := retries
+	if requestRetry >= 0 && requestRetry < 1 {
+		requestRetry = 1
+	}
 	yaml := fmt.Sprintf(`access:
   api-keys: [open, second-pilot, outside-pilot]
 management:
@@ -66,9 +70,8 @@ multimedia:
   disable-image-generation: true
 routing:
   retry:
-    request-retry: 1
     max-retry-credentials: %d
-    upstream-error-retry-limit: %d
+    request-retry: %d
     provider-transient-retries: 0
   provider-scheduling:
     mode: enforce
@@ -77,7 +80,7 @@ routing:
     persistent-retry-models: %s
     resources:
       %q: {funding: subscription, max-concurrent: %d}
-%s`, filepath.ToSlash(filepath.Join(dir, "auth")), credentials, retries, caller, other, allowlist, persistentPilotPrimaryResource, slots, pilotYAML)
+%s`, filepath.ToSlash(filepath.Join(dir, "auth")), credentials, requestRetry, caller, other, allowlist, persistentPilotPrimaryResource, slots, pilotYAML)
 	if errWrite := os.WriteFile(path, []byte(yaml), 0600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
