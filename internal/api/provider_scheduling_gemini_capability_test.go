@@ -1,5 +1,7 @@
 package api
 
+// fork-requirement: CORE-17
+
 import (
 	"context"
 	"fmt"

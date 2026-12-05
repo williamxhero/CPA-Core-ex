@@ -1,5 +1,8 @@
 package openai
 
+// fork-requirement: CORE-08
+// fork-requirement: CORE-14
+
 import (
 	"context"
 	"errors"

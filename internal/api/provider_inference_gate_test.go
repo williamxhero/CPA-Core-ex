@@ -1,5 +1,7 @@
 package api
 
+// fork-requirement: CORE-03
+
 import (
 	"bytes"
 	"encoding/json"

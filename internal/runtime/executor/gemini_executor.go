@@ -642,7 +642,14 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 		}
 		if (responseFormat == sdktranslator.FormatClaude || responseFormat == sdktranslator.FormatOpenAI) && !sawFinishReason {
-			truncErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before finishReason", streamTruncated: true}
+			// Always mark truncated so MarkResult skips cooldown. Delivered
+			// output decides whether another credential may retry.
+			truncErr := statusErr{
+				code:                 http.StatusBadGateway,
+				msg:                  "upstream stream closed before finishReason",
+				streamTruncated:      true,
+				streamDeliveredOutput: zeroOutputGuard.Emitted(),
+			}
 			helps.RecordAPIResponseError(ctx, e.cfg, truncErr)
 			if !streamUsage.PublishFailure(ctx, reporter, truncErr) {
 				reporter.PublishFailure(ctx, truncErr)

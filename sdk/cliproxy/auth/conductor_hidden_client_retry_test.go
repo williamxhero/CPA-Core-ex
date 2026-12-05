@@ -20,7 +20,9 @@ func (e hiddenRetryStatusError) Error() string { return e.msg }
 
 func (e hiddenRetryStatusError) StatusCode() int { return e.status }
 
-func TestHiddenCapacityRetryStaysInsideWhenIntervalIsShorterThanCooldown(t *testing.T) {
+func TestHiddenCapacityRetryReturnsWhenIntervalCannotCoverCooldown(t *testing.T) {
+	// Ex: request-retry rounds require a real send. When max-retry-interval
+	// cannot cover credential recovery, return instead of idle 1s spins.
 	manager := NewManager(nil, nil, nil)
 	wait := 2 * time.Second
 	cause := withTrustedRetryAfter(hiddenRetryStatusError{
@@ -40,28 +42,12 @@ func TestHiddenCapacityRetryStaysInsideWhenIntervalIsShorterThanCooldown(t *test
 		10,
 		nil,
 	)
-	if !retry || waitGot != clienterror.HiddenClientRetryGap {
-		t.Fatalf("capacity beyond max-retry-interval must stay inside CPA, got wait=%s retry=%t", waitGot, retry)
-	}
-
-	_, retry = manager.shouldRetryAfterErrorWithAttempted(
-		context.Background(),
-		cliproxyexecutor.Options{},
-		cause,
-		10+clienterror.HiddenClientRetryExtra,
-		nil,
-		"gpt-5.1-codex",
-		time.Second,
-		0,
-		10,
-		nil,
-	)
-	if retry {
-		t.Fatal("hidden capacity retry must stop after the extra budget")
+	if retry || waitGot != 0 {
+		t.Fatalf("capacity beyond max-retry-interval must return, got wait=%s retry=%t", waitGot, retry)
 	}
 }
 
-func TestOverloadBeyondRetryIntervalStaysInsideCPA(t *testing.T) {
+func TestOverloadBeyondRetryIntervalReturns(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	wait := 305 * time.Second
 	cause := withTrustedRetryAfter(hiddenRetryStatusError{
@@ -80,8 +66,8 @@ func TestOverloadBeyondRetryIntervalStaysInsideCPA(t *testing.T) {
 		10,
 		nil,
 	)
-	if !retry || waitGot != clienterror.HiddenClientRetryGap {
-		t.Fatalf("overload beyond max-retry-interval must stay inside CPA, got wait=%s retry=%t", waitGot, retry)
+	if retry || waitGot != 0 {
+		t.Fatalf("overload beyond max-retry-interval must return, got wait=%s retry=%t", waitGot, retry)
 	}
 }
 
@@ -116,7 +102,8 @@ func (e incompleteStreamRequestScopedError) StatusCode() int { return http.Statu
 
 func (incompleteStreamRequestScopedError) IsRequestScoped() bool { return true }
 
-func TestHiddenIncompleteStreamRetryStaysInsideCPA(t *testing.T) {
+func TestHiddenIncompleteStreamRetryReturnsWithoutEligibleSend(t *testing.T) {
+	// With no providers/credentials there is no real send left; Ex returns.
 	manager := NewManager(nil, nil, nil)
 	cause := incompleteStreamRequestScopedError{
 		msg: "stream error: stream disconnected before completion: stream closed before response.completed",
@@ -133,12 +120,12 @@ func TestHiddenIncompleteStreamRetryStaysInsideCPA(t *testing.T) {
 		0,
 		nil,
 	)
-	if !retry || waitGot != clienterror.HiddenClientRetryGap {
-		t.Fatalf("incomplete stream must stay inside CPA, got wait=%s retry=%t", waitGot, retry)
+	if retry || waitGot != 0 {
+		t.Fatalf("incomplete stream without eligible send must return, got wait=%s retry=%t", waitGot, retry)
 	}
 }
 
-func TestHiddenNestedIncompleteStreamRetryStaysInsideCPA(t *testing.T) {
+func TestHiddenNestedIncompleteStreamRetryReturnsWithoutEligibleSend(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	cause := incompleteStreamRequestScopedError{
 		msg: "stream disconnected before completion: stream error: stream disconnected before completion: stream closed before response.completed",
@@ -155,8 +142,8 @@ func TestHiddenNestedIncompleteStreamRetryStaysInsideCPA(t *testing.T) {
 		0,
 		nil,
 	)
-	if !retry || waitGot != clienterror.HiddenClientRetryGap {
-		t.Fatalf("nested incomplete stream must stay inside CPA, got wait=%s retry=%t", waitGot, retry)
+	if retry || waitGot != 0 {
+		t.Fatalf("nested incomplete stream without eligible send must return, got wait=%s retry=%t", waitGot, retry)
 	}
 }
 

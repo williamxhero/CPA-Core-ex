@@ -1,5 +1,7 @@
 package cliproxy
 
+// fork-requirement: CORE-12
+
 import (
 	"context"
 	"strings"

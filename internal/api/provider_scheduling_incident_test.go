@@ -1,5 +1,7 @@
 package api
 
+// fork-requirement: CORE-06
+
 import (
 	"crypto/sha256"
 	"fmt"
@@ -180,12 +182,16 @@ routing:
 	if a.Load() != 1 || b.Load() != 0 || c.Load() != 1 {
 		t.Fatalf("initial real rejection and paid fallback: %d/%d/%d", a.Load(), b.Load(), c.Load())
 	}
+	// Healthy fallback makes WHAM confirmation async so the paid route can
+	// answer immediately; wait for the durable pause before the next pick.
+	deadline := time.Now().Add(5 * time.Second)
+	for quotaReads.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	f.handler.WaitCodexQuotaConfirmations()
 	call("open", 200)
 	if a.Load() != 1 || b.Load() != 0 || c.Load() != 2 {
 		t.Fatalf("recorded quota must skip A and expired B: %d/%d/%d", a.Load(), b.Load(), c.Load())
-	}
-	if calls := quotaReads.Load(); calls != 1 {
-		t.Fatalf("expected one separate quota confirmation, got %d", calls)
 	}
 	deny := call("limited", 503)
 	if a.Load() != 1 || b.Load() != 0 || c.Load() != 2 {

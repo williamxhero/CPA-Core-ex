@@ -188,6 +188,8 @@ func TestClaudeStreamOutputCommitBoundary(t *testing.T) {
 		{"text delta", `{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}`, true},
 		{"tool call", `{"type":"content_block_start","content_block":{"type":"tool_use","id":"call_1","name":"run","input":{}}}`, true},
 		{"completed empty message", `{"type":"message_stop"}`, true},
+		{"truncated response.created object", `{"type":"response.created"`, false},
+		{"opaque non-json text", `hello from upstream`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := streamPayloadCommitsOutput([]byte("data: " + tc.payload + "\n\n")); got != tc.commits {

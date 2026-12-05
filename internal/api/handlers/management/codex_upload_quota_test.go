@@ -1,5 +1,7 @@
 package management
 
+// fork-requirement: CORE-20
+
 import (
 	"bytes"
 	"context"

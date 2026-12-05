@@ -196,6 +196,9 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 	if doc != nil {
 		rawJSON = doc.Bytes()
 	}
+	if errMarker := helps.ValidateCodexSessionInstructionMarker(rawJSON, from); errMarker != nil {
+		return nil, nil, errMarker
+	}
 	wireBody := rawJSON
 	// The pilot has one scheduler-owned business send per dispatch. Use
 	// identity encoding rather than the legacy status-triggered zstd resend.

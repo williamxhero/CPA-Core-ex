@@ -1,5 +1,7 @@
 package resourcecatalog_test
 
+// fork-requirement: CORE-03
+
 import (
 	"encoding/json"
 	"errors"
@@ -197,6 +199,42 @@ func TestProviderGateAdmissionIsolation(t *testing.T) {
 	if _, err := c.ApplyGate(op); !errors.Is(err, resourcecatalog.ErrOperationConflict) {
 		t.Fatal("opID replay accepted a different operation body", err)
 	}
+}
+
+func TestAdmitInferenceFencesUnknownAttributionDuringExternalPause(t *testing.T) {
+	catalog, _, _ := providerFixture(t, 2)
+	groups := providerGroups(t, catalog)
+	unrelated := credentialBinding(groups[1], 1)
+	stale := unrelated
+	stale.Scope.BootEpoch = "stale-boot"
+	assertAdmission := func(wantUnknown error) {
+		t.Helper()
+		if err := catalog.AdmitInference(nil, "model"); !errors.Is(err, wantUnknown) {
+			t.Errorf("unattributed admission = %v, want %v", err, wantUnknown)
+		}
+		if err := catalog.AdmitInference(&stale, "model"); !errors.Is(err, wantUnknown) {
+			t.Errorf("stale attribution admission = %v, want %v", err, wantUnknown)
+		}
+		if err := catalog.AdmitInference(&unrelated, "model"); err != nil {
+			t.Errorf("independent current credential was blocked: %v", err)
+		}
+	}
+	assertAdmission(nil)
+	op := providerOperation(groups[0], "external-owner", 0)
+	paused, err := catalog.ApplyGate(op)
+	if err != nil || !paused.Durable || !paused.Applied {
+		t.Fatalf("external pause was not applied: %+v, %v", paused, err)
+	}
+	assertAdmission(resourcecatalog.ErrConflict)
+
+	op.OpID = "7ee26bfc-a9ab-4ad9-bb41-d76ab49b6e3d"
+	op.ExpectedRevision = paused.AppliedRevision
+	op.Action = "clear"
+	cleared, err := catalog.ApplyGate(op)
+	if err != nil || !cleared.Durable || !cleared.Applied {
+		t.Fatalf("external pause was not cleared: %+v, %v", cleared, err)
+	}
+	assertAdmission(nil)
 }
 
 func TestProviderGateBindingRejectsIncomplete(t *testing.T) {

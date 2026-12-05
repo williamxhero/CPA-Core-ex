@@ -3,7 +3,6 @@ package config
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 
@@ -32,66 +31,107 @@ func SaveConfigPreserveCommentsLegacyManagement(configFile string, cfg *Config, 
 }
 
 func saveConfigPreserveComments(configFile string, cfg *Config, managementJSON, legacyManagement bool, migrateV8 ...bool) error {
-	persistCfg := cfg
-	migrating := len(migrateV8) > 0 && migrateV8[0]
-	// Load original YAML as a node tree to preserve comments and ordering.
-	data, err := os.ReadFile(configFile)
+	var (
+		migrated      *Config
+		commented     []ArchivedV8Section
+		nextSourceRef string
+		updates       map[*ResourceBinding]ResourceBinding
+		nextRows      resourceSourceReceipt
+	)
+	err := withConfigFile(configFile, configWrite, func(file *lockedConfigFile) error {
+		data, cfgAfter, sections, sourceRef, projectionUpdates, rows, errRender := renderConfigSave(file.snapshot.data, cfg, managementJSON, legacyManagement, len(migrateV8) > 0 && migrateV8[0])
+		if errRender != nil {
+			return errRender
+		}
+		if _, errWrite := file.replace(data); errWrite != nil {
+			return errWrite
+		}
+		migrated, commented = cfgAfter, sections
+		nextSourceRef, updates, nextRows = sourceRef, projectionUpdates, rows
+		return nil
+	})
 	if err != nil {
 		return err
 	}
+	WarnUnrecognizedV8Sections(commented)
+	if !legacyManagement {
+		// Publish provenance only after the write succeeds.
+		cfg.ResourceCatalog.sourceDocument = nextSourceRef
+		cfg.ResourceCatalog.sourceRows = nextRows
+		for binding, next := range updates {
+			*binding = next
+		}
+	}
+	if migrated != nil {
+		// Keep runtime-only values intact and publish scope only after the write succeeds.
+		cfg.OAuthOnlyFields = migrated.OAuthOnlyFields
+	}
+	return nil
+}
 
-	var original yaml.Node
-	if err = yaml.Unmarshal(data, &original); err != nil {
-		return err
+// renderConfigSave produces the document a save writes plus the derived state a
+// successful write may publish. Nothing here touches the destination file.
+func renderConfigSave(data []byte, persistCfg *Config, managementJSON, legacyManagement, migrating bool) ([]byte, *Config, []ArchivedV8Section, string, map[*ResourceBinding]ResourceBinding, resourceSourceReceipt, error) {
+	docs, err := decodeConfigStream(data)
+	if err != nil {
+		return nil, nil, nil, "", nil, nil, err
 	}
-	if original.Kind != yaml.DocumentNode || len(original.Content) == 0 {
-		return fmt.Errorf("invalid yaml document structure")
+	if len(docs) == 0 || docs[0].Content[0].Kind != yaml.MappingNode {
+		return nil, nil, nil, "", nil, nil, fmt.Errorf("expected root mapping node")
 	}
-	if original.Content[0] == nil || original.Content[0].Kind != yaml.MappingNode {
-		return fmt.Errorf("expected root mapping node")
-	}
+	original := docs[0]
+
 	layout := deepCopyNode(original.Content[0])
 	sourceRef, errSource := resourceDocumentSourceRef(layout)
 	if errSource != nil {
-		return errSource
+		return nil, nil, nil, "", nil, nil, errSource
 	}
 	var expectedRef string
-	if cfg != nil {
-		expectedRef = cfg.ResourceCatalog.sourceDocument
+	if persistCfg != nil {
+		expectedRef = persistCfg.ResourceCatalog.sourceDocument
 	}
 	if !legacyManagement && sourceRef != expectedRef {
-		return fmt.Errorf("resource source changed; reload before saving")
+		return nil, nil, nil, "", nil, nil, fmt.Errorf("resource source changed; reload before saving")
 	}
 	flat, err := flattenV8(layout)
 	if err != nil {
-		return err
+		return nil, nil, nil, "", nil, nil, err
 	}
-	original.Content[0] = flat
 	layout = expandConfigAliases(layout)
 	migrateDeprecatedRetryKeys(layout)
 	migrating = migrating || IsV8ConfigLayout(layout)
+	var originalSecrets map[string]bool
+	if migrating {
+		// The runtime may hold a hash while the locked snapshot still holds
+		// plaintext. Keep those candidates before the merge replaces them.
+		originalSecrets, _, _ = inspectConfigSecrets(docs)
+	}
+	original.Content[0] = flat
 
 	// Marshal the current cfg to YAML, then unmarshal to a yaml.Node we can merge from.
 	rendered, err := yaml.Marshal((*legacyConfig)(persistCfg))
 	if err != nil {
-		return err
+		return nil, nil, nil, "", nil, nil, err
 	}
 	var generated yaml.Node
 	if err = yaml.Unmarshal(rendered, &generated); err != nil {
-		return err
+		return nil, nil, nil, "", nil, nil, err
 	}
 	if generated.Kind != yaml.DocumentNode || len(generated.Content) == 0 || generated.Content[0] == nil {
-		return fmt.Errorf("invalid generated yaml structure")
+		return nil, nil, nil, "", nil, nil, fmt.Errorf("invalid generated yaml structure")
 	}
 	if generated.Content[0].Kind != yaml.MappingNode {
-		return fmt.Errorf("expected generated root mapping node")
+		return nil, nil, nil, "", nil, nil, fmt.Errorf("expected generated root mapping node")
 	}
 
-	if !legacyManagement {
+	if !legacyManagement && persistCfg != nil {
 		// Native keys are still projected later. Validate only plugin changes here.
 		var current yaml.Node
 		if errDecode := yaml.Unmarshal(data, &current); errDecode != nil {
-			return errDecode
+			return nil, nil, nil, "", nil, nil, errDecode
+		}
+		if len(current.Content) == 0 || current.Content[0] == nil {
+			return nil, nil, nil, "", nil, nil, fmt.Errorf("expected root mapping node")
 		}
 		if plugins := yamlPath(generated.Content[0], "plugins.configs"); plugins != nil {
 			setYAMLPath(current.Content[0], "plugins.configs", deepCopyNode(plugins))
@@ -100,15 +140,15 @@ func saveConfigPreserveComments(configFile string, cfg *Config, managementJSON, 
 		}
 		proposed, errMarshal := yaml.Marshal(&current)
 		if errMarshal != nil {
-			return errMarshal
+			return nil, nil, nil, "", nil, nil, errMarshal
 		}
-		if errValidate := ValidateResourceManagementUpdate(data, proposed, cfg); errValidate != nil {
-			return errValidate
+		if errValidate := ValidateResourceManagementUpdate(data, proposed, persistCfg); errValidate != nil {
+			return nil, nil, nil, "", nil, nil, errValidate
 		}
 	}
-	if managementJSON {
-		if err = restoreResourceManagementReferences(generated.Content[0], cfg.ResourceCatalog.sourceRows); err != nil {
-			return err
+	if managementJSON && persistCfg != nil {
+		if err = restoreResourceManagementReferences(generated.Content[0], persistCfg.ResourceCatalog.sourceRows); err != nil {
+			return nil, nil, nil, "", nil, nil, err
 		}
 	}
 
@@ -129,12 +169,19 @@ func saveConfigPreserveComments(configFile string, cfg *Config, managementJSON, 
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "devin", "sensitive-words-replace")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "devin", "sensitive-patterns-replace")
 	replacePluginConfigsSubtree(original.Content[0], generated.Content[0])
+	if persistCfg != nil && persistCfg.Claude.OAuthIncludeCreateAPIKey == nil {
+		deleteYAMLPath(original.Content[0], "claude.oauth-include-create-api-key")
+	}
 
 	// Merge generated into original in-place, preserving comments/order of existing nodes.
 	mergeMappingPreserve(original.Content[0], generated.Content[0])
 	projection := make(resourceSaveProjection)
-	if err = restoreV8Layout(original.Content[0], layout, data, generated.Content[0], projection, cfg.ResourceCatalog.sourceRows, !legacyManagement); err != nil {
-		return err
+	var receipt resourceSourceReceipt
+	if persistCfg != nil {
+		receipt = persistCfg.ResourceCatalog.sourceRows
+	}
+	if err = restoreV8Layout(original.Content[0], layout, data, generated.Content[0], projection, receipt, !legacyManagement); err != nil {
+		return nil, nil, nil, "", nil, nil, err
 	}
 	if !migrating {
 		// Keep historical client fields at their original legacy paths. Otherwise
@@ -150,118 +197,82 @@ func saveConfigPreserveComments(configFile string, cfg *Config, managementJSON, 
 	}
 	NormalizeCollectionNodeStyles(original.Content[0])
 
-	// Encode and validate the layout before opening the destination for writing.
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err = enc.Encode(&original); err != nil {
-		_ = enc.Close()
-		return err
+	// Encode and validate before writing, without normalizing subsequent documents.
+	data, err = encodeConfigDocument(original, data, docs)
+	if err != nil {
+		return nil, nil, nil, "", nil, nil, err
 	}
-	if err = enc.Close(); err != nil {
-		return err
-	}
-	data = NormalizeCommentIndentation(buf.Bytes())
 	var migrated *Config
+	var commented []ArchivedV8Section
 	if migrating {
-		data, _, err = NormalizeConfigLayout(data, true)
+		normalized, _, sections, errNormalize := normalizeConfigLayoutForSave(data, true, originalSecrets)
+		if errNormalize != nil {
+			return nil, nil, nil, "", nil, nil, errNormalize
+		}
+		if errValidate := ValidateConfigSave(data, normalized); errValidate != nil {
+			return nil, nil, nil, "", nil, nil, errValidate
+		}
+		data, commented = normalized, sections
+	}
+	closed, errDecode := decodeConfigStream(data)
+	if errDecode != nil {
+		return nil, nil, nil, "", nil, nil, errDecode
+	}
+	if len(closed) != len(docs) {
+		return nil, nil, nil, "", nil, nil, fmt.Errorf("save changed the number of config documents")
+	}
+	migrated = new(Config)
+	if err = closed[0].Decode(migrated); err != nil {
+		return nil, nil, nil, "", nil, nil, fmt.Errorf("decode saved config: %w", err)
+	}
+	if !migrating {
+		migrated = nil
+	}
+
+	// Prepare resource provenance before I/O; the caller publishes it after the write.
+	var nextSourceRef string
+	var updates map[*ResourceBinding]ResourceBinding
+	var nextRows resourceSourceReceipt
+	if !legacyManagement && persistCfg != nil {
+		nextSourceRef, updates, err = projection.prepare(persistCfg, data)
 		if err != nil {
-			return err
+			return nil, nil, nil, "", nil, nil, err
 		}
-		migrated = new(Config)
-		if err = yaml.Unmarshal(data, migrated); err != nil {
-			return fmt.Errorf("decode migrated config: %w", err)
-		}
+		nextRows = resourceSourceRows(persistCfg, updates)
 	}
-	if legacyManagement {
-		if err = os.WriteFile(configFile, data, 0600); err != nil {
-			return err
-		}
-		if migrated != nil {
-			cfg.OAuthOnlyFields = migrated.OAuthOnlyFields
-		}
-		return nil
-	}
-	nextSourceRef, updates, errProjection := projection.prepare(cfg, data)
-	if errProjection != nil {
-		return errProjection
-	}
-	nextRows := resourceSourceRows(cfg, updates)
-	if err = os.WriteFile(configFile, data, 0600); err != nil {
-		return err
-	}
-	cfg.ResourceCatalog.sourceDocument = nextSourceRef
-	cfg.ResourceCatalog.sourceRows = nextRows
-	for binding, next := range updates {
-		*binding = next
-	}
-	if migrated != nil {
-		// Keep runtime-only values intact and publish scope only after the write succeeds.
-		cfg.OAuthOnlyFields = migrated.OAuthOnlyFields
-	}
-	return nil
+	return data, migrated, commented, nextSourceRef, updates, nextRows, nil
 }
 
 // SaveConfigPreserveCommentsUpdateNestedScalar updates a nested scalar key path like ["a","b"]
 // while preserving comments and positions.
 func SaveConfigPreserveCommentsUpdateNestedScalar(configFile string, path []string, value string) error {
-	data, err := os.ReadFile(configFile)
-	if err != nil {
-		return err
+	if len(path) == 0 {
+		return fmt.Errorf("config scalar path must not be empty")
 	}
-	data, err = updateNestedScalarYAML(data, path, value)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(configFile, data, 0600)
-}
-
-// updateNestedScalarYAML returns data with the nested scalar key path like ["a","b"] set to
-// value, preserving comments and positions.
-func updateNestedScalarYAML(data []byte, path []string, value string) ([]byte, error) {
-	var root yaml.Node
-	if errUnmarshal := yaml.Unmarshal(data, &root); errUnmarshal != nil {
-		return nil, errUnmarshal
-	}
-	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
-		return nil, fmt.Errorf("invalid yaml document structure")
-	}
-	// Resolve aliases and merge keys before updating a path. Otherwise replacing
-	// an alias with a mapping drops inherited siblings or mutates a shared anchor.
-	var decoded map[string]any
-	if errDecode := root.Decode(&decoded); errDecode != nil {
-		return nil, errDecode
-	}
-	root.Content[0] = expandConfigAliases(root.Content[0])
-	node := root.Content[0]
-	// descend mapping nodes following path
-	for i, key := range path {
-		if i == len(path)-1 {
-			// set final scalar
-			v := getOrCreateMapValue(node, key)
-			v.Kind = yaml.ScalarNode
-			v.Tag = "!!str"
-			v.Value = value
-		} else {
-			next := getOrCreateMapValue(node, key)
-			if next.Kind != yaml.MappingNode {
-				next.Kind = yaml.MappingNode
-				next.Tag = "!!map"
-			}
-			node = next
+	return withConfigFile(configFile, configWrite, func(file *lockedConfigFile) error {
+		data := file.snapshot.data
+		docs, errDecode := decodeConfigStream(data)
+		if errDecode != nil {
+			return errDecode
 		}
-	}
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if errEncode := enc.Encode(&root); errEncode != nil {
-		_ = enc.Close()
-		return nil, errEncode
-	}
-	if errClose := enc.Close(); errClose != nil {
-		return nil, errClose
-	}
-	return NormalizeCommentIndentation(buf.Bytes()), nil
+		if len(docs) == 0 || docs[0].Content[0].Kind != yaml.MappingNode {
+			return fmt.Errorf("expected root mapping node")
+		}
+		setConfigScalar(docs[0].Content[0], path, value)
+		updated, errEncode := encodeConfigDocument(docs[0], data, docs)
+		if errEncode != nil {
+			return errEncode
+		}
+		closed, errParse := decodeConfigStream(updated)
+		if errParse != nil {
+			return errParse
+		}
+		if len(closed) != len(docs) {
+			return fmt.Errorf("save changed the number of config documents")
+		}
+		_, errWrite := file.replace(updated)
+		return errWrite
+	})
 }
 
 // NormalizeCommentIndentation removes indentation from standalone YAML comment lines to keep them left aligned.
@@ -547,15 +558,19 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		return false
 	}
 
-	// Pointer-backed booleans (such as cache-user-id and disable-cooling): explicit false is meaningful and must be preserved.
-	if len(path) > 0 && (path[len(path)-1] == "cache-user-id" || path[len(path)-1] == "disable-cooling") && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
+	// Pointer-backed booleans (such as cache-user-id, disable-cooling, and oauth-include-create-api-key): explicit values are meaningful and must be preserved.
+	if len(path) > 0 && (path[len(path)-1] == "cache-user-id" || path[len(path)-1] == "disable-cooling" || path[len(path)-1] == "oauth-include-create-api-key") && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
 		return false
 	}
 
-	// A parent mapping carrying an explicit session-date-pin-days value must
-	// survive the zero-value check below, or the new key is never written.
+	// A parent mapping carrying an explicit session-date-pin-days or
+	// oauth-include-create-api-key value must survive the zero-value check below,
+	// or the new key is never written.
 	if node != nil && node.Kind == yaml.MappingNode {
 		if pinIdx := findMapKeyIndex(node, "session-date-pin-days"); pinIdx >= 0 {
+			return false
+		}
+		if scopeIdx := findMapKeyIndex(node, "oauth-include-create-api-key"); scopeIdx >= 0 {
 			return false
 		}
 	}

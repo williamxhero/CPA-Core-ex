@@ -1,5 +1,7 @@
 package cliproxy
 
+// fork-requirement: CORE-11
+
 import (
 	"fmt"
 	"io"
