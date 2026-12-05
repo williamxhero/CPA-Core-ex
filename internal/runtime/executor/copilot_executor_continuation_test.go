@@ -19,11 +19,37 @@ import (
 	tr "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
+func TestCopilotStandaloneConcreteContinuationFastPath(t *testing.T) {
+	payload := []byte(`{"messages":[{"role":"user","content":"` + strings.Repeat("x", 256<<10) + `"}]}`)
+	for _, tc := range []struct {
+		name  string
+		cfg   *config.Config
+		model string
+	}{
+		{"default", nil, "gpt-5.3-codex"},
+		{"thinking_suffix", &config.Config{}, "copilot/gpt-5.3-codex(high)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewCopilotExecutor(tc.cfg)
+			req := x.Request{Model: tc.model, Payload: payload}
+			opts := x.Options{SourceFormat: tr.FormatOpenAI}
+			var owner string
+			allocs := testing.AllocsPerRun(5, func() { owner = e.ContinuationAuth(req, opts) })
+			if owner != "" || allocs != 0 {
+				t.Fatalf("ordinary model continuation owner = %q, allocations = %v; want empty owner and zero allocations", owner, allocs)
+			}
+		})
+	}
+}
+
 func TestCopilotPlannedRouteCannotOutliveCatalog(t *testing.T) {
 	e := NewCopilotExecutor(nil)
 	a := copilotTestAuth(t, "account", "claude-opus-5", copilot.Chat)
 	req := x.Request{Model: "claude-opus-5", Payload: []byte(`{"messages":[]}`)}
-	opts := e.PlanRequestRoute(a, req, x.Options{SourceFormat: tr.FormatOpenAI})
+	opts, errPlan := e.PlanRequestRoute(t.Context(), a, req, x.Options{SourceFormat: tr.FormatOpenAI}, false)
+	if errPlan != nil {
+		t.Fatal(errPlan)
+	}
 	plan := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
 	plan.expiresAt = time.Unix(1, 0)
 	opts.Metadata[copilotRouteKey] = plan
@@ -64,7 +90,11 @@ func TestCopilotResponsesHistoryForChat(t *testing.T) {
 		t.Run(fmt.Sprint("stream=", stream), func(t *testing.T) {
 			e := NewCopilotExecutor(nil)
 			a := copilotTestAuth(t, "account", model, copilot.Responses)
-			opts := x.Options{SourceFormat: tr.FormatOpenAI, Metadata: map[string]any{x.CanonicalSessionIDMetadataKey: "session", x.CallerScopeMetadataKey: "caller"}}
+			opts := x.Options{SourceFormat: tr.FormatOpenAI, Metadata: map[string]any{
+				x.CanonicalSessionIDMetadataKey: "session",
+				x.CallerScopeMetadataKey:        "caller",
+				x.RequestedModelMetadataKey:     "coding",
+			}}
 			doc := ojson.NewDocString(`{"messages":[{"role":"user","content":"lookup"}]}`)
 			upstream := answer
 			if stream {
@@ -78,7 +108,7 @@ func TestCopilotResponsesHistoryForChat(t *testing.T) {
 			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(upstream)), Request: r}, nil
 			}))
-			req := x.Request{Model: model, Payload: doc.Bytes()}
+			req := x.Request{Model: copilot.ModelPrefix + model, Payload: doc.Bytes()}
 			if stream {
 				res, err := e.ExecuteStream(ctx, a, req, opts)
 				if err != nil {
@@ -104,7 +134,7 @@ func TestCopilotResponsesHistoryForChat(t *testing.T) {
 			prepare := func(cfg *config.Config, options x.Options) ojson.Result {
 				t.Helper()
 				n := helps.PayloadConfigEvaluationCount()
-				p, err := e.WithConfig(cfg).prepare(ctx, a, x.Request{Model: model, Payload: doc.Bytes()}, options, stream, false)
+				p, err := e.WithConfig(cfg).prepare(ctx, a, x.Request{Model: req.Model, Payload: doc.Bytes()}, options, stream, false)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -129,6 +159,7 @@ func TestCopilotResponsesHistoryForChat(t *testing.T) {
 				t.Fatal("lost final payload edits")
 			}
 			cfg.Payload.Filter = nil
+			cfg.Payload.Override[0].Models = []config.PayloadModelRule{{Name: req.Model}}
 			cfg.Payload.Override[0].Params = map[string]any{"model": "mai-code-2"}
 			wire = prepare(cfg, opts)
 			if wire.Get("model").String() != "mai-code-2" || strings.Contains(wire.Raw, "TEST-PRIVATE") {

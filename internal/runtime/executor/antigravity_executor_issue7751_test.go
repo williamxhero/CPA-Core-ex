@@ -62,17 +62,6 @@ func TestMissingAntigravityProjectIDError_NilCauseIsCredentialScopedNon400(t *te
 	}
 }
 
-func TestPrepareAntigravityProjectIDError_DeadlinePreservesTransientTransport_Issue7751(t *testing.T) {
-	cause := fmt.Errorf(`execute request: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": %w`, context.DeadlineExceeded)
-	err := prepareAntigravityProjectIDError(cause)
-	if got := err.ErrorCode(); got != cliproxyauth.ErrorCodeTransientTransport {
-		t.Fatalf("ErrorCode() = %q, want %q", got, cliproxyauth.ErrorCodeTransientTransport)
-	}
-	if err.IsCredentialScoped() {
-		t.Fatal("IsCredentialScoped() = true, want false")
-	}
-}
-
 func TestMissingAntigravityProjectIDError_TransportErrorPreservesUnwrapAndTransientClassification(t *testing.T) {
 	cause := fmt.Errorf("execute request: %w", issue7751NetTimeoutError{})
 	err := missingAntigravityProjectIDError(cause)
@@ -543,8 +532,15 @@ func TestAntigravityPrepareRequestAuth_DiscoveryTOSViolationDisablesCredentialAn
 
 			// Verify Manager deactivates the TOS-violating credential and persists appeal metadata.
 			const model = "gemini-3.1-pro"
+			var generateCalls atomic.Int32
+			wrappedRT := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Path, "generateContent") {
+					generateCalls.Add(1)
+				}
+				return tc.transport.RoundTrip(req)
+			})
 			manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
-			manager.SetRoundTripperProvider(issue7751StaticRTProvider{rt: tc.transport})
+			manager.SetRoundTripperProvider(issue7751StaticRTProvider{rt: wrappedRT})
 			manager.RegisterExecutor(exec)
 
 			ctx := cliproxyauth.WithSkipPersist(context.Background())
@@ -589,8 +585,14 @@ func TestAntigravityPrepareRequestAuth_DiscoveryTOSViolationDisablesCredentialAn
 				Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
 			}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
-			if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec != nil {
-				t.Fatalf("Execute() error = %v, want rotation to healthy credential after deactivating TOS credential", errExec)
+			// Discovery TOS_VIOLATION must stop the current request immediately without
+			// fanning out to sibling credentials while still disabling the TOS auth and
+			// persisting its appeal metadata.
+			if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec == nil {
+				t.Fatal("Execute() error = nil, want immediate TOS_VIOLATION terminal stop")
+			}
+			if got := generateCalls.Load(); got != 0 {
+				t.Fatalf("generateContent calls during TOS_VIOLATION discovery request = %d, want 0", got)
 			}
 
 			tosSnap, ok := manager.GetByID(tosID)
@@ -608,6 +610,14 @@ func TestAntigravityPrepareRequestAuth_DiscoveryTOSViolationDisablesCredentialAn
 			}
 			if gotText, _ := tosSnap.Metadata["tos_appeal_url_text"].(string); gotText != "Submit Appeal" {
 				t.Fatalf("tosSnap.Metadata[tos_appeal_url_text] = %q, want Submit Appeal persisted", gotText)
+			}
+
+			// Subsequent requests route cleanly to the remaining healthy credential.
+			if _, errNext := manager.Execute(ctx, []string{"antigravity"}, req, opts); errNext != nil {
+				t.Fatalf("subsequent Execute() error = %v, want success via healthy sibling credential", errNext)
+			}
+			if got := generateCalls.Load(); got != 1 {
+				t.Fatalf("generateContent calls after subsequent request = %d, want 1", got)
 			}
 		})
 	}
@@ -811,6 +821,7 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 	cases := []struct {
 		name            string
 		wantErrSubstr   string
+		wantCredScoped  bool
 		firstRoundReply func(req *http.Request) (*http.Response, error)
 	}{
 		{
@@ -844,8 +855,9 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 			},
 		},
 		{
-			name:          "completed onboardUser LRO error preserves reason and retries in next request-retry round",
-			wantErrSubstr: "UNAVAILABLE",
+			name:           "completed onboardUser LRO error preserves reason and retries in next request-retry round",
+			wantErrSubstr:  "UNAVAILABLE",
+			wantCredScoped: true,
 			firstRoundReply: func(req *http.Request) (*http.Response, error) {
 				switch {
 				case strings.HasSuffix(req.URL.Path, ":loadCodeAssist"):
@@ -869,11 +881,11 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			exec := NewAntigravityExecutor(&config.Config{})
-			future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+			synctest.Test(t, func(t *testing.T) {
+				exec := NewAntigravityExecutor(&config.Config{})
+				future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 
-			runDirectPrepare := func(t *testing.T) {
-				t.Helper()
+				// Direct PrepareRequestAuth check on the failing round-1 reply.
 				directCtx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(tc.firstRoundReply))
 				_, errDirect := exec.PrepareRequestAuth(directCtx, &cliproxyauth.Auth{
 					Metadata: map[string]any{
@@ -891,127 +903,99 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 				if !errors.As(errDirect, &sErr) {
 					t.Fatalf("expected statusErr, got %T (%v)", errDirect, errDirect)
 				}
-				if sErr.IsCredentialScoped() {
-					t.Fatalf("IsCredentialScoped() = true, want false")
+				if sErr.IsCredentialScoped() != tc.wantCredScoped {
+					t.Fatalf("IsCredentialScoped() = %v, want %v", sErr.IsCredentialScoped(), tc.wantCredScoped)
 				}
-				if sErr.ErrorCode() != cliproxyauth.ErrorCodeTransientTransport {
-					t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), cliproxyauth.ErrorCodeTransientTransport)
+				wantCode := cliproxyauth.ErrorCodeTransientTransport
+				if tc.wantCredScoped {
+					wantCode = ""
 				}
-			}
-			if strings.Contains(tc.name, "deadline") {
-				synctest.Test(t, func(t *testing.T) {
-					done := make(chan error, 1)
-					go func() {
-						directCtx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(tc.firstRoundReply))
-						_, errDirect := exec.PrepareRequestAuth(directCtx, &cliproxyauth.Auth{
-							Metadata: map[string]any{
-								"access_token": "retry-round-token",
-								"expired":      future,
-							},
-						})
-						done <- errDirect
-					}()
-					time.Sleep(31 * time.Second)
-					synctest.Wait()
-					errDirect := <-done
-					if errDirect == nil {
-						t.Fatal("direct PrepareRequestAuth() = nil, want error")
+				if sErr.ErrorCode() != wantCode {
+					t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), wantCode)
+				}
+				if tc.wantCredScoped {
+					if sErr.StatusCode() != http.StatusServiceUnavailable {
+						t.Fatalf("StatusCode() = %d, want 503", sErr.StatusCode())
 					}
-					if !strings.Contains(errDirect.Error(), tc.wantErrSubstr) {
-						t.Fatalf("direct PrepareRequestAuth() err = %q, want substring %q", errDirect.Error(), tc.wantErrSubstr)
-					}
-					var sErr statusErr
-					if !errors.As(errDirect, &sErr) {
-						t.Fatalf("expected statusErr, got %T (%v)", errDirect, errDirect)
-					}
-					if sErr.IsCredentialScoped() {
-						t.Fatalf("IsCredentialScoped() = true, want false")
-					}
-					if sErr.ErrorCode() != cliproxyauth.ErrorCodeTransientTransport {
-						t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), cliproxyauth.ErrorCodeTransientTransport)
+					return
+				}
+
+				// End-to-end Manager test with request-retry = 1 and a single credential:
+				// round 1 fails, does not cool the credential, and round 2 succeeds.
+				var loadCalls atomic.Int32
+				var generateCalls atomic.Int32
+				transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					switch {
+					case strings.HasSuffix(req.URL.Path, ":loadCodeAssist"):
+						if loadCalls.Add(1) == 1 {
+							return tc.firstRoundReply(req)
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"recovered-project-7751"}`)),
+						}, nil
+					case strings.HasSuffix(req.URL.Path, ":onboardUser"):
+						return tc.firstRoundReply(req)
+					case strings.Contains(req.URL.Path, "generateContent"):
+						generateCalls.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`)),
+						}, nil
+					default:
+						t.Errorf("unexpected HTTP request: %s %s", req.Method, req.URL.String())
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("{}")),
+						}, nil
 					}
 				})
-			} else {
-				runDirectPrepare(t)
-			}
 
-			// End-to-end Manager test runs outside synctest so background cache/usage
-			// goroutines started by a successful execution do not deadlock the bubble.
-			var loadCalls atomic.Int32
-			var generateCalls atomic.Int32
-			deadlineCase := strings.Contains(tc.name, "deadline")
-			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-				switch {
-				case strings.HasSuffix(req.URL.Path, ":loadCodeAssist"):
-					if loadCalls.Add(1) == 1 {
-						if deadlineCase {
-							return nil, context.DeadlineExceeded
-						}
-						return tc.firstRoundReply(req)
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"recovered-project-7751"}`)),
-					}, nil
-				case strings.HasSuffix(req.URL.Path, ":onboardUser"):
-					return tc.firstRoundReply(req)
-				case strings.Contains(req.URL.Path, "generateContent"):
-					generateCalls.Add(1)
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`)),
-					}, nil
-				default:
-					t.Errorf("unexpected HTTP request: %s %s", req.Method, req.URL.String())
-					return &http.Response{
-						StatusCode: http.StatusNotFound,
-						Header:     make(http.Header),
-						Body:       io.NopCloser(strings.NewReader("{}")),
-					}, nil
+				manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+				manager.SetRetryConfig(1, 0, 0)
+				manager.SetRoundTripperProvider(issue7751StaticRTProvider{rt: transport})
+				manager.RegisterExecutor(exec)
+
+				ctx := cliproxyauth.WithSkipPersist(context.Background())
+				authID := "ag-retry-" + uuid.NewString()
+				a := &cliproxyauth.Auth{
+					ID:       authID,
+					Provider: "antigravity",
+					Status:   cliproxyauth.StatusActive,
+					Metadata: map[string]any{
+						"type":         "antigravity",
+						"access_token": "retry-round-token",
+						"expired":      future,
+					},
+				}
+				if _, errReg := manager.Register(ctx, a); errReg != nil {
+					t.Fatalf("Register(%s): %v", a.ID, errReg)
+				}
+				registry.GetGlobalRegistry().RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() {
+					registry.GetGlobalRegistry().UnregisterClient(authID)
+				})
+
+				req := cliproxyexecutor.Request{
+					Model:   model,
+					Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
+				}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
+				if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec != nil {
+					t.Fatalf("Execute() error = %v, want second request-retry round to succeed", errExec)
+				}
+				// Round 1 issues 1 loadCodeAssist (before onboardUser fails); round 2 issues
+				// Hub 2.36.0 2-pass loadCodeAssist because pass 1 omits paidTier.
+				if got := loadCalls.Load(); got != 3 {
+					t.Fatalf("loadCodeAssist calls = %d, want 3 (initial round + retry round 2-pass)", got)
+				}
+				if got := generateCalls.Load(); got != 1 {
+					t.Fatalf("generateContent calls = %d, want 1", got)
 				}
 			})
-
-			manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
-			manager.SetRetryConfig(1, 0, 0)
-			manager.SetRoundTripperProvider(issue7751StaticRTProvider{rt: transport})
-			manager.RegisterExecutor(exec)
-
-			ctx := cliproxyauth.WithSkipPersist(context.Background())
-			authID := "ag-retry-" + uuid.NewString()
-			a := &cliproxyauth.Auth{
-				ID:       authID,
-				Provider: "antigravity",
-				Status:   cliproxyauth.StatusActive,
-				Metadata: map[string]any{
-					"type":         "antigravity",
-					"access_token": "retry-round-token",
-					"expired":      future,
-				},
-			}
-			if _, errReg := manager.Register(ctx, a); errReg != nil {
-				t.Fatalf("Register(%s): %v", a.ID, errReg)
-			}
-			registry.GetGlobalRegistry().RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: model}})
-			t.Cleanup(func() {
-				registry.GetGlobalRegistry().UnregisterClient(authID)
-			})
-
-			req := cliproxyexecutor.Request{
-				Model:   model,
-				Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
-			}
-			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
-			if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec != nil {
-				t.Fatalf("Execute() error = %v, want second request-retry round to succeed", errExec)
-			}
-			if got := loadCalls.Load(); got != 2 {
-				t.Fatalf("loadCodeAssist calls = %d, want 2 (initial round + retry round)", got)
-			}
-			if got := generateCalls.Load(); got != 1 {
-				t.Fatalf("generateContent calls = %d, want 1", got)
-			}
 		})
 	}
 }

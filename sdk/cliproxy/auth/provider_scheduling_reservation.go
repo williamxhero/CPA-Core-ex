@@ -376,6 +376,6 @@ func scheduledHardAffinity(selector Selector, model string, opts cliproxyexecuto
 	}
 	// The enforcing selector picks in the mixed namespace, not the individual
 	// upstream provider namespaces used by legacy paths.
-	authID, _ := affinity.resolveBoundAuth(nil, selectionArgForSelector(selector, model), opts, true)
+	authID, _ := affinity.peekBoundAuthForRequest(nil, selectionArgForSelector(selector, model), opts)
 	return authID
 }

@@ -250,6 +250,17 @@ func (m *Manager) withInferenceAdmission(ctx context.Context, a *Auth, model str
 // Check native funding admission before consuming a credential attempt. The
 // final transport still rechecks admission to close the selection/send race.
 func (m *Manager) pickNextMixedForInference(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
+		if pinned := pinnedAuthIDFromMetadata(opts.Metadata); pinned != "" && pinned != committedID {
+			return nil, nil, "", antigravityCredentialReplayError()
+		} else if pinned == "" {
+			if opts.Metadata == nil {
+				opts.Metadata = make(map[string]any, 1)
+			}
+			opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = committedID
+			defer delete(opts.Metadata, cliproxyexecutor.PinnedAuthMetadataKey)
+		}
+	}
 	if !m.HomeEnabled() && m.ProviderSchedulingEnforced(ctx, model) {
 		opts.EnsureMetadata()
 		return m.pickScheduledRoute(ctx, providers, model, opts, tried)

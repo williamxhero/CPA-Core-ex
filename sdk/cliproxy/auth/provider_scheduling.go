@@ -224,7 +224,7 @@ func (m *Manager) scheduledCandidates(ctx context.Context, providers []string, m
 		if pin != "" && a.ID != pin {
 			c.reasons = append(c.reasons, "hard_binding")
 		}
-		if !eligibility.allows(a) {
+		if !eligibility.allows(a, model) {
 			c.reasons = append(c.reasons, "caller_ineligible")
 		}
 		if !allowsRouteFunding(cfg, caller, schedulingPolicy(cfg, a).Funding) {

@@ -410,6 +410,13 @@ var sharedKeyFields = map[string]bool{
 	"connection-pool": true,
 }
 
+func isAllowedV8GroupField(provider, field string) bool {
+	if sharedKeyFields[field] {
+		return true
+	}
+	return (provider == "gemini" || provider == "interactions") && field == "allow-vertex-signatures"
+}
+
 func expandV8Groups(groups *yaml.Node, provider string, manualProvenance bool) (*yaml.Node, error) {
 	if groups.Kind != yaml.SequenceNode {
 		return nil, fmt.Errorf("api-keys.%s must be a list", provider)
@@ -456,7 +463,7 @@ func expandV8Groups(groups *yaml.Node, provider string, manualProvenance bool) (
 		}
 		for i := 0; i < len(group.Content); i += 2 {
 			field := group.Content[i].Value
-			if field != "name" && field != "base-url" && field != "keys" && field != "resource-id" && !sharedKeyFields[field] {
+			if field != "name" && field != "base-url" && field != "keys" && field != "resource-id" && !isAllowedV8GroupField(provider, field) {
 				return nil, fmt.Errorf("api-keys.%s: unsupported group field %s", provider, field)
 			}
 		}
@@ -470,7 +477,7 @@ func expandV8Groups(groups *yaml.Node, provider string, manualProvenance bool) (
 			item := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 			for i := 0; i < len(group.Content); i += 2 {
 				field := group.Content[i].Value
-				if field == "base-url" || sharedKeyFields[field] {
+				if field == "base-url" || isAllowedV8GroupField(provider, field) {
 					setYAMLPath(item, field, group.Content[i+1])
 				}
 			}
@@ -547,7 +554,7 @@ func groupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 			deleteYAMLPath(key, "resource-source-ref")
 			for i := 0; i < len(entry.Content); i += 2 {
 				field := entry.Content[i].Value
-				if field == "base-url" || sharedKeyFields[field] {
+				if field == "base-url" || isAllowedV8GroupField(provider, field) {
 					setYAMLPath(group, field, entry.Content[i+1])
 					deleteYAMLPath(key, field)
 				}
@@ -1311,5 +1318,14 @@ func ValidateV8Config(data []byte) error {
 	if errDecode := decoder.Decode(&cfg); errDecode != nil {
 		return errDecode
 	}
-	return cfg.Models.Validate()
+	if errModels := cfg.Models.Validate(); errModels != nil {
+		return errModels
+	}
+	if errAntigravity := cfg.Antigravity.Validate(); errAntigravity != nil {
+		return errAntigravity
+	}
+	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
+		return errKVStore
+	}
+	return nil
 }

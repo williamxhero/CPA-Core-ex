@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -103,6 +103,52 @@ func (h *BaseAPIHandler) getRequestDetails(modelName string) (providers []string
 	return h.getRequestDetailsWithOptions(modelName, false, false)
 }
 
+func (h *BaseAPIHandler) validateDecisionsModel(model string) *interfaces.ErrorMessage {
+	if errMsg := h.validateImageOnlyModel(model, false); errMsg != nil {
+		return errMsg
+	}
+	return h.validateSpeechOnlyModel(model, false)
+}
+
+func (h *BaseAPIHandler) decisionsModelProviders(model, forcedProvider string) ([]string, *interfaces.ErrorMessage) {
+	if errMsg := h.validateDecisionsModel(model); errMsg != nil {
+		return nil, errMsg
+	}
+	if h.AuthManager.HomeEnabled() {
+		return []string{"home"}, nil
+	}
+	if provider := strings.ToLower(strings.TrimSpace(forcedProvider)); provider != "" {
+		// Auth selection checks Decisions support within the forced provider.
+		return []string{provider}, nil
+	}
+	if providers := h.AuthManager.DecisionsProvidersForModel(model); len(providers) != 0 {
+		return providers, nil
+	}
+	return nil, &interfaces.ErrorMessage{StatusCode: http.StatusNotFound, Error: errors.New("no account supports /v1/decisions for the requested model")}
+}
+
+// ApplyDecisionsModelCapabilities marks eligible entries in the pi model list.
+// A nil Home route map uses the local account manager.
+func (h *BaseAPIHandler) ApplyDecisionsModelCapabilities(c *gin.Context, catalog map[string]any, homeRoutes map[string]bool) {
+	if c.Request.Method != http.MethodGet || c.Request.URL.Path != "/v1/models" || c.Query("client_version") != "pi" {
+		return
+	}
+	models, _ := catalog["models"].([]map[string]any)
+	for _, model := range models {
+		slug, _ := model["slug"].(string)
+		if h.validateDecisionsModel(slug) != nil {
+			continue
+		}
+		supported := homeRoutes[slug]
+		if homeRoutes == nil && h != nil {
+			supported = len(h.AuthManager.DecisionsProvidersForModel(slug)) != 0
+		}
+		if supported {
+			model["supports_decisions"] = true
+		}
+	}
+}
+
 func validateNativeInteractionsExecution(entryProtocol string, execOptions modelExecutionOptions, routeDecision modelRouteDecision) *interfaces.ErrorMessage {
 	forcedProvider := strings.ToLower(strings.TrimSpace(execOptions.ForcedProvider))
 	if forcedProvider == "" || entryProtocol != Interactions {
@@ -161,7 +207,12 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 		}
 		return []string{routeDecision.Provider}, normalizedModel, nil
 	}
-	return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel, requestContexts...)
+	providers, model, errMsg := h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel, requestContexts...)
+	if len(requestContexts) > 0 && h != nil && h.AuthManager != nil && errMsg != nil && errMsg.StatusCode == http.StatusBadRequest && len(RegisteredModelProviders(modelName, thinking.ParseSuffix(modelName).ModelName)) == 0 {
+		h.AuthManager.EnsureLazyAntigravityCatalog(requestContexts[0], modelName)
+		return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel, requestContexts...)
+	}
+	return providers, model, errMsg
 }
 
 func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool, requestContexts ...context.Context) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
@@ -200,15 +251,7 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 		return []string{"home"}, resolvedModelName, nil
 	}
 
-	providers = util.GetProviderName(baseModel)
-	if baseModel != resolvedModelName {
-		exactProviders := util.GetProviderName(resolvedModelName)
-		// An explicitly registered Copilot route takes precedence over base
-		// inference. Otherwise retain base-first routing for existing providers.
-		if len(providers) == 0 || slices.Contains(exactProviders, copilot.Provider) {
-			providers = exactProviders
-		}
-	}
+	providers = RegisteredModelProviders(resolvedModelName, baseModel)
 	// Equivalence fallback: some platforms expose the same model under alternate
 	// IDs (e.g. deepseek-v4.1-flash ↔ deepseek-v4.1-flash-1017, optional [1m]).
 	// Rewrite onto a currently registered peer so Claude Code / clients can use
@@ -251,6 +294,19 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 	// The thinking suffix is preserved in the model name itself, so no
 	// metadata-based configuration passing is needed.
 	return providers, resolvedModelName, nil
+}
+
+// RegisteredModelProviders resolves a model and its suffix-free base against
+// the registry. Exact Copilot routes take precedence over base-model inference.
+func RegisteredModelProviders(modelName, baseModel string) []string {
+	providers := util.GetProviderName(baseModel)
+	if baseModel != modelName {
+		exactProviders := util.GetProviderName(modelName)
+		if len(providers) == 0 || slices.Contains(exactProviders, "copilot") {
+			return exactProviders
+		}
+	}
+	return providers
 }
 
 func (h *BaseAPIHandler) validateImageOnlyModel(modelName string, allowImageModel bool) *interfaces.ErrorMessage {
@@ -405,6 +461,9 @@ func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, mode
 	switch resp.TargetKind {
 	case pluginapi.ModelRouteTargetSelf, pluginapi.ModelRouteTargetExecutor:
 		decision.ExecutorPluginID = strings.TrimSpace(resp.Target)
+		if h.AuthManager != nil && h.AuthManager.HomeEnabled() {
+			return modelRouteDecision{}
+		}
 	case pluginapi.ModelRouteTargetProvider:
 		decision.Provider = strings.ToLower(strings.TrimSpace(resp.Target))
 		decision.Model = strings.TrimSpace(resp.TargetModel)

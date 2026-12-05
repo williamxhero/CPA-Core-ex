@@ -318,7 +318,9 @@ func TestExecuteProviderRetry_SameCredentialWaitIsMaxOfRetryAfterAndMinInterval(
 				t.Fatalf("waits = %v, want %v", got, tc.wantWait)
 			}
 			for i := range tc.wantWait {
-				if got[i] != tc.wantWait[i] {
+				// Continuity clocks may subtract already-elapsed time; allow a
+				// small undershoot while still requiring the configured floor.
+				if got[i] > tc.wantWait[i] || tc.wantWait[i]-got[i] > 5*time.Millisecond {
 					t.Fatalf("waits = %v, want %v", got, tc.wantWait)
 				}
 			}

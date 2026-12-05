@@ -57,6 +57,8 @@ func serverExitEnv() []string {
 func newServerExitCommandWithInput(ctx context.Context, dir string, stdin io.Reader, args ...string) (*exec.Cmd, *bytes.Buffer, *bytes.Buffer) {
 	cmdArgs := append([]string{"-test.run=^TestServerExitHelper$", "--"}, args...)
 	command := exec.CommandContext(ctx, os.Args[0], cmdArgs...)
+	// Bubble Tea can reopen the controlling terminal when stdin is redirected.
+	command.SysProcAttr = &serverExitProcessAttrs
 	command.Dir = dir
 	command.Env = serverExitEnv()
 	if stdin != nil {

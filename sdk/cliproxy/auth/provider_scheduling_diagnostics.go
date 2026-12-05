@@ -274,7 +274,7 @@ func (m *Manager) schedulingSnapshot(ctx context.Context, providers []string, mo
 	}
 	if len(available) > 1 {
 		if affinity, ok := selector.(*SessionAffinitySelector); ok {
-			pinned, _ := affinity.resolveBoundAuth(nil, selectionArgForSelector(selector, model), opts, true)
+			pinned, _ := affinity.peekBoundAuthForRequest(nil, selectionArgForSelector(selector, model), opts)
 			idx := slices.IndexFunc(available, func(a *Auth) bool { return a.ID == pinned })
 			if idx >= 0 {
 				available = available[idx : idx+1]

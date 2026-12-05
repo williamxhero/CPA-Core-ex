@@ -142,7 +142,11 @@ type Auth struct {
 	AdoptedAt time.Time `json:"-"`
 	// AdoptedGrantHash records the fingerprint of the credential grant when it was adopted into runtime state,
 	// preserved across upstream automatic refresh rotations and reset when the credential grant is externally replaced.
-	AdoptedGrantHash string `json:"-"`
+	AdoptedGrantHash              string `json:"-"`
+	antigravityOAuthLineage       antigravityOAuthLineage
+	antigravityEnumRegistration   string
+	antigravityEnumRegistrationID uint64
+	antigravitySuppressionOwner   uint64
 	// InferenceVerified reports whether the current credential version completed a real inference response.
 	InferenceVerified bool `json:"-"`
 	// LastInferenceVerifiedAt records when the current credential version last completed an inference response.
@@ -423,11 +427,12 @@ type ModelState struct {
 	cooldownRecordedSeq uint64 `json:"-"`
 	// providerRetryAt records the deadline of an explicit upstream hint.
 	// A persisted or synthesized cooldown alone cannot authorize waiting.
-	providerRetryAt         time.Time `json:"-"`
-	forceCooldownUntil      time.Time `json:"-"`
-	quotaForceCooldownUntil time.Time `json:"-"`
-	nonQuotaCooldownUntil   time.Time `json:"-"`
-	forceCooldownSeeded     bool      `json:"-"`
+	providerRetryAt          time.Time `json:"-"`
+	forceCooldownUntil       time.Time `json:"-"`
+	quotaForceCooldownUntil  time.Time `json:"-"`
+	nonQuotaCooldownUntil    time.Time `json:"-"`
+	nonCapacityCooldownUntil time.Time `json:"-"`
+	forceCooldownSeeded      bool      `json:"-"`
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
 	// credential quota propagated over it, so quota restoration can drop
@@ -1047,7 +1052,9 @@ func IsCodexClientUserAgent(userAgent string) bool {
 		strings.Contains(ua, "codex-rs") ||
 		strings.Contains(ua, "codex_cli_rs") ||
 		strings.Contains(ua, "codex-tui") ||
-		strings.Contains(ua, "codex_exec")
+		strings.Contains(ua, "codex_exec") ||
+		strings.Contains(ua, "codex-acp") ||
+		strings.Contains(ua, "codex_acp")
 }
 
 func headerValueFromHTTPHeader(headers http.Header, name string) string {
