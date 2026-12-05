@@ -79,6 +79,15 @@ type Capabilities struct {
 	ModelRegistrar ModelRegistrar
 	// ModelProvider contributes provider-native static and per-auth model metadata.
 	ModelProvider ModelProvider
+	// SelectedModelRefresh reports that ModelProvider can re-discover the model
+	// catalog for one operator-selected auth when AuthModelRequest.Refresh is set,
+	// instead of answering from its cached catalog. Declaring it also opts the
+	// plugin into AuthModelRequest.Ensure on ordinary registration, where the
+	// cached catalog may still be empty after a cold start. Plugins declare it as
+	// "selected_model_refresh" in their registration capabilities; the host never
+	// forces a refresh and never asks for ensure on a plugin that does not declare
+	// it.
+	SelectedModelRefresh bool
 	// AuthProvider lets the host parse, login, poll, and refresh plugin provider auths.
 	AuthProvider AuthProvider
 	// AuthProviders lets a plugin register multiple provider auth entries (for example,
@@ -515,6 +524,20 @@ type AuthModelRequest struct {
 	Host HostConfigSummary
 	// HTTPClient executes upstream HTTP requests through host transport policy.
 	HTTPClient HostHTTPClient `json:"-"`
+	// Refresh asks the plugin to re-discover this credential's models from the
+	// provider instead of returning its cached catalog. Plugins that did not
+	// declare Capabilities.SelectedModelRefresh may ignore it; the host only sets
+	// it for the operator-triggered selected-auth refresh path.
+	Refresh bool `json:"refresh,omitempty"`
+	// Ensure asks the plugin for a complete catalog that ordinary registration can
+	// publish for this credential. A plugin that already caches this exact
+	// credential's catalog returns it unchanged. A plugin with no cached catalog
+	// yet (a cold start) discovers it from the provider under the auth supplied in
+	// this request, and must report an error when that discovery is unavailable
+	// instead of returning an empty success. The host sets it only for passive
+	// registration, and only for a plugin that negotiated
+	// Capabilities.SelectedModelRefresh; Refresh stays the forced re-discovery.
+	Ensure bool `json:"ensure,omitempty"`
 }
 
 // ModelResponse returns provider and model metadata discovered by a plugin.

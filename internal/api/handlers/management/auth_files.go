@@ -367,25 +367,7 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 		models = h.pluginCatalogModels(c, matched)
 	}
 
-	result := make([]gin.H, 0, len(models))
-	for _, m := range models {
-		entry := gin.H{
-			"id": m.ID,
-		}
-		if m.DisplayName != "" {
-			entry["display_name"] = m.DisplayName
-		}
-		if m.Type != "" {
-			entry["type"] = m.Type
-		}
-		if m.OwnedBy != "" {
-			entry["owned_by"] = m.OwnedBy
-		}
-		if m.CatalogSource != "" {
-			entry["catalog_source"] = m.CatalogSource
-		}
-		result = append(result, entry)
-	}
+	result := authFileModelEntries(models)
 
 	c.JSON(200, gin.H{"models": result})
 }

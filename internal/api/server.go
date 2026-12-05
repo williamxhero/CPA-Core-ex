@@ -253,6 +253,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
 	s.mgmt.SetQuotaNetwork(optionState.quotaNetwork)
 	s.mgmt.SetCodexCatalogPublisher(optionState.codexCatalogPublisher)
+	s.mgmt.SetSelectedModelRefresher(optionState.selectedModelRefresher)
 	if optionState.localPassword != "" {
 		s.mgmt.SetLocalPassword(optionState.localPassword)
 	}

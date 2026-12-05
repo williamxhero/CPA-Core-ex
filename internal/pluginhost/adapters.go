@@ -125,6 +125,18 @@ type AuthModelResult struct {
 	Err      error
 }
 
+// AuthModelRefreshResult reports an operator-triggered selected-auth model
+// refresh. Supported is false when no active plugin for the credential's
+// provider declared the selected_model_refresh capability; PluginCurrent is
+// false when the plugin instance that answered stopped being the active one
+// before the call returned, so its catalog must not be published.
+type AuthModelRefreshResult struct {
+	AuthModelResult
+	PluginID      string
+	Supported     bool
+	PluginCurrent bool
+}
+
 func pluginModelInfoToRegistryModelInfo(model pluginapi.ModelInfo) *registry.ModelInfo {
 	return &registry.ModelInfo{
 		ID:                         model.ID,
@@ -414,50 +426,140 @@ func (h *Host) authModelProviderMatches(record capabilityRecord, provider string
 }
 
 func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModelResult {
+	result, _ := h.modelsForAuthRecord(ctx, auth, false, false)
+	return result
+}
+
+// ModelsForAuthEnsure is ordinary per-auth discovery with the cold-start
+// contract: a plugin that negotiated selected_model_refresh is also told to
+// ensure a complete catalog for the credential instead of answering a cold
+// start with an empty cache. It never forces a provider refresh (Refresh stays
+// false), and plugins without the capability see an unchanged request.
+func (h *Host) ModelsForAuthEnsure(ctx context.Context, auth *coreauth.Auth) AuthModelResult {
+	result, _ := h.modelsForAuthRecord(ctx, auth, false, true)
+	return result
+}
+
+// SelectedModelRefreshSupported reports whether an active plugin for provider
+// declares selected-model refresh on top of per-auth model discovery. It does
+// not fetch models, refresh a credential, or run a plugin method.
+func (h *Host) SelectedModelRefreshSupported(provider string) bool {
+	if h == nil {
+		return false
+	}
+	provider = normalizeProviderID(provider)
+	if provider == "" {
+		return false
+	}
+	for _, record := range h.activeRecords() {
+		if !h.authModelProviderMatches(record, provider) {
+			continue
+		}
+		if record.plugin.Capabilities.SelectedModelRefresh {
+			return true
+		}
+	}
+	return false
+}
+
+// ModelsForAuthRefresh asks the plugin that owns per-auth model discovery for
+// this credential to re-discover its models from the provider instead of
+// serving its cached catalog. A plugin that did not declare
+// selected_model_refresh is never called, and the result is only usable when
+// Supported is true and the answering plugin instance is still the active one.
+func (h *Host) ModelsForAuthRefresh(ctx context.Context, auth *coreauth.Auth) AuthModelRefreshResult {
 	if h == nil || auth == nil {
-		return AuthModelResult{}
+		return AuthModelRefreshResult{}
 	}
 	providerKey := normalizeProviderID(auth.Provider)
 	if providerKey == "" {
-		return AuthModelResult{}
+		return AuthModelRefreshResult{}
 	}
 	for _, record := range h.activeRecords() {
 		if !h.authModelProviderMatches(record, providerKey) {
 			continue
 		}
-		resp, errModels := h.callModelsForAuth(ctx, record, record.plugin.Capabilities.ModelProvider, auth)
-		if errModels != nil {
-			log.Warnf("pluginhost: models for auth %s failed: %v", auth.ID, errModels)
-			return AuthModelResult{Handled: true, Err: errModels}
+		if !record.plugin.Capabilities.SelectedModelRefresh {
+			// Provider handled by a plugin without the capability: report it
+			// unsupported instead of running a lookup that cannot be fresh.
+			return AuthModelRefreshResult{PluginID: record.id}
 		}
-		respProvider := normalizeProviderID(resp.Provider)
-		if respProvider != "" && respProvider != providerKey {
+		result := h.modelsForAuthOnRecord(ctx, record, auth, true)
+		return AuthModelRefreshResult{
+			AuthModelResult: result,
+			PluginID:        record.id,
+			Supported:       result.Handled,
+			PluginCurrent:   h.recordCurrent(record),
+		}
+	}
+	return AuthModelRefreshResult{}
+}
+
+func (h *Host) modelsForAuthRecord(ctx context.Context, auth *coreauth.Auth, refresh, ensure bool) (AuthModelResult, capabilityRecord) {
+	if h == nil || auth == nil {
+		return AuthModelResult{}, capabilityRecord{}
+	}
+	providerKey := normalizeProviderID(auth.Provider)
+	if providerKey == "" {
+		return AuthModelResult{}, capabilityRecord{}
+	}
+	for _, record := range h.activeRecords() {
+		if !h.authModelProviderMatches(record, providerKey) {
 			continue
 		}
-		if respProvider == "" {
-			respProvider = providerKey
+		result, providerMatches := h.modelsForAuthResponse(ctx, record, auth, providerKey, refresh, ensure)
+		if !providerMatches {
+			continue
 		}
-		models := make([]*registry.ModelInfo, 0, len(resp.Models))
-		for _, item := range resp.Models {
-			model := pluginModelInfoToRegistryModelInfo(item)
-			if model != nil {
-				model.ID = strings.TrimSpace(model.ID)
-			}
-			if model != nil && model.ID != "" {
-				models = append(models, model)
-			}
-		}
-		path := ""
-		if auth.Attributes != nil {
-			path = auth.Attributes["path"]
-		}
-		var updated *coreauth.Auth
-		if authDataHasValue(resp.AuthUpdate) {
-			updated = h.AuthDataToCoreAuth(authDataWithDefaults(resp.AuthUpdate, auth), path, auth.FileName)
-		}
-		return AuthModelResult{Provider: respProvider, Models: models, Auth: updated, Handled: true}
+		return result, record
 	}
-	return AuthModelResult{}
+	return AuthModelResult{}, capabilityRecord{}
+}
+
+// modelsForAuthOnRecord runs one already-selected plugin record, so a caller
+// that negotiated a capability on that exact instance keeps its answer.
+func (h *Host) modelsForAuthOnRecord(ctx context.Context, record capabilityRecord, auth *coreauth.Auth, refresh bool) AuthModelResult {
+	result, providerMatches := h.modelsForAuthResponse(ctx, record, auth, normalizeProviderID(auth.Provider), refresh, false)
+	if !providerMatches {
+		return AuthModelResult{}
+	}
+	return result
+}
+
+// modelsForAuthResponse calls one plugin record and reports whether the answer
+// claimed the requested provider. A mismatch keeps the caller's search going.
+func (h *Host) modelsForAuthResponse(ctx context.Context, record capabilityRecord, auth *coreauth.Auth, providerKey string, refresh, ensure bool) (AuthModelResult, bool) {
+	resp, errModels := h.callModelsForAuth(ctx, record, record.plugin.Capabilities.ModelProvider, auth, refresh, ensure)
+	if errModels != nil {
+		log.Warnf("pluginhost: models for auth %s failed: %v", auth.ID, errModels)
+		return AuthModelResult{Handled: true, Err: errModels}, true
+	}
+	respProvider := normalizeProviderID(resp.Provider)
+	if respProvider != "" && respProvider != providerKey {
+		return AuthModelResult{}, false
+	}
+	if respProvider == "" {
+		respProvider = providerKey
+	}
+	models := make([]*registry.ModelInfo, 0, len(resp.Models))
+	for _, item := range resp.Models {
+		model := pluginModelInfoToRegistryModelInfo(item)
+		if model != nil {
+			model.ID = strings.TrimSpace(model.ID)
+		}
+		if model != nil && model.ID != "" {
+			models = append(models, model)
+		}
+	}
+	path := ""
+	if auth.Attributes != nil {
+		path = auth.Attributes["path"]
+	}
+	var updated *coreauth.Auth
+	if authDataHasValue(resp.AuthUpdate) {
+		updated = h.AuthDataToCoreAuth(authDataWithDefaults(resp.AuthUpdate, auth), path, auth.FileName)
+	}
+	return AuthModelResult{Provider: respProvider, Models: models, Auth: updated, Handled: true}, true
 }
 
 func authDataHasValue(data pluginapi.AuthData) bool {
@@ -568,7 +670,7 @@ func (h *Host) callModelProviderStaticModels(ctx context.Context, record capabil
 	})
 }
 
-func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, provider pluginapi.ModelProvider, auth *coreauth.Auth) (resp pluginapi.ModelResponse, err error) {
+func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, provider pluginapi.ModelProvider, auth *coreauth.Auth, refresh, ensure bool) (resp pluginapi.ModelResponse, err error) {
 	if h == nil || provider == nil || auth == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
 		return pluginapi.ModelResponse{}, nil
 	}
@@ -588,5 +690,9 @@ func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, p
 		Attributes:   cloneStringMap(auth.Attributes),
 		Host:         h.hostConfigSummary(),
 		HTTPClient:   h.newHTTPClient(auth),
+		Refresh:      refresh,
+		// Only a plugin that negotiated re-discovery can honour the cold-start
+		// contract; every other plugin keeps receiving the unchanged request.
+		Ensure: ensure && record.plugin.Capabilities.SelectedModelRefresh,
 	})
 }

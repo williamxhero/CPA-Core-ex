@@ -722,7 +722,12 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 	if ctx != nil && ctx.Err() != nil {
 		return true, true
 	}
-	result := s.pluginHost.ModelsForAuth(ctx, a)
+	// Ordinary registration asks for an ensured catalog: a plugin that
+	// negotiated re-discovery may still have no cached catalog after a cold
+	// start, and must fetch it (or report an error) instead of publishing an
+	// empty set that would unregister the credential. The management GET
+	// fallback keeps the unchanged passive lookup.
+	result := s.pluginHost.ModelsForAuthEnsure(ctx, a)
 	if ctx != nil && ctx.Err() != nil {
 		return true, true
 	}
