@@ -33,13 +33,35 @@ func (c *Catalog) SaveAuthFile(path string, data []byte) ([]byte, error) {
 		}
 	}
 	incoming, _ := proposed["resource_id"].(string)
+	hostRecovery := false
 	if exists {
 		if proposedType, ok := proposed["type"].(string); !ok || strings.TrimSpace(proposedType) != scalar(existing.root, "type") {
 			return nil, ErrConflict
 		}
 		marker := scalar(existing.root, "resource_id")
+		if marker == "" {
+			return nil, ErrConflict
+		}
 		record := c.state.Records[marker]
-		if record == nil || record.Blocked || record.Deleted || record.FileSeal != seal(c.key, []byte(existing.fileID)) {
+		fileSeal := seal(c.key, []byte(existing.fileID))
+		_, rows, errSources := sources(c.configPath, c.authDir)
+		if errSources != nil {
+			return nil, ErrUnavailable
+		}
+		count := 0
+		for _, r := range rows {
+			if r.row.ResourceID == marker {
+				count++
+			}
+		}
+		family := safeFamily(scalar(existing.root, "type"))
+		hostRecovery = count == 1 && record != nil && !record.Deleted &&
+			record.Kind == "credential" && record.Family == family &&
+			(record.Blocked || record.FileSeal != fileSeal)
+		if record == nil || record.Deleted {
+			return nil, ErrConflict
+		}
+		if !hostRecovery && (record.Blocked || record.FileSeal != fileSeal) {
 			return nil, ErrConflict
 		}
 		if incoming != "" && incoming != marker {
@@ -118,6 +140,15 @@ func (c *Catalog) SaveAuthFile(path string, data []byte) ([]byte, error) {
 		if errID != nil || id != existing.fileID {
 			return nil, ErrConflict
 		}
+	}
+	if hostRecovery {
+		marker := scalar(existing.root, "resource_id")
+		id, errID := sourceFileID(path)
+		if errID != nil {
+			return nil, ErrConflict
+		}
+		c.ownedFileReplacements = map[string]string{marker: seal(c.key, []byte(id))}
+		defer func() { c.ownedFileReplacements = nil }()
 	}
 	if err = c.reconcileLocked(); err != nil {
 		return nil, err

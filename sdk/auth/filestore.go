@@ -186,7 +186,14 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (sav
 			} else if !os.IsNotExist(errRead) {
 				return "", fmt.Errorf("auth filestore: read existing failed: %w", errRead)
 			}
-			if errWrite := misc.WriteFileAtomic(path, raw, 0o600); errWrite != nil {
+			s.dirLock.RLock()
+			binder := s.identityBinder
+			s.dirLock.RUnlock()
+			if writer, ok := binder.(cliproxyauth.SourceIdentityWriter); ok {
+				if _, errWrite := writer.SaveAuthFile(path, raw); errWrite != nil {
+					return "", fmt.Errorf("auth filestore: owned write failed: %w", errWrite)
+				}
+			} else if errWrite := misc.WriteFileAtomic(path, raw, 0o600); errWrite != nil {
 				return "", fmt.Errorf("auth filestore: write file failed: %w", errWrite)
 			}
 		default:

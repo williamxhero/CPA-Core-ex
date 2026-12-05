@@ -262,11 +262,11 @@ func (c *Catalog) reconcileLocked() error {
 			record = &diskRecord{Kind: r.row.Kind, Family: r.row.Family, Target: resource.Target{ResourceID: r.row.ResourceID, Incarnation: uuid.NewString(), IdentityVersion: 1, CredentialVersion: 1, ConfigVersion: 1}}
 			state.Records[r.row.ResourceID] = record
 		}
-		if c.reauthenticatedCodex == r.row.ResourceID && counts[r.row.ResourceID] == 1 &&
+		if counts[r.row.ResourceID] == 1 &&
 			!record.Deleted && record.Kind == r.row.Kind && record.Family == r.row.Family &&
 			c.ownedFileReplacements[r.row.ResourceID] == fileSeal {
-			// A fresh interactive grant is a new credential generation, not a
-			// certified silent refresh. Do not move old gates or quota evidence.
+			// A certified host-owned replacement may clear an ambiguous block
+			// without adopting an unproven external file copy.
 			if record.Blocked {
 				record.Blocked = false
 				record.Target.Incarnation = uuid.NewString()
