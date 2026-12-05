@@ -319,6 +319,7 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 				var truncErr cliproxyexecutor.StreamTruncatedError
 				if errors.As(errConsume, &truncErr) && truncErr.IsStreamTruncated() {
 					wrappedPatchErr.streamTruncated = true
+					wrappedPatchErr.streamDeliveredOutput = true
 				}
 				if respLog != nil && respLog.Usage != nil {
 					publishDevinUsageFailure(ctx, reporter, respLog.Usage, wrappedPatchErr)
@@ -1315,6 +1316,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 		}
 		patchErr := applyPatchErr(reason)
 		patchErr.streamTruncated = true
+		patchErr.streamDeliveredOutput = true
 		chunks := helps.FinalizeApplyPatchStream(translateParam)
 		if helps.ApplyPatchTranslationError(translateParam) != nil {
 			publishDevinUsageFailure(ctx, reporter, finalUsage, patchErr)
@@ -3042,7 +3044,7 @@ func (e devinTruncatedStreamError) Unwrap() error {
 
 func newDevinTruncatedStreamError(msg string, cause error) devinTruncatedStreamError {
 	return devinTruncatedStreamError{
-		statusErr: statusErr{code: http.StatusBadGateway, msg: msg, streamTruncated: true},
+		statusErr: statusErr{code: http.StatusBadGateway, msg: msg, streamTruncated: true, streamDeliveredOutput: true},
 		cause:     cause,
 	}
 }

@@ -3,12 +3,14 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -350,6 +352,9 @@ func TestPrepareRequestAuthMissingProjectIDAndNetTimeoutClassification_Issue7751
 		msg:   "antigravity auth missing project_id: execute request: context deadline exceeded",
 		cause: context.DeadlineExceeded,
 	}
+	if isRequestInvalidError(internalDeadlineErr) {
+		t.Fatal("isRequestInvalidError(transient_transport wrapping internal deadline) = true, want false so request-retry can rerun preparation")
+	}
 	if !isRequestRetryRoundError(internalDeadlineErr) {
 		t.Fatal("isRequestRetryRoundError(transient_transport wrapping internal deadline) = false, want true")
 	}
@@ -358,5 +363,102 @@ func TestPrepareRequestAuthMissingProjectIDAndNetTimeoutClassification_Issue7751
 	}
 	if isRequestRetryRoundError(context.Canceled) {
 		t.Fatal("isRequestRetryRoundError(raw context.Canceled) = true, want false")
+	}
+}
+
+type prepareStatusErrShape struct {
+	transientTransport bool
+	msg                string
+}
+
+func (e prepareStatusErrShape) Error() string { return e.msg }
+func (e prepareStatusErrShape) ErrorCode() string {
+	if e.transientTransport {
+		return ErrorCodeTransientTransport
+	}
+	return ""
+}
+func (e prepareStatusErrShape) StatusCode() int { return 0 }
+func (e prepareStatusErrShape) IsCredentialScoped() bool { return false }
+
+func TestPrepareRequestAuthDeadlineMessageIsNotRequestFault_Issue7751(t *testing.T) {
+	deadlineMsg := `antigravity auth missing project_id: execute request: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": context deadline exceeded`
+	incompleteMsg := `antigravity auth missing project_id: onboard user did not complete after 8 attempts`
+	if clienterror.IsRequestFault(0, fmt.Errorf("%s", deadlineMsg)) {
+		t.Fatal("IsRequestFault(deadline prepare message) = true, want false")
+	}
+	if clienterror.IsRequestFault(0, fmt.Errorf("%s", incompleteMsg)) {
+		t.Fatal("IsRequestFault(incomplete prepare message) = true, want false")
+	}
+}
+
+func TestPrepareRequestAuthDeadlineStatusErrShapeIsNotRequestInvalid_Issue7751(t *testing.T) {
+	err := prepareStatusErrShape{
+		transientTransport: true,
+		msg:                `antigravity auth missing project_id: execute request: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": context deadline exceeded`,
+	}
+	if isRequestInvalidError(annotateTrustedRetryAfterByHint(err)) {
+		t.Fatal("isRequestInvalidError(hint-wrapped prepare-shaped transient deadline) = true, want false")
+	}
+	if isRequestInvalidError(err) {
+		t.Fatal("isRequestInvalidError(prepare-shaped transient deadline) = true, want false")
+	}
+	if !isRequestRetryRoundError(err) {
+		t.Fatal("isRequestRetryRoundError(prepare-shaped transient deadline) = false, want true")
+	}
+}
+
+func TestShouldRetryAfterPrepareDeadlineAllowsRequestRetryRound_Issue7751(t *testing.T) {
+	const model = "gemini-3.1-pro"
+	err := prepareStatusErrShape{
+		transientTransport: true,
+		msg:                `antigravity auth missing project_id: execute request: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": context deadline exceeded`,
+	}
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetRetryConfig(1, 0, 0)
+	ctx := WithSkipPersist(context.Background())
+	authID := "prepare-deadline-" + time.Now().Format("150405.000")
+	a := &Auth{
+		ID:       authID,
+		Provider: "antigravity",
+		Status:   StatusActive,
+	}
+	if _, errRegister := manager.Register(ctx, a); errRegister != nil {
+		t.Fatalf("Register: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+	_, shouldRetry := manager.shouldRetryAfterErrorWithAttempted(
+		ctx,
+		cliproxyexecutor.Options{},
+		err,
+		0,
+		[]string{"antigravity"},
+		model,
+		0,
+		-1,
+		1,
+		nil,
+	)
+	if !shouldRetry {
+		t.Fatal("shouldRetryAfterErrorWithAttempted(prepare deadline) = false, want true for request-retry round")
+	}
+
+	snap, ok := manager.GetByID(authID)
+	if !ok || snap == nil {
+		t.Fatal("auth missing after register")
+	}
+	if snap.LastError == nil {
+		snap.LastError = &Error{Code: ErrorCodeTransientTransport}
+	}
+	manager.mu.Lock()
+	if live := manager.auths[authID]; live != nil {
+		live.LastError = snap.LastError
+	}
+	manager.mu.Unlock()
+	eligibility := authSelectionEligibilityForRequest(ctx, cliproxyexecutor.Options{})
+	if !manager.retryAllowedForRequest(ctx, 0, []string{"antigravity"}, model, eligibility, "", 1) {
+		t.Fatal("retryAllowedForRequest after transient_transport LastError = false, want true")
 	}
 }

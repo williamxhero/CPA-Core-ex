@@ -4468,6 +4468,9 @@ func isRequestInvalidError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), ErrorCodeTransientTransport) {
+		return false
+	}
 	if fact := pilotCodexFailure(err); fact != "" {
 		return fact == PilotCodexInvalid || fact == PilotCodexPolicy
 	}

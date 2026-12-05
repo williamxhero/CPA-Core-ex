@@ -1702,6 +1702,9 @@ func credentialRetryRoundStateEligible(lastErr *Error, quotaExceeded bool) bool 
 	if lastErr == nil {
 		return quotaExceeded
 	}
+	if strings.EqualFold(strings.TrimSpace(lastErr.Code), ErrorCodeTransientTransport) {
+		return true
+	}
 	return isCredentialRetryRoundStatus(statusCodeFromResult(lastErr))
 }
 
@@ -1917,7 +1920,8 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		(status != 0 || hasUpstreamExecutionAttempt(err)) &&
 		!isTransientRateLimitError(err) && !credentialSelection
 	sweepLimit := defaultRequestRetry
-	if !credentialSelection && !isConfiguredTLSHandshakeTimeoutError(err) && clienterror.IsTerminalFailure(status, err) {
+	transientPrepare := strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), ErrorCodeTransientTransport)
+	if !credentialSelection && !transientPrepare && !isConfiguredTLSHandshakeTimeoutError(err) && clienterror.IsTerminalFailure(status, err) {
 		return 0, false
 	}
 	if m.allRequestCandidatesTerminal(ctx, providers, model) {
