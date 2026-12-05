@@ -1,7 +1,10 @@
 package auth
 
+// fork-requirement: CORE-08
+
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -180,8 +183,10 @@ func TestExecuteStream_BootstrapCapacity_SkipsConsecutiveOverloadedCredentials(t
 	}
 }
 
-// The credential budget must be honoured: when every credential is overloaded the request fails
-// after max-retry-credentials attempts rather than looping forever.
+// Ex request-retry contract: follow configured request-retry rounds with real
+// sends; once no eligible credential can be sent (and max-retry-interval does
+// not permit waiting out cooldown), return the last upstream failure. No idle
+// third state of empty-pool spinning.
 func TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget(t *testing.T) {
 	previous := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
@@ -189,9 +194,11 @@ func TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget(t *testing.T) {
 
 	m := NewManager(nil, nil, nil)
 	// Six credentials exist and only four may be attempted in one round.
+	// max-retry-interval 0 means no cooldown wait between rounds.
 	m.SetRetryConfig(5, 0, 4)
 	registerOverloadAuths(t, m, 6)
 
+	overload := overloadStatusError()
 	var mu sync.Mutex
 	attempts := 0
 	m.RegisterExecutor(&customStreamMockExecutor{
@@ -200,20 +207,20 @@ func TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget(t *testing.T) {
 			mu.Lock()
 			attempts++
 			mu.Unlock()
-			return nil, overloadStatusError()
+			return nil, overload
 		},
 	})
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = m.ExecuteStream(context.Background(), []string{"codex"},
-			cliproxyexecutor.Request{Model: "gpt-5.6-terra"}, cliproxyexecutor.Options{})
-	}()
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
-		t.Fatal("ExecuteStream did not terminate within the credential budget")
+	started := time.Now()
+	result, err := m.ExecuteStream(context.Background(), []string{"codex"},
+		cliproxyexecutor.Request{Model: "gpt-5.6-terra"}, cliproxyexecutor.Options{})
+	elapsed := time.Since(started)
+	if elapsed > 5*time.Second {
+		t.Fatalf("ExecuteStream took %s; idle empty-pool waiting is not a request-retry round", elapsed)
+	}
+	var statusErr cliproxyexecutor.StatusError
+	if result != nil || !errors.As(err, &statusErr) || statusErr.StatusCode() != http.StatusServiceUnavailable || statusErr.Error() != overload.Error() {
+		t.Fatalf("ExecuteStream = (%v, %v), want no stream and the last upstream 503 overload", result, err)
 	}
 
 	mu.Lock()
@@ -226,5 +233,5 @@ func TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget(t *testing.T) {
 	if attempts < 4 || attempts > 6 {
 		t.Fatalf("attempts = %d, want between 4 and 6", attempts)
 	}
-	t.Logf("total upstream attempts across retry sweeps: %d", attempts)
+	t.Logf("total upstream attempts across retry sweeps: %d in %s", attempts, elapsed)
 }

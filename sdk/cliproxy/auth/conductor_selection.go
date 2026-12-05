@@ -1941,13 +1941,11 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if hiddenRetry && defaultRequestRetry < clienterror.HiddenClientRetryMinimum {
 		defaultRequestRetry = clienterror.HiddenClientRetryMinimum
 	}
+	// Ex request-retry contract: a retry round must be able to send. When
+	// recovery cannot be waited out (or no eligible credential remains),
+	// return the failure instead of HiddenClientRetryGap idle spins.
+	// Explicit upstream-error retry policies keep their own path above.
 	giveUp := func() (time.Duration, bool) {
-		if configuredUpstreamLimit != -2 && transientUpstream {
-			return 0, false
-		}
-		if hiddenRetry && attempt >= 0 && attempt < defaultRequestRetry+clienterror.HiddenClientRetryExtra {
-			return clienterror.HiddenClientRetryGap, true
-		}
 		return 0, false
 	}
 	if m.HomeEnabled() {
