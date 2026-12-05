@@ -497,6 +497,14 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if err == nil || activeReplay == nil || deliveredAny || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
 				return false
 			}
+			action, okAction := matchRequestScopedErrorAction(auth, err, m.requestScopedErrorConfig(ctx))
+			if isRequestStopError(err) || isRequestScopedStop(action, okAction) || isTOSViolationError(err) {
+				return false
+			}
+			if okAction {
+				// Pre-output continue rules must rotate via stream recovery.
+				return true
+			}
 			if RequestBudgetEnforced(ctx) {
 				// Pilot startup is already resolved by the scheduler before this
 				// wrapper is created. A later error terminates this stream.
@@ -719,7 +727,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if holdUntilComplete || pilotCodex(ctx, provider) {
 				discardPending()
 			} else if len(pending) > 0 {
-				if shouldDeferUnbufferedBootstrapFlush(activeReplay, m) {
+				if shouldDeferUnbufferedBootstrapFlush(activeReplay, m) || !deliveredAny {
+					// Uncommitted bootstrap frames must not leak after a terminal
+					// pre-output failure; bootstrap retries / continue rules own recovery.
 					discardPending()
 				} else if !flushPending() {
 					return nil, false
@@ -727,6 +737,14 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 			if cancelUpstream != nil {
 				cancelUpstream()
+			}
+			action, okAction := matchRequestScopedErrorAction(auth, err, m.requestScopedErrorConfig(ctx))
+			if okAction && !isRequestTerminatedError(err) && !isRequestStopError(err) && !isTOSViolationError(err) {
+				if isRequestScopedStop(action, okAction) {
+					err = wrapRequestStopError(err)
+				} else {
+					err = wrapRequestScopedContinueError(err)
+				}
 			}
 			_ = send(cliproxyexecutor.StreamChunk{Err: err})
 			// Home owns the selection until the original producer terminates.
@@ -1012,6 +1030,12 @@ func streamPayloadCommitsOutput(payload []byte) bool {
 		}
 		var obj map[string]any
 		if err := json.Unmarshal(data, &obj); err != nil || len(obj) == 0 {
+			// Truncated JSON objects (e.g. incomplete response.created) are not
+			// client-visible generation. Opaque non-JSON text still commits.
+			trimmed := bytes.TrimSpace(data)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				continue
+			}
 			return true
 		}
 		eventType, _ := obj["type"].(string)

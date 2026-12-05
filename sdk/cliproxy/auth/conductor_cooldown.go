@@ -3268,6 +3268,20 @@ func isStreamTruncatedError(err error) bool {
 	return false
 }
 
+// streamTruncationDeliveredOutput reports whether a truncated stream already
+// exposed client-visible generation. Missing detail defaults to true so legacy
+// truncated errors keep the no-rotate boundary.
+func streamTruncationDeliveredOutput(err error) bool {
+	type delivered interface {
+		StreamDeliveredOutput() bool
+	}
+	var detail delivered
+	if errors.As(err, &detail) && detail != nil {
+		return detail.StreamDeliveredOutput()
+	}
+	return true
+}
+
 func isStreamTruncatedResultError(err *Error) bool {
 	return err != nil && err.Code == streamTruncatedErrorCode
 }
@@ -4434,9 +4448,10 @@ func isRequestInvalidError(err error) bool {
 		return fact == PilotCodexInvalid || fact == PilotCodexPolicy
 	}
 	if isStreamTruncatedError(err) {
-		// The explicit accepted-generation boundary overrides generic retry
-		// phrases such as EOF: another attempt could duplicate the generation.
-		return true
+		// Partial accepted streams must not rotate: another attempt could
+		// duplicate generation. Empty truncated streams stay HiddenClientRetry
+		// eligible while still skipping credential cooldown via stream_truncated.
+		return streamTruncationDeliveredOutput(err)
 	}
 	if clienterror.IsHiddenClientRetry(err.Error()) {
 		return false

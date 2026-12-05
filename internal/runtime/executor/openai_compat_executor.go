@@ -517,6 +517,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		var sawFinishReason bool
 		var streamFailed bool
 		var streamAborted bool
+		var emittedClientPayload bool
 		var upstreamEvent string
 		var frameData [][]byte
 		defer streamUsage.Publish(ctx, reporter)
@@ -589,6 +590,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			for i := range chunks {
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
+					if len(chunks[i]) > 0 {
+						emittedClientPayload = true
+					}
 				case <-ctx.Done():
 					streamAborted = true
 					return true
@@ -672,7 +676,12 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			// Without a translator-confirmed terminal state, a clean Responses or Claude EOF
 			// without [DONE] remains a failed stream instead of completing it.
 			if responseFormat == sdktranslator.FormatOpenAIResponse || (responseFormat == sdktranslator.FormatClaude && !sawFinishReason) {
-				streamErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before [DONE]", streamTruncated: true}
+				streamErr := statusErr{
+					code:                 http.StatusBadGateway,
+					msg:                  "upstream stream closed before [DONE]",
+					streamTruncated:      true,
+					streamDeliveredOutput: emittedClientPayload,
+				}
 				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 				if !helps.RecordApplyPatchStreamFailureWithUsage(ctx, param, reporter, &streamUsage, streamErr) {
 					if !streamUsage.PublishFailure(ctx, reporter, streamErr) {
@@ -1366,6 +1375,7 @@ type statusErr struct {
 	requestScoped         bool
 	credentialScoped      bool
 	streamTruncated       bool
+	streamDeliveredOutput  bool
 	transientRateLimit    bool
 	transientTransport    bool
 	persistentQuotaGate   bool
@@ -1406,6 +1416,10 @@ func (e statusErr) LogDiagnostic() string { return e.diagnostic }
 // IsStreamTruncated marks a locally synthesized failure for an accepted
 // upstream stream that ended without its terminal frame.
 func (e statusErr) IsStreamTruncated() bool { return e.streamTruncated }
+
+// StreamDeliveredOutput reports whether any client-visible generation was
+// already sent before the truncated stream ended.
+func (e statusErr) StreamDeliveredOutput() bool { return e.streamDeliveredOutput }
 
 // IsTransientRateLimit marks a transient per-model capacity/admission 429
 // that must not be recorded as credential quota exhaustion.

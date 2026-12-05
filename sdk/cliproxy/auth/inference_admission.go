@@ -228,13 +228,14 @@ func (m *Manager) withInferenceAdmission(ctx context.Context, a *Auth, model str
 	// Read the currently installed authority on EVERY transport attempt. Retaining
 	// a selected credential does not retain an earlier permission.
 	return cliproxyexecutor.WithInferenceAdmission(ctx, func(ctx context.Context) error {
-		// A retained selection cannot authorize a resend after manual disable.
+		// A retained local selection cannot authorize a resend after manual disable.
+		// Home-dispatched credentials are not in the local registry; Home owns their
+		// availability and must not be filtered by the Auth object's disable flags.
 		if a != nil {
 			m.mu.RLock()
 			latest := m.auths[a.ID]
-			disabled := a.Disabled || a.Status == StatusDisabled || latest != nil && (latest.Disabled || latest.Status == StatusDisabled)
 			m.mu.RUnlock()
-			if disabled {
+			if latest != nil && (a.Disabled || a.Status == StatusDisabled || latest.Disabled || latest.Status == StatusDisabled) {
 				return &cliproxyexecutor.InferenceAdmissionError{}
 			}
 		}

@@ -17,6 +17,15 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// WaitCodexQuotaConfirmations blocks until every async WHAM confirmation
+// started for a healthy-fallback rejection has finished publishing (or failed).
+func (h *Handler) WaitCodexQuotaConfirmations() {
+	if h == nil {
+		return
+	}
+	h.codexQuotaWG.Wait()
+}
+
 func (h *Handler) observeCodexQuotaRejection(ctx context.Context, dispatched *coreauth.Auth, start time.Time, evidence resource.CodexQuotaRejection) executor.CodexQuotaOutcome {
 	fallback := coreauth.StableCodexQuotaFallback(ctx)
 	unconfirmed := executor.CodexQuotaUnhandled
@@ -61,13 +70,31 @@ func (h *Handler) publishCodexQuotaRejection(ctx context.Context, dispatched *co
 		if h.resourceCatalogClosed || ctx.Err() != nil {
 			return false
 		}
+		binding := source.Binding
+		authIndex := source.AuthIndex
+		sourceVersion := source.SourceVersion
+		// Async confirmation can outlive a catalog snapshot revision bump and
+		// projection-group refresh. Republish against the live scope/targets for
+		// the same credential resource id.
+		if snap, snapErr := h.resourceCatalog.Snapshot(); snapErr == nil {
+			binding.Scope = snap.Version
+			if len(binding.Targets) > 0 {
+				id := binding.Targets[0].ResourceID
+				for _, row := range snap.Resources {
+					if row.ResourceID == id && row.Identity == "valid" && row.Readiness == "ready" {
+						binding.Targets = append([]resource.Target{row.Target}, row.SourceBindings...)
+						break
+					}
+				}
+			}
+		}
 		var ok bool
-		ok, err = h.resourceCatalog.ObserveCodexQuotaRejection(source.Binding, source.AuthIndex, source.SourceVersion, start, evidence)
+		ok, err = h.resourceCatalog.ObserveCodexQuotaRejection(binding, authIndex, sourceVersion, start, evidence)
 		return ok
 	})
 	if err != nil {
 		log.WithFields(log.Fields{
-			"component": "credential_quota", "provider": "codex", "window": evidence.Window, "model": evidence.Model,
+			"component": "credential_quota", "provider": "codex", "window": evidence.Window, "model": evidence.Model, "err": err.Error(),
 		}).Warn("Native scoped quota rejection could not publish")
 	}
 	if handled {
@@ -176,6 +203,17 @@ func (h *Handler) codexQuotaStillCurrent(ctx context.Context, a *coreauth.Auth, 
 	if !ok || live.Disabled || live.Status == coreauth.StatusDisabled ||
 		live.RegistrationEpoch != a.RegistrationEpoch || live.CredentialVersion != a.CredentialVersion {
 		return false
+	}
+	account, _ := a.Metadata["account_id"].(string)
+	liveAccount, _ := live.Metadata["account_id"].(string)
+	if account == "" || liveAccount != account {
+		return false
+	}
+	// Async WHAM confirmation races MarkResult: the live auth may be in an error
+	// cooldown while the same OAuth grant and catalog binding remain current.
+	// Prefer the live ResourceIdentity match before a re-bind that can fail mid-flight.
+	if live.ResourceIdentity != nil && reflect.DeepEqual(*live.ResourceIdentity, source.Binding) {
+		return ctx.Err() == nil
 	}
 	live.Storage = nil
 	current := h.currentRuntimeSource(live)
