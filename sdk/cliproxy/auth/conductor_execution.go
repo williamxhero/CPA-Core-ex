@@ -308,7 +308,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx, opts = m.setupRequestBudget(ctx, req, opts)
-	ctx = m.withFrozenProviderRetries(ctx)
+	ctx = withRequestTerminalAuths(m.withFrozenProviderRetries(ctx))
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
@@ -442,7 +442,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			eligibility := authSelectionEligibilityForRequest(ctx, opts)
 			pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 			if _, okContinuity := m.canRunCodexContinuity(ctx, normalized); okContinuity &&
-				isPositiveQuotaRejectionError(errExec) {
+				isPositiveQuotaRejectionError(errExec) && !terminalFailureBlocksRedispatch(errExec) {
 				if !m.retryAllowedForRequest(ctx, attempt, normalized, retryModel, eligibility, pinnedAuthID, defaultRequestRetry, opts.Headers) {
 					continuitySession.terminated = true
 					break
@@ -526,7 +526,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	ctx = m.withFrozenProviderRetries(ctx)
+	ctx = withRequestTerminalAuths(m.withFrozenProviderRetries(ctx))
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -626,7 +626,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx, opts = m.setupRequestBudget(ctx, req, opts)
-	ctx = m.withFrozenProviderRetries(ctx)
+	ctx = withRequestTerminalAuths(m.withFrozenProviderRetries(ctx))
 	if m.HomeEnabled() {
 		if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 			defer unlockSession()
@@ -866,7 +866,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			eligibility := authSelectionEligibilityForRequest(ctx, opts)
 			pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 			if _, okContinuity := m.canRunCodexContinuity(ctx, normalized); okContinuity &&
-				isPositiveQuotaRejectionError(errStream) {
+				isPositiveQuotaRejectionError(errStream) && !terminalFailureBlocksRedispatch(errStream) {
 				if !m.retryAllowedForRequest(ctx, attempt, normalized, retryModel, eligibility, pinnedAuthID, defaultRequestRetry, opts.Headers) {
 					continuitySession.terminated = true
 					break
@@ -1179,6 +1179,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			tried[authID] = struct{}{}
 		}
 	}
+	excludeRequestTerminalAuths(ctx, tried)
 	if !homeMode {
 		for authID := range m.requestRetryRoundExclusions(retryRound, defaultRequestRetry) {
 			tried[authID] = struct{}{}
@@ -1460,6 +1461,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			tried[authID] = struct{}{}
 		}
 	}
+	excludeRequestTerminalAuths(ctx, tried)
 	if !homeMode {
 		for authID := range m.requestRetryRoundExclusions(retryRound, defaultRequestRetry) {
 			tried[authID] = struct{}{}
@@ -1737,6 +1739,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			tried[authID] = struct{}{}
 		}
 	}
+	excludeRequestTerminalAuths(ctx, tried)
 	homeExcludedAuthIDs := make(map[string]struct{})
 	for _, authID := range homeExcludedAuthIDsFromMetadata(opts.Metadata) {
 		tried[authID] = struct{}{}
@@ -1754,6 +1757,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			homeExcludedAuthIDs[authID] = struct{}{}
 		}
 	}
+	excludeRequestTerminalAuths(ctx, homeExcludedAuthIDs)
 	homeSameAuthRetries := make(map[string]int)
 	lastHomeAuthID := ""
 	homeSameAuthRetryPending := false

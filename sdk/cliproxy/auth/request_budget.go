@@ -382,9 +382,10 @@ func scheduledUpstreamTransient(err error) bool {
 	if errors.As(err, &streamErr) && (streamErr.Code == "empty_stream" || streamErr.Code == "incomplete_stream") {
 		return true
 	}
-	code := statusCodeFromError(err)
-	return isRetryableUpstreamFailure(err, clienterror.Classify(code, err.Error())) ||
-		(code == http.StatusTooManyRequests && !IsTerminalAuthError(err))
+	if isRequestInvalidError(err) {
+		return false
+	}
+	return clienterror.IsTransientFailure(statusCodeFromError(err), err)
 }
 
 func (m *Manager) canOpenScheduledRound(ctx context.Context, opts executor.Options, err error, round, defaultRetry, homeLimit int, providers []string, model string) bool {

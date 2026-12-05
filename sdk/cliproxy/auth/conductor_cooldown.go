@@ -3197,6 +3197,13 @@ func resultErrorFromError(err error) *Error {
 		if resultErr.Code == "" || resultErr.Code == transientTransportErrorCode {
 			resultErr.Code = transientTransportErrorCode
 		}
+	case resultErr.HTTPStatus == http.StatusTooManyRequests &&
+		strings.TrimSpace(resultErr.Code) == "" &&
+		clienterror.IsTransientFailure(resultErr.HTTPStatus, err):
+		// Plain rate-limit 429 is transient (#146). An empty code would
+		// otherwise fall into the quota cooldown branch and block same-provider
+		// retry. Quota-shaped bodies are terminal and keep that branch.
+		resultErr.Code = transientRateLimitErrorCode
 	}
 	return resultErr
 }

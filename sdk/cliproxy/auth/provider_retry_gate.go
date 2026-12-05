@@ -2,8 +2,6 @@ package auth
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -52,6 +50,7 @@ type providerRetryGate struct {
 	// streamReturnObserved is set when the stream model pool already recorded
 	// the failure it is returning, so the outer sweep does not count it again.
 	streamReturnObserved bool
+	requestCtx           context.Context
 }
 
 type providerRetryGateKey struct{}
@@ -148,7 +147,9 @@ func (g *providerRetryGate) bindSweep(sweep int) {
 func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate {
 	ctx = m.withFrozenProviderRetries(ctx)
 	frozen, _ := ctx.Value(frozenProviderRetriesKey{}).(frozenProviderRetries)
-	return newProviderRetryGate(frozen.n, frozen.maxRetryInterval)
+	gate := newProviderRetryGate(frozen.n, frozen.maxRetryInterval)
+	gate.requestCtx = ctx
+	return gate
 }
 
 // Observe records one real upstream failure. Transient failures consume the
@@ -179,6 +180,9 @@ func (g *providerRetryGate) Observe(provider, authID string, err error) (stopMod
 	// non-transient failure and a sweep that must not stay on the provider.
 	// The transient cap below is unchanged.
 	g.noteTraceCall(provider)
+	if clienterror.IsTerminalFailure(statusCodeFromError(err), err) {
+		noteRequestTerminalAuth(g.requestCtx, authID)
+	}
 	if g.suppressed {
 		return false
 	}
@@ -349,22 +353,10 @@ func (g *providerRetryGate) clearPin() {
 }
 
 func providerTransientConsumesRetry(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || isRequestInvalidError(err) {
 		return false
 	}
-	if isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isSchedulerRejectError(err) || cliproxyexecutor.IsInferenceAdmissionError(err) || IsTerminalAuthError(err) {
-		return false
-	}
-	status := statusCodeFromError(err)
-	switch status {
-	case http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
-		return false
-	}
-	class := clienterror.Classify(status, err.Error())
-	if class == clienterror.FailureQuotaExhausted {
-		return false
-	}
-	return isRetryableUpstreamFailure(err, class)
+	return clienterror.IsTransientFailure(statusCodeFromError(err), err)
 }
 
 func (m *Manager) transientRetryCooldown(auth *Auth) time.Duration {

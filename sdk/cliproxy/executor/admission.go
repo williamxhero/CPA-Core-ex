@@ -43,6 +43,10 @@ func (*InferenceAdmissionError) Error() string {
 	return "inference admission unavailable or restricted"
 }
 func (*InferenceAdmissionError) StatusCode() int { return http.StatusServiceUnavailable }
+
+// IsInferenceAdmission marks a local admission rejection. It is terminal for
+// the current request even when the status is 503.
+func (*InferenceAdmissionError) IsInferenceAdmission() bool { return true }
 func IsInferenceAdmissionError(err error) bool {
 	var e *InferenceAdmissionError
 	return errors.As(err, &e)

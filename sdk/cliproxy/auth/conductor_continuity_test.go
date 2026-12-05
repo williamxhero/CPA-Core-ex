@@ -291,7 +291,7 @@ func TestCodexContinuityWaitBudgetTighteningAndNonExtension(t *testing.T) {
 }
 
 func TestCodexContinuityPreOutput429QuotaGuardAndBoundary(t *testing.T) {
-	t.Run("positive quota 429 waits and redispatches on ready", func(t *testing.T) {
+	t.Run("positive quota 429 is terminal and is not redispatched", func(t *testing.T) {
 		clock := newFakeContinuityClock(time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC))
 		manager := NewManager(nil, nil, nil)
 		manager.SetContinuityClockForTest(clock)
@@ -344,12 +344,12 @@ func TestCodexContinuityPreOutput429QuotaGuardAndBoundary(t *testing.T) {
 			},
 		})
 
-		res, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5-codex"}, cliproxyexecutor.Options{Stream: true})
-		if errStream != nil {
-			t.Fatalf("ExecuteStream() error = %v, want nil", errStream)
+		_, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5-codex"}, cliproxyexecutor.Options{Stream: true})
+		if errStream == nil {
+			t.Fatal("ExecuteStream() error = nil, want terminal quota error")
 		}
-		if res == nil || attempts.Load() != 2 || continuityPolls != 2 {
-			t.Fatalf("attempts=%d continuityPolls=%d, want 2 and 2", attempts.Load(), continuityPolls)
+		if attempts.Load() != 1 || continuityPolls != 0 {
+			t.Fatalf("attempts=%d continuityPolls=%d, want 1 and 0", attempts.Load(), continuityPolls)
 		}
 	})
 
@@ -763,7 +763,7 @@ func TestCodexContinuityScopeAndAuthorityBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("continuity termination skips antigravity credits fallback", func(t *testing.T) {
+	t.Run("terminal quota does not consult continuity and may use another provider", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
 			decision pluginapi.SchedulerContinuityDecision
@@ -852,14 +852,14 @@ func TestCodexContinuityScopeAndAuthorityBoundaries(t *testing.T) {
 					},
 				})
 
-				if _, errExec := manager.Execute(context.Background(), []string{"codex", "antigravity"}, cliproxyexecutor.Request{Model: testModel}, cliproxyexecutor.Options{}); errExec == nil {
-					t.Fatal("Execute() error = nil, want 429 error")
+				if _, errExec := manager.Execute(context.Background(), []string{"codex", "antigravity"}, cliproxyexecutor.Request{Model: testModel}, cliproxyexecutor.Options{}); errExec != nil {
+					t.Fatalf("Execute() error = %v, want antigravity fallback", errExec)
 				}
-				if _, errStream := manager.ExecuteStream(context.Background(), []string{"codex", "antigravity"}, cliproxyexecutor.Request{Model: testModel}, cliproxyexecutor.Options{Stream: true}); errStream == nil {
-					t.Fatal("ExecuteStream() error = nil, want 429 error")
+				if _, errStream := manager.ExecuteStream(context.Background(), []string{"codex", "antigravity"}, cliproxyexecutor.Request{Model: testModel}, cliproxyexecutor.Options{Stream: true}); errStream != nil {
+					t.Fatalf("ExecuteStream() error = %v, want antigravity fallback", errStream)
 				}
-				if agCalls.Load() != 0 {
-					t.Fatalf("agCalls = %d, want 0 when Codex continuity terminated", agCalls.Load())
+				if agCalls.Load() != 2 {
+					t.Fatalf("agCalls = %d, want 2", agCalls.Load())
 				}
 			})
 		}
@@ -1106,7 +1106,7 @@ func TestCodexContinuityScopeAndAuthorityBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("json quota_exceeded in Error() and ResponseBody() enters pre_output_429 continuity", func(t *testing.T) {
+	t.Run("json quota_exceeded in Error() and ResponseBody() is terminal", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			err  error
@@ -1172,12 +1172,12 @@ func TestCodexContinuityScopeAndAuthorityBoundaries(t *testing.T) {
 						return pluginapi.SchedulerContinuityResponse{Decision: pluginapi.SchedulerContinuityReady}, true, nil
 					},
 				})
-				resp, errExec := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5-codex"}, cliproxyexecutor.Options{})
-				if errExec != nil {
-					t.Fatalf("Execute() error = %v", errExec)
+				_, errExec := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: "gpt-5-codex"}, cliproxyexecutor.Options{})
+				if errExec == nil {
+					t.Fatal("Execute() error = nil, want terminal quota error")
 				}
-				if string(resp.Payload) != `{"ok":true}` || attempts.Load() != 2 || calls.Load() != 2 {
-					t.Fatalf("resp=%s attempts=%d calls=%d, want ok/2/2", resp.Payload, attempts.Load(), calls.Load())
+				if attempts.Load() != 1 || calls.Load() != 0 {
+					t.Fatalf("attempts=%d calls=%d, want 1 and 0", attempts.Load(), calls.Load())
 				}
 			})
 		}

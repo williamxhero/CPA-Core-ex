@@ -1887,19 +1887,13 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		(status != 0 || hasUpstreamExecutionAttempt(err)) &&
 		!isTransientRateLimitError(err) && !credentialSelection
 	configuredUpstreamLimit := m.configuredUpstreamErrorRetryLimit()
-	failureClass := clienterror.Classify(status, err.Error())
-	if failureClass == clienterror.FailureQuotaExhausted && m.allCandidatesQuotaTerminated(providers, model) {
+	if !credentialSelection && clienterror.IsTerminalFailure(status, err) {
 		return 0, false
 	}
-	transientUpstream := isRetryableUpstreamFailure(err, failureClass)
-	// A quota-shaped error is only terminal after both resource classes are
-	// explicitly exhausted across every eligible credential. Until then it is
-	// a retryable upstream failure, including when one class is unknown or the
-	// provider's quota read failed. Selection failures keep their own cooldown
-	// schedule and never borrow the upstream unlimited-retry override.
-	if failureClass == clienterror.FailureQuotaExhausted && !credentialSelection {
-		transientUpstream = true
+	if m.allRequestCandidatesTerminal(ctx, providers, model) {
+		return 0, false
 	}
+	transientUpstream := !credentialSelection && clienterror.IsTransientFailure(status, err)
 	if status == http.StatusOK && !hiddenRetry {
 		return 0, false
 	}
@@ -2118,19 +2112,14 @@ func isRequestRetryRoundError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if clienterror.IsHiddenClientRetry(err.Error()) {
+	status := statusCodeFromError(err)
+	if clienterror.IsTerminalFailure(status, err) {
+		return false
+	}
+	if clienterror.IsTransientFailure(status, err) || clienterror.IsHiddenClientRetry(err.Error()) {
 		return true
 	}
-	classified := clienterror.Classify(statusCodeFromError(err), err.Error())
-	if classified == clienterror.FailureClientCanceled &&
-		statusCodeFromError(err) == clienterror.StatusClientClosedRequest &&
-		clienterror.IsUpstreamHTTPResponse(err) {
-		return true
-	}
-	if classified == clienterror.FailureTransientUpstream || classified == clienterror.FailureQuotaExhausted {
-		return true
-	}
-	return isCredentialRetryRoundStatus(statusCodeFromError(err)) || isTransientTransportError(err)
+	return isCredentialRetryRoundStatus(status) || isTransientTransportError(err)
 }
 
 // cooldownWaitJitterCap bounds the random jitter added to cooldown waits so a

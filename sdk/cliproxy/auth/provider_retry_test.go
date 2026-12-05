@@ -535,7 +535,6 @@ func TestExecuteProviderRetry_NonTransientDoesNotConsume(t *testing.T) {
 		wantB  bool
 		status int
 	}{
-		{name: "429", err: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "slow down"}, wantB: true},
 		{name: "quota", err: &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"code":"insufficient_quota","message":"no credits"}}`}, wantB: true},
 		{name: "401", err: &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}, wantB: true},
 		{name: "402", err: &Error{HTTPStatus: http.StatusPaymentRequired, Message: "payment required"}, wantB: true},
@@ -576,6 +575,31 @@ func TestExecuteProviderRetry_NonTransientDoesNotConsume(t *testing.T) {
 			requireCallOrder(t, got, []string{authA.ID, authB.ID})
 		})
 	}
+}
+
+func TestExecuteProviderRetry_Plain429ConsumesSameProviderRetries(t *testing.T) {
+	disableTransientCooldown(t)
+	model := "provider-retry-plain-429"
+	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	providerA := model + "-a"
+	providerB := model + "-b"
+	authA := &Auth{ID: model + "-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	authB := &Auth{ID: model + "-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, authA, model)
+	registerProviderRetryAuth(t, manager, authB, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, onCall: func(string, int) error {
+		return &Error{HTTPStatus: http.StatusTooManyRequests, Message: "slow down"}
+	}})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+	resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatalf("Execute() error = %v calls %v", err, log.snapshot())
+	}
+	if string(resp.Payload) != authB.ID {
+		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authB.ID, log.snapshot())
+	}
+	requireCallOrder(t, log.snapshot(), append(repeatIDs(authA.ID, 3), authB.ID))
 }
 
 func TestExecuteProviderRetry_CancelAndDisabledDoNotRetry(t *testing.T) {

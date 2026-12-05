@@ -159,7 +159,7 @@ func TestManagerAllCandidatesQuotaTerminatedFiltersUnrelatedModels(t *testing.T)
 	}
 }
 
-func TestQuotaErrorWithOneResourceRemainingStillRetries(t *testing.T) {
+func TestQuotaShaped429DoesNotOpenAnotherSweep(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	manager.SetUpstreamErrorRetryLimit(-1)
 	manager.auths["quota-partial"] = &Auth{
@@ -170,9 +170,8 @@ func TestQuotaErrorWithOneResourceRemainingStillRetries(t *testing.T) {
 	}
 	retryAfter := 2 * time.Second
 	err := withTrustedRetryAfter(quotaTestStatusError{status: 429, msg: "quota exhausted"}, &retryAfter)
-	wait, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, err, 0, []string{"codex"}, "model", time.Second, -1, 0, nil)
-	if !retry || wait != retryAfter {
-		t.Fatalf("quota with one resource remaining = wait %s retry %t, want %s/true", wait, retry, retryAfter)
+	if wait, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, err, 0, []string{"codex"}, "model", time.Second, -1, 0, nil); retry || wait != 0 {
+		t.Fatalf("quota-shaped 429 = wait %s retry %t, want 0/false", wait, retry)
 	}
 }
 
@@ -201,10 +200,10 @@ func TestFiniteQuotaRetryWaitsPastMaxInterval(t *testing.T) {
 		}},
 	}
 	retryAfter := 2 * time.Second
-	err := withTrustedRetryAfter(quotaTestStatusError{status: 429, msg: "quota exhausted"}, &retryAfter)
+	err := withTrustedRetryAfter(quotaTestStatusError{status: 429, msg: "slow down"}, &retryAfter)
 	wait, retry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), cliproxyexecutor.Options{}, err, 0, []string{"codex"}, "model", time.Second, -1, 0, nil)
 	if !retry || wait != retryAfter {
-		t.Fatalf("finite quota retry = wait %s retry %t, want %s/true", wait, retry, retryAfter)
+		t.Fatalf("finite plain 429 retry = wait %s retry %t, want %s/true", wait, retry, retryAfter)
 	}
 }
 

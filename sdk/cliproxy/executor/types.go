@@ -167,6 +167,9 @@ func (e *RequestTerminatedError) Error() string {
 	return "request terminated by plugin"
 }
 
+// IsRequestTerminated marks a plugin stop. The request does not sweep again.
+func (e *RequestTerminatedError) IsRequestTerminated() bool { return e != nil }
+
 // StatusCode returns the plugin-defined downstream HTTP status.
 func (e *RequestTerminatedError) StatusCode() int {
 	if e == nil {

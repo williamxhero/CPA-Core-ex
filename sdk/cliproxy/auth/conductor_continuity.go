@@ -11,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -411,6 +412,16 @@ func isPreAdmissionContinuityError(err error) bool {
 		return authErr.Code == "auth_unavailable" || authErr.Code == "model_cooldown"
 	}
 	return false
+}
+
+// terminalFailureBlocksRedispatch reports an error that ends this request for
+// the credential that produced it. Quota and other terminal failures are not
+// waited on and redispatched by continuity.
+func terminalFailureBlocksRedispatch(err error) bool {
+	if err == nil {
+		return false
+	}
+	return clienterror.IsTerminalFailure(statusCodeFromError(err), err)
 }
 
 func isPositiveQuotaRejectionError(err error) bool {
