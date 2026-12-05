@@ -27,7 +27,7 @@ var (
 
 type Catalog struct {
 	ownedFileReplacements map[string]string
-	reauthenticatedCodex  string
+	reauthenticatedCodex  string // reconcileLocked unblock uses ownedFileReplacements only; SaveReauthenticatedCodex sets both.
 	configuredProjection  *configuredSourceProjection
 
 	mu                                  sync.Mutex

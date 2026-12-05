@@ -810,3 +810,57 @@ func TestFileTokenStoreLegacyExtensionlessMigrationAndExactDelete(t *testing.T) 
 		}
 	})
 }
+
+type recordingSourceIdentityWriter struct {
+	saveAuthFileCalls int
+}
+
+func (r *recordingSourceIdentityWriter) BindAuths(path string, data []byte, auths []*cliproxyauth.Auth) error {
+	return nil
+}
+
+func (r *recordingSourceIdentityWriter) SaveAuthFile(path string, data []byte) ([]byte, error) {
+	r.saveAuthFileCalls++
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), data...), nil
+}
+
+func TestFileTokenStoreMetadataSaveUsesSourceIdentityWriter(t *testing.T) {
+	baseDir := t.TempDir()
+	fileName := "metadata-owned.json"
+	path := filepath.Join(baseDir, fileName)
+	existing := []byte(`{"type":"antigravity","access_token":"old-token","disabled":false}`)
+	if errWrite := os.WriteFile(path, existing, 0o600); errWrite != nil {
+		t.Fatalf("write existing auth file: %v", errWrite)
+	}
+
+	writer := &recordingSourceIdentityWriter{}
+	store := NewFileTokenStore()
+	store.SetBaseDir(baseDir)
+	store.SetSourceIdentityBinder(writer)
+	auth := &cliproxyauth.Auth{
+		ID:       fileName,
+		FileName: fileName,
+		Metadata: map[string]any{
+			"type":         "antigravity",
+			"access_token": "new-token",
+		},
+	}
+
+	if _, errSave := store.Save(context.Background(), auth); errSave != nil {
+		t.Fatalf("Save() error = %v", errSave)
+	}
+	if writer.saveAuthFileCalls != 1 {
+		t.Fatalf("SaveAuthFile calls = %d, want 1", writer.saveAuthFileCalls)
+	}
+	persisted, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatalf("read saved auth file: %v", errRead)
+	}
+	expected := []byte(`{"type":"antigravity","access_token":"new-token","disabled":false}`)
+	if !jsonEqual(persisted, expected) {
+		t.Fatalf("saved auth file = %s, want JSON equal to %s", persisted, expected)
+	}
+}
