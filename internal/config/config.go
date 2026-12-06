@@ -136,9 +136,11 @@ type Config struct {
 	// honored. A missing key may be filled from the deprecated max-retry-interval.
 	MinRetryInterval int `yaml:"min-retry-interval" json:"min-retry-interval"`
 	// ProviderTransientRetries is how many times one request may retry a
-	// transient failure on the same provider. 0 switches provider immediately.
-	// The legal range is 0 through MaxProviderTransientRetries. A missing key
-	// uses DefaultProviderTransientRetries.
+	// transient failure on the same credential (API key / auth ID). Sibling
+	// keys that share a provider name are different credentials. 0 switches
+	// credential immediately. The legal range is 0 through
+	// MaxProviderTransientRetries. A missing key uses
+	// DefaultProviderTransientRetries.
 	ProviderTransientRetries int `yaml:"provider-transient-retries" json:"provider-transient-retries"`
 
 	// QuotaExceeded defines the behavior when a quota is exceeded.

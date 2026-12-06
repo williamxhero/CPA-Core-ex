@@ -1689,6 +1689,13 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	for {
 		routeReservation.release()
 		routeReservation = nil
+		// Same-credential transient budget: wait and pin before the next pick so
+		// a sibling API key under the same provider cannot steal the stay.
+		if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+			return cliproxyexecutor.Response{}, errRearm
+		} else if again {
+			// Fall through: rearm already waited, deleted tried, and pinned.
+		}
 		if !gate.consumeBypass() && roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) {
 			if again, errLimit := m.afterCredentialLimit(ctx, gate, tried, retryModel, lastErr, upstreamErr); errLimit != nil {
 				return cliproxyexecutor.Response{}, errLimit
@@ -1738,11 +1745,6 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			gate.clearPin()
 		}
 		if errPick != nil {
-			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
-				return cliproxyexecutor.Response{}, errRearm
-			} else if again {
-				continue
-			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -2103,6 +2105,13 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	for {
 		routeReservation.release()
 		routeReservation = nil
+		// Same-credential transient budget: wait and pin before the next pick so
+		// a sibling API key under the same provider cannot steal the stay.
+		if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+			return cliproxyexecutor.Response{}, errRearm
+		} else if again {
+			// Fall through: rearm already waited, deleted tried, and pinned.
+		}
 		if !gate.consumeBypass() && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if again, errLimit := m.afterCredentialLimit(ctx, gate, tried, retryModel, lastErr, upstreamErr); errLimit != nil {
 				return cliproxyexecutor.Response{}, errLimit
@@ -2152,11 +2161,6 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			gate.clearPin()
 		}
 		if errPick != nil {
-			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
-				return cliproxyexecutor.Response{}, errRearm
-			} else if again {
-				continue
-			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -2532,6 +2536,15 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	for {
 		routeReservation.release()
 		routeReservation = nil
+		if !homeMode {
+			// Same-credential transient budget: wait and pin before the next pick so
+			// a sibling API key under the same provider cannot steal the stay.
+			if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
+				return nil, errRearm
+			} else if again {
+				// Fall through: rearm already waited, deleted tried, and pinned.
+			}
+		}
 		allowSameAuthRetry := homeMode && !(RequestBudgetEnforced(ctx) && requestSentToCredential(ctx, lastHomeAuthID)) && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
 		if homeMode {
 			if roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) && !allowSameAuthRetry {
@@ -2614,13 +2627,6 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 		}
 		if errPick != nil {
-			if !homeMode {
-				if again, errRearm := m.rearmSameProviderCredential(ctx, gate, tried, retryModel); errRearm != nil {
-					return nil, errRearm
-				} else if again {
-					continue
-				}
-			}
 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 			var homeCooldown *homeDispatchRetryAfterError
 			if homeMode && lastErr != nil && errors.As(errPick, &homeCooldown) && homeCooldown != nil {

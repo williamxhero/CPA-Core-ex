@@ -630,7 +630,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						// This branch calls noteTransient directly, so the trace
 						// count has to be recorded here. Observe already counts
 						// its own call and must not be counted twice.
-						g.noteTransient(provider, auth.ID, nil)
+						g.noteTransient(auth.ID, nil)
 						g.noteTraceCall(provider)
 					} else {
 						g.Observe(provider, auth.ID, err)

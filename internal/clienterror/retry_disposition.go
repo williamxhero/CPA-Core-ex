@@ -117,11 +117,15 @@ func failureText(err error) string {
 
 func isTransientHTTPStatus(status int) bool {
 	switch status {
-	case http.StatusRequestTimeout,
+	case http.StatusNotFound,
+		http.StatusRequestTimeout,
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout:
+		// 404 is treated as transient: paid upstreams often return an empty-body
+		// 404 during brief network/gateway flaps, so same-credential retries may
+		// recover before rotating to another API key.
 		return true
 	default:
 		return status >= 520 && status <= 526

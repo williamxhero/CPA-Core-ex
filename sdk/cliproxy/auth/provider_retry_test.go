@@ -371,11 +371,9 @@ func TestExecuteProviderRetry_Transient503UsesSameCredentialWait(t *testing.T) {
 func TestRearmSameProviderCredentialCanceledContextDoesNotRearm(t *testing.T) {
 	disableTransientCooldown(t)
 	manager := NewManager(nil, nil, nil)
-	const provider = "rearm-cancel"
 	const authID = "rearm-cancel-auth"
 	gate := newProviderRetryGate(1, time.Hour)
-	gate.lock = provider
-	gate.lastAuth[provider] = authID
+	gate.lock = authID
 	tried := map[string]struct{}{authID: {}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -444,16 +442,55 @@ func TestProviderRetryTraceDoesNotExhaustLongRetryAfter(t *testing.T) {
 	}
 }
 
-func TestExecuteProviderRetry_DifferentCredentialDoesNotWait(t *testing.T) {
+func TestExecuteProviderRetry_SameProviderSiblingRetriesSameCredential(t *testing.T) {
 	setTransientCooldownSeconds(t, 0)
 	clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
-	model := "provider-retry-different-credential"
+	model := "provider-retry-sibling-same-cred"
 	manager := newProviderRetryManager(2, 0, 0, 0)
 	manager.SetMinRetryInterval(5 * time.Second)
 	manager.SetContinuityClockForTest(clock)
 	provider := "provider-retry-siblings"
 	high := &Auth{ID: "sibling-high", Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
 	low := &Auth{ID: "sibling-low", Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, high, model)
+	registerProviderRetryAuth(t, manager, low, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{
+		provider: provider,
+		log:      log,
+		onCall: func(id string, call int) error {
+			if id == high.ID && call <= 3 {
+				return &retryAfterStatusError{status: http.StatusBadGateway, message: "bad gateway", retryAfter: 60 * time.Second}
+			}
+			return nil
+		},
+	})
+	resp, err := manager.Execute(context.Background(), []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(resp.Payload) != low.ID {
+		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, low.ID, log.snapshot())
+	}
+	// 1+n=3 same-credential transient attempts, then the sibling key.
+	requireCallOrder(t, log.snapshot(), []string{high.ID, high.ID, high.ID, low.ID})
+	if waits := clock.waits(); len(waits) != 2 || waits[0] != 60*time.Second || waits[1] != 60*time.Second {
+		t.Fatalf("waits = %v, want two 60s same-credential waits", waits)
+	}
+}
+
+func TestExecuteProviderRetry_DifferentCredentialAfterExhaustDoesNotWait(t *testing.T) {
+	setTransientCooldownSeconds(t, 0)
+	clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
+	model := "provider-retry-different-credential"
+	// n=0: first transient failure releases the stay and moves to the sibling
+	// without a same-credential wait.
+	manager := newProviderRetryManager(0, 0, 0, 0)
+	manager.SetMinRetryInterval(5 * time.Second)
+	manager.SetContinuityClockForTest(clock)
+	provider := "provider-retry-siblings-n0"
+	high := &Auth{ID: "sibling-n0-high", Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	low := &Auth{ID: "sibling-n0-low", Provider: provider, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
 	registerProviderRetryAuth(t, manager, high, model)
 	registerProviderRetryAuth(t, manager, low, model)
 	log := &providerRetryLog{}
@@ -577,6 +614,31 @@ func TestExecuteProviderRetry_Plain429ConsumesSameProviderRetries(t *testing.T) 
 	log := &providerRetryLog{}
 	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, onCall: func(string, int) error {
 		return &Error{HTTPStatus: http.StatusTooManyRequests, Message: "slow down"}
+	}})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+	resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatalf("Execute() error = %v calls %v", err, log.snapshot())
+	}
+	if string(resp.Payload) != authB.ID {
+		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authB.ID, log.snapshot())
+	}
+	requireCallOrder(t, log.snapshot(), append(repeatIDs(authA.ID, 3), authB.ID))
+}
+
+func TestExecuteProviderRetry_Empty404ConsumesSameCredentialRetries(t *testing.T) {
+	disableTransientCooldown(t)
+	model := "provider-retry-empty-404"
+	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	providerA := model + "-a"
+	providerB := model + "-b"
+	authA := &Auth{ID: model + "-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	authB := &Auth{ID: model + "-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, authA, model)
+	registerProviderRetryAuth(t, manager, authB, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerA, log: log, onCall: func(string, int) error {
+		return &Error{HTTPStatus: http.StatusNotFound, Message: ""}
 	}})
 	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
 	resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})

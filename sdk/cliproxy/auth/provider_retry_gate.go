@@ -2,13 +2,14 @@ package auth
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-// providerRetryGate is one sweep's same-provider transient retry budget.
+// providerRetryGate is one sweep's same-credential transient retry budget.
 // A sweep is one executeMixedOnce, executeCountMixedOnce, or
 // executeStreamMixedOnce round. The caller freezes n at request start and
 // builds a new gate for every sweep, so the count resets when the next sweep
@@ -18,25 +19,28 @@ import (
 // The gate only counts, locks, and decides the wait. It does not know whether
 // the call was streaming, scheduled, or a token count.
 //
+// Budgets are per credential (auth ID / API key). A transient failure keeps
+// the next pick on that credential until 1+n attempts are used; only then may
+// selection move to another credential that shares the same provider name.
 // Same-credential wait is max(positive Retry-After, min-retry-interval).
 // A missing or invalid Retry-After counts as zero. A non-positive minimum
 // adds no local wait, and a longer Retry-After is still waited in full.
-// The gate does not exhaust the provider because Retry-After exceeds a local
-// cap. Selecting a different credential or provider does not wait.
+// Selecting a different credential or provider does not wait.
 type providerRetryGate struct {
 	n                int
 	minRetryInterval time.Duration
-	calls            map[string]int
-	// traceCalls counts every upstream call in the sweep. It does not drive the
-	// 1+n cap; calls remains the transient-only budget.
-	traceCalls  map[string]int
-	lastAuth    map[string]string
-	retryAfter  map[string]time.Duration
-	exhausted   map[string]struct{}
-	lock        string
-	released    bool
-	bypassLimit bool
-	onlyAuthID  string
+	// calls counts transient failures per credential in this sweep.
+	calls map[string]int
+	// traceCalls counts every upstream call by scheduling provider. It does
+	// not drive the 1+n cap; calls remains the transient-only budget.
+	traceCalls map[string]int
+	retryAfter map[string]time.Duration
+	exhausted  map[string]struct{}
+	// lock is the auth ID that still owes same-credential retries.
+	lock         string
+	released     bool
+	bypassLimit  bool
+	onlyAuthID   string
 	// sweep is the 1-based index of this gate's pass. A positive value stops a
 	// reused stream gate from adopting a nested replay's round number.
 	sweep        int
@@ -71,7 +75,6 @@ func newProviderRetryGate(n int, minRetryInterval time.Duration) *providerRetryG
 		minRetryInterval: minRetryInterval,
 		calls:            make(map[string]int),
 		traceCalls:       make(map[string]int),
-		lastAuth:         make(map[string]string),
 		retryAfter:       make(map[string]time.Duration),
 		exhausted:        make(map[string]struct{}),
 	}
@@ -111,12 +114,12 @@ func providerRetryGateFromContext(ctx context.Context) *providerRetryGate {
 }
 
 // streamSameProviderRetryAllowed reports whether a failed stream may stay on
-// its provider. Requests that cannot be replayed keep the immediate switch.
+// its credential. Requests that cannot be replayed keep the immediate switch.
 func streamSameProviderRetryAllowed(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
 	return !replayUnsafeRequest(req, opts)
 }
 
-// suppressStay disables same-provider locking for this sweep. Counts already
+// suppressStay disables same-credential locking for this sweep. Counts already
 // recorded stay recorded; later failures no longer lock or consume the budget.
 func (g *providerRetryGate) suppressStay() {
 	if g == nil {
@@ -127,7 +130,7 @@ func (g *providerRetryGate) suppressStay() {
 }
 
 // providerSwitchRetriesExhausted means this sweep already used 1+n transient
-// calls on the provider. It is not retry_limit, which stops further sweeps.
+// calls on the credential. It is not retry_limit, which stops further sweeps.
 const providerSwitchRetriesExhausted = "provider_retries_exhausted"
 
 func (g *providerRetryGate) bindSweep(sweep int) {
@@ -148,11 +151,6 @@ func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate 
 	return gate
 }
 
-// Observe records one real upstream failure. Transient failures consume the
-// per-provider budget and may lock the next pick to that provider. Every
-// other failure clears the lock so selection keeps today's immediate behavior.
-// stopModels is set only after this provider has used 1+n transient calls and
-// n is positive, so n == 0 does not interrupt model-alias fallback.
 func (g *providerRetryGate) consumeStreamReturnObserved() bool {
 	if g == nil || !g.streamReturnObserved {
 		return false
@@ -168,12 +166,17 @@ func (g *providerRetryGate) markStreamReturnObserved() {
 	g.streamReturnObserved = true
 }
 
+// Observe records one real upstream failure. Transient failures consume the
+// per-credential budget and may lock the next pick to that credential. Every
+// other failure clears the lock so selection keeps today's immediate behavior.
+// stopModels is set only after this credential has used 1+n transient calls and
+// n is positive, so n == 0 does not interrupt model-alias fallback.
 func (g *providerRetryGate) Observe(provider, authID string, err error) (stopModels bool) {
 	if g == nil || err == nil {
 		return false
 	}
 	// Every failed upstream call is visible on the trace, including a
-	// non-transient failure and a sweep that must not stay on the provider.
+	// non-transient failure and a sweep that must not stay on the credential.
 	// The transient cap below is unchanged.
 	g.noteTraceCall(provider)
 	if !isConfiguredTLSHandshakeTimeoutError(err) && clienterror.IsTerminalFailure(statusCodeFromError(err), err) {
@@ -186,8 +189,8 @@ func (g *providerRetryGate) Observe(provider, authID string, err error) (stopMod
 		g.releaseStay()
 		return false
 	}
-	g.noteTransient(provider, authID, retryAfterFromError(err))
-	return g.n > 0 && g.exhaustedProvider(provider)
+	g.noteTransient(authID, retryAfterFromError(err))
+	return g.n > 0 && g.exhaustedCredential(authID)
 }
 
 // noteTraceCall records one upstream call for the routing trace. It is not
@@ -206,11 +209,11 @@ func (g *providerRetryGate) noteTraceCall(provider string) {
 	g.traceCalls[key]++
 }
 
-func (g *providerRetryGate) noteTransient(provider, authID string, retryAfter *time.Duration) {
+func (g *providerRetryGate) noteTransient(authID string, retryAfter *time.Duration) {
 	if g == nil || g.suppressed || g.n <= 0 {
 		return
 	}
-	key := canonicalSchedulingProvider(provider)
+	key := strings.TrimSpace(authID)
 	if key == "" {
 		return
 	}
@@ -226,7 +229,6 @@ func (g *providerRetryGate) noteTransient(provider, authID string, retryAfter *t
 	} else {
 		delete(g.retryAfter, key)
 	}
-	g.lastAuth[key] = authID
 	if g.calls[key] >= 1+g.n {
 		g.switchReason = providerSwitchRetriesExhausted
 		g.exhaust(key)
@@ -258,33 +260,19 @@ func (g *providerRetryGate) releaseStay() {
 	g.bypassLimit = false
 }
 
-func (g *providerRetryGate) exhaustedProvider(provider string) bool {
+func (g *providerRetryGate) exhaustedCredential(authID string) bool {
 	if g == nil {
 		return false
 	}
-	_, ok := g.exhausted[canonicalSchedulingProvider(provider)]
+	_, ok := g.exhausted[strings.TrimSpace(authID)]
 	return ok
 }
 
-// Narrow removes providers that already used 1+n transient calls and, while
-// a retry is still owed, leaves only the locked provider. n == 0 returns the
-// input unchanged.
+// Narrow keeps the provider list intact. Same-credential sticking is enforced
+// by pinning the failed auth ID after rearm, not by dropping sibling API keys
+// that share a provider name.
 func (g *providerRetryGate) Narrow(providers []string) []string {
-	if g == nil || (g.lock == "" && len(g.exhausted) == 0) {
-		return providers
-	}
-	out := make([]string, 0, len(providers))
-	for _, provider := range providers {
-		key := canonicalSchedulingProvider(provider)
-		if _, done := g.exhausted[key]; done {
-			continue
-		}
-		if g.lock != "" && key != g.lock {
-			continue
-		}
-		out = append(out, provider)
-	}
-	return out
+	return providers
 }
 
 func (g *providerRetryGate) staying() bool {
@@ -299,14 +287,14 @@ func (g *providerRetryGate) lastFailedAuth() string {
 	if !g.staying() {
 		return ""
 	}
-	return g.lastAuth[g.lock]
+	return g.lock
 }
 
 // SameCredentialWait is the delay before calling the credential that just
 // failed. Retry-After is a remaining duration: delay-seconds, or a future
 // HTTP-date already converted to remaining seconds. Absent or invalid hints
 // contribute zero. The result is the larger of that hint and the configured
-// minimum, and it is never turned into provider exhaustion.
+// minimum, and it is never turned into credential exhaustion.
 func (g *providerRetryGate) SameCredentialWait() time.Duration {
 	if g == nil || !g.staying() {
 		return 0

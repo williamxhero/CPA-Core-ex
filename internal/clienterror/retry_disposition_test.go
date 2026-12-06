@@ -60,6 +60,8 @@ func TestRetryDispositionTable(t *testing.T) {
 		err    error
 		want   RetryDisposition
 	}{
+		{name: "404 empty", status: http.StatusNotFound, err: errors.New(""), want: RetryDispositionTransient},
+		{name: "404 plain", status: http.StatusNotFound, err: errors.New("not found"), want: RetryDispositionTransient},
 		{name: "408", status: http.StatusRequestTimeout, err: errors.New("timeout"), want: RetryDispositionTransient},
 		{name: "500", status: http.StatusInternalServerError, err: errors.New("internal"), want: RetryDispositionTransient},
 		{name: "502", status: http.StatusBadGateway, err: errors.New("bad gateway"), want: RetryDispositionTransient},
