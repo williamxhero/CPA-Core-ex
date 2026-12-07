@@ -351,6 +351,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		var sawIncomplete bool
 		var committed bool
 		var deliveredAny bool
+		var midstreamAcc MidstreamForwardedAccumulator
 		replayed := false
 		pending := make([]cliproxyexecutor.StreamChunk, 0, len(buffered))
 		pendingBytes := 0
@@ -429,6 +430,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		}
 		send := func(chunk cliproxyexecutor.StreamChunk) bool {
 			RecordRequestStreamOutput(ctx, chunk.Payload)
+			if len(chunk.Payload) > 0 {
+				midstreamAcc.Observe(chunk.Payload)
+			}
 			if chunk.Err != nil {
 				if session := continuitySessionFromContext(ctx); session != nil {
 					session.setLastStreamProvider(provider)
@@ -504,7 +508,10 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if activeReplay == nil {
 				activeReplay = replay
 			}
-			if err == nil || activeReplay == nil || deliveredAny || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
+			recoveryClass, _ := midstreamAcc.Classify()
+			streamReq := cliproxyexecutor.Request{Payload: opts.OriginalRequest}
+			allowOriginalResend := midstreamOriginalResendAfterDelivery(ctx, streamReq, opts, recoveryClass, deliveredAny)
+			if err == nil || activeReplay == nil || (deliveredAny && !allowOriginalResend) || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
 				return false
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, err, m.requestScopedErrorConfig(ctx))
@@ -521,7 +528,10 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				return true
 			}
 			if RequestBudgetEnforced(ctx) {
-				return scheduledUpstreamTransient(err)
+				if scheduledUpstreamTransient(err) {
+					return true
+				}
+				return allowOriginalResend && isRetryableUpstreamFailure(err, clienterror.Classify(statusCodeFromError(err), err.Error()))
 			}
 			if statusCodeFromError(err) == http.StatusInsufficientStorage {
 				var authErr *Error
@@ -614,7 +624,14 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				err = markUpstreamExecutionAttemptFromContext(ctx, err)
 			}
 			err = recordFailure(err)
-			if pilotCodex(ctx, provider) && deliveredAny {
+			recoveryClass, recoverySnap := midstreamAcc.Classify()
+			streamReq := cliproxyexecutor.Request{Payload: opts.OriginalRequest}
+			allowOriginalResend := midstreamOriginalResendAfterDelivery(ctx, streamReq, opts, recoveryClass, deliveredAny)
+			if allowOriginalResend {
+				replayState = streamReplayStateFromContext(ctx)
+				armMidstreamOriginalResendAccounting(ctx, replayState, MidstreamRecoveryToolResend, recoverySnap)
+			}
+			if pilotCodex(ctx, provider) && deliveredAny && !allowOriginalResend {
 				requestBudgetFromContext(ctx).setRetryStop(retryStopOutputCommitted)
 			}
 			activeReplay := streamReplayCoordinatorFromContext(ctx)
@@ -717,6 +734,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						committed = false
 						deliveredAny = false
 						replayed = true
+						midstreamAcc = MidstreamForwardedAccumulator{}
 						replayState = streamReplayStateFromContext(retryCtx)
 						holdUntilComplete = activeReplay != nil && m.requestRetryLimit() < 0 && replayState != nil && replayState.holdUntilComplete()
 						resetBootstrapTimer()
@@ -1036,6 +1054,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 		} else if !committed && len(pending) > 0 && !flushPending() {
 			return
+		}
+		if !failed && ctx.Err() == nil {
+			clearMidstreamOriginalResendAccounting(ctx)
 		}
 		if !failed && !replayed && ctx.Err() == nil && (ephemeralResult || claudeOAuthRequestCancellation(ctx, auth, nil) == nil) {
 			m.recordExecutionResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}, auth, ephemeralResult)
