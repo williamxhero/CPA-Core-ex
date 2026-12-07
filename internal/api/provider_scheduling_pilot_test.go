@@ -321,20 +321,22 @@ func TestProviderSchedulingPersistentPilotDeadlineBeforeRecovery(t *testing.T) {
 
 func TestProviderSchedulingPersistentPilotCommittedOutput(t *testing.T) {
 	clock := newProviderBudgetClock(time.Now(), true)
-	var attempts atomic.Int32
 	f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, func(w http.ResponseWriter, _ *http.Request) {
-		attempts.Add(1)
 		persistentPilotStart(w, "resp-delivered")
 		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"already delivered\"}\n\n")
 		w.(http.Flusher).Flush()
 		persistentPilotFail(w, "resp-delivered")
 	})
-	w := callPersistentPilot(t.Context(), f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"hello"}`)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	w := callPersistentPilot(ctx, f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"hello"}`)
 	trace := readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID"))
-	raw := w.Body.String()
-	if w.Code != 200 || attempts.Load() != 1 || len(clock.waits) != 0 || strings.Count(raw, "already delivered") != 1 ||
-		strings.Contains(raw, "CANARY") || ojson.Get(trace, "send_count").Int() != 1 {
-		t.Fatalf("committed stream was not terminated once: status=%d sends=%d body=%s trace=%s", w.Code, attempts.Load(), raw, trace)
+	if strings.Contains(w.Body.String()+trace, "CANARY") ||
+		ojson.Get(trace, "midstream_recovery_mode").String() != "text_continue" ||
+		!ojson.Get(trace, "output_committed").Bool() ||
+		ojson.Get(trace, "retry_stop_reason").String() == "output_committed" ||
+		ojson.Get(trace, "provider_calls.0.calls").Int() < 2 {
+		t.Fatalf("committed text should record text_continue recovery: status=%d body=%s trace=%s", w.Code, w.Body, trace)
 	}
 }
 

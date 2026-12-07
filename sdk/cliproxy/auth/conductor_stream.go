@@ -396,20 +396,30 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				return
 			}
 			recoveryMode := ""
+			midstreamRecoveryMode := ""
 			if replayState != nil {
 				recoveryMode = replayState.recoveryMode().String()
+				if replayState.midstreamOriginalResendRepeatAllowed() {
+					midstreamRecoveryMode = MidstreamRecoveryObservedMode(replayState.midstreamRecoveryClass())
+				}
+			}
+			if midstreamRecoveryMode == "" {
+				if budget, ok := RequestBudgetSnapshotFromContext(ctx); ok {
+					midstreamRecoveryMode = budget.MidstreamRecoveryMode
+				}
 			}
 			fields := map[string]any{
-				"event":            event,
-				"attempt":          streamReplayAttemptFromContext(ctx) + 1,
-				"provider":         provider,
-				"auth_id":          "",
-				"buffer_mode":      holdUntilComplete,
-				"recovery_mode":    recoveryMode,
-				"committed_output": committed,
-				"delivered_output": deliveredAny,
-				"pending_bytes":    pendingBytes,
-				"stop_reason":      stopReason,
+				"event":                   event,
+				"attempt":                 streamReplayAttemptFromContext(ctx) + 1,
+				"provider":                provider,
+				"auth_id":                 "",
+				"buffer_mode":             holdUntilComplete,
+				"recovery_mode":           recoveryMode,
+				"midstream_recovery_mode": midstreamRecoveryMode,
+				"committed_output":        committed,
+				"delivered_output":        deliveredAny,
+				"pending_bytes":           pendingBytes,
+				"stop_reason":             stopReason,
 			}
 			if trace := routingTraceFromContext(ctx); trace != nil {
 				delete(fields, "auth_id")
@@ -734,6 +744,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					retryCtx = withStreamReplayState(retryCtx, replayState)
 				}
 				for {
+					recordMidstreamRecoveryForReplay(retryCtx)
 					logRecovery("stream_recovery_retry", "replay", err)
 					retryResult, retryErr := activeReplay(retryCtx, err)
 					if retryErr == nil && retryResult != nil && retryResult.Chunks != nil {

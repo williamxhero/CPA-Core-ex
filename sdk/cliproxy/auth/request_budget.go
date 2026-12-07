@@ -34,41 +34,42 @@ func scheduledAlternateRoundFromContext(ctx context.Context) *scheduledAlternate
 // RequestBudgetSnapshot contains request accounting, never route identities or payloads.
 // Round is zero-based. RoundAttempts counts business sends, not selected credentials.
 type RequestBudgetSnapshot struct {
-	Attempts            int
-	Round               int
-	RoundAttempts       int
-	ActiveWait          time.Duration
-	OutputCommitted     bool
-	ReplayUnsafe        bool
-	UpstreamCode        string
-	UpstreamCategory    string
-	pacedStatus         int
-	UpstreamRetryAt     time.Time
-	UpstreamRetrySource string
-	ServedModel         string
-	UpstreamDecision    string
-	RetryStopReason     string
+	Attempts              int
+	Round                 int
+	RoundAttempts         int
+	ActiveWait            time.Duration
+	OutputCommitted       bool
+	ReplayUnsafe          bool
+	UpstreamCode          string
+	UpstreamCategory      string
+	pacedStatus           int
+	UpstreamRetryAt       time.Time
+	UpstreamRetrySource   string
+	ServedModel           string
+	UpstreamDecision      string
+	RetryStopReason       string
+	MidstreamRecoveryMode string
 }
 
 type requestBudget struct {
 	trace atomic.Pointer[routingTrace]
 	mu    sync.Mutex
 	RequestBudgetSnapshot
-	enforced            bool
-	persistentRetry     bool
-	persistentLimit     int
-	pilotExplicitLimit  bool
-	waiting             bool
-	deadline            time.Time
-	configuredWait      time.Duration
-	credentials         map[string]struct{}
-	routes              map[string]struct{}
-	pilotRejected       map[string]struct{}
-	maxCredentials      int
-	antigravityFailure              scheduledAntigravityFailure
-	antigravityWaitUsed             bool
-	midstreamOriginalResendPending  bool
-	now                             func() time.Time
+	enforced                       bool
+	persistentRetry                bool
+	persistentLimit                int
+	pilotExplicitLimit             bool
+	waiting                        bool
+	deadline                       time.Time
+	configuredWait                 time.Duration
+	credentials                    map[string]struct{}
+	routes                         map[string]struct{}
+	pilotRejected                  map[string]struct{}
+	maxCredentials                 int
+	antigravityFailure             scheduledAntigravityFailure
+	antigravityWaitUsed            bool
+	midstreamOriginalResendPending bool
+	now                            func() time.Time
 }
 
 func requestBudgetFromContext(ctx context.Context) *requestBudget {
@@ -1013,6 +1014,7 @@ func (m *Manager) executeScheduledStream(ctx context.Context, providers []string
 			if len(replayOpts.OriginalRequest) == 0 && len(replayReq.Payload) > 0 {
 				replayOpts.OriginalRequest = append([]byte(nil), replayReq.Payload...)
 			}
+			recordMidstreamRecoveryForReplay(replayCtx)
 			applyMidstreamRecoveryToReplay(streamReplayStateFromContext(replayCtx), &replayReq, &replayOpts)
 			return runScheduledExecution(m, withStreamReplayExcludedAuthIDs(replayCtx, nil), providers, replayReq, replayOpts, cause, func(ctx context.Context, opts executor.Options, round, roundLimit int, homeLimit *int) (*executor.StreamResult, error) {
 				_, maxCredentials, _ := m.retrySettings()
