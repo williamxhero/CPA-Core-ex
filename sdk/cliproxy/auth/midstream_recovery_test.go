@@ -222,6 +222,34 @@ func TestBuildMidstreamRecoveryUpstreamBody_Responses(t *testing.T) {
 	}
 }
 
+func TestMidstreamTextContinueStripPayload(t *testing.T) {
+	t.Run("chat_completions", func(t *testing.T) {
+		stripper := newMidstreamTextContinueStripper(MidstreamForwardedSnapshot{AssistantPlainText: "Hello par"})
+		first := sse(`{"choices":[{"delta":{"content":"Hello par"}}]}`)
+		if got := stripper.StripPayload(first); got != nil && len(bytes.TrimSpace(got)) > 0 {
+			t.Fatalf("first strip = %q, want empty", got)
+		}
+		second := sse(`{"choices":[{"delta":{"content":"tial"}}]}`)
+		got := string(stripper.StripPayload(second))
+		if !strings.Contains(got, "tial") {
+			t.Fatalf("second strip = %q, want tial", got)
+		}
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		stripper := newMidstreamTextContinueStripper(MidstreamForwardedSnapshot{AssistantPlainText: "Part"})
+		dup := sse(`{"type":"response.output_text.delta","delta":"Part"}`)
+		if got := stripper.StripPayload(dup); len(bytes.TrimSpace(got)) != 0 {
+			t.Fatalf("dup strip = %q, want empty", got)
+		}
+		inc := sse(`{"type":"response.output_text.delta","delta":"ial"}`)
+		got := string(stripper.StripPayload(inc))
+		if !strings.Contains(got, "ial") {
+			t.Fatalf("inc strip = %q", got)
+		}
+	})
+}
+
 func TestMidstreamForwardedAccumulator(t *testing.T) {
 	var acc MidstreamForwardedAccumulator
 	acc.Observe(sse(`{"type":"response.created","response":{"id":"r1"}}`))

@@ -352,6 +352,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		var committed bool
 		var deliveredAny bool
 		var midstreamAcc MidstreamForwardedAccumulator
+		var textContinueStripper *midstreamTextContinueStripper
 		replayed := false
 		pending := make([]cliproxyexecutor.StreamChunk, 0, len(buffered))
 		pendingBytes := 0
@@ -430,9 +431,6 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		}
 		send := func(chunk cliproxyexecutor.StreamChunk) bool {
 			RecordRequestStreamOutput(ctx, chunk.Payload)
-			if len(chunk.Payload) > 0 {
-				midstreamAcc.Observe(chunk.Payload)
-			}
 			if chunk.Err != nil {
 				if session := continuitySessionFromContext(ctx); session != nil {
 					session.setLastStreamProvider(provider)
@@ -508,10 +506,10 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if activeReplay == nil {
 				activeReplay = replay
 			}
-			recoveryClass, _ := midstreamAcc.Classify()
+			recoveryClass, recoverySnap := midstreamAcc.Classify()
 			streamReq := cliproxyexecutor.Request{Payload: opts.OriginalRequest}
-			allowOriginalResend := midstreamOriginalResendAfterDelivery(ctx, streamReq, opts, recoveryClass, deliveredAny)
-			if err == nil || activeReplay == nil || (deliveredAny && !allowOriginalResend) || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
+			allowMidstreamRecovery := midstreamRecoveryEligible(ctx, streamReq, opts, recoveryClass, recoverySnap, deliveredAny, committed)
+			if err == nil || activeReplay == nil || (deliveredAny && !allowMidstreamRecovery) || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
 				return false
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, err, m.requestScopedErrorConfig(ctx))
@@ -531,7 +529,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				if scheduledUpstreamTransient(err) {
 					return true
 				}
-				return allowOriginalResend && isRetryableUpstreamFailure(err, clienterror.Classify(statusCodeFromError(err), err.Error()))
+				return allowMidstreamRecovery && isRetryableUpstreamFailure(err, clienterror.Classify(statusCodeFromError(err), err.Error()))
 			}
 			if statusCodeFromError(err) == http.StatusInsufficientStorage {
 				var authErr *Error
@@ -565,6 +563,12 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			payload := chunk.Payload
 			if applyRewrite {
 				payload = rewriteForceMappedStreamChunk(rewriter, payload)
+			}
+			if len(payload) > 0 {
+				midstreamAcc.Observe(payload)
+			}
+			if textContinueStripper != nil && len(payload) > 0 {
+				payload = textContinueStripper.StripPayload(payload)
 			}
 			if len(payload) == 0 {
 				return true
@@ -626,12 +630,12 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			err = recordFailure(err)
 			recoveryClass, recoverySnap := midstreamAcc.Classify()
 			streamReq := cliproxyexecutor.Request{Payload: opts.OriginalRequest}
-			allowOriginalResend := midstreamOriginalResendAfterDelivery(ctx, streamReq, opts, recoveryClass, deliveredAny)
-			if allowOriginalResend {
+			allowMidstreamRecovery := midstreamRecoveryEligible(ctx, streamReq, opts, recoveryClass, recoverySnap, deliveredAny, committed)
+			if allowMidstreamRecovery {
 				replayState = streamReplayStateFromContext(ctx)
-				armMidstreamOriginalResendAccounting(ctx, replayState, MidstreamRecoveryToolResend, recoverySnap)
+				armMidstreamOriginalResendAccounting(ctx, replayState, recoveryClass, recoverySnap)
 			}
-			if pilotCodex(ctx, provider) && deliveredAny && !allowOriginalResend {
+			if pilotCodex(ctx, provider) && deliveredAny && !allowMidstreamRecovery {
 				requestBudgetFromContext(ctx).setRetryStop(retryStopOutputCommitted)
 			}
 			activeReplay := streamReplayCoordinatorFromContext(ctx)
@@ -661,7 +665,14 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					cancelUpstream()
 				}
 				discardStreamChunks(source)
-				discardPending()
+				if recoveryClass == MidstreamRecoveryTextContinue && !deliveredAny && len(pending) > 0 {
+					if !flushPending() {
+						failed = true
+						return nil, false
+					}
+				} else {
+					discardPending()
+				}
 				replayState = streamReplayStateFromContext(ctx)
 				bufferLimitOnly := isStreamRecoveryBufferLimit(err)
 				if replayState != nil {
@@ -736,6 +747,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						replayed = true
 						midstreamAcc = MidstreamForwardedAccumulator{}
 						replayState = streamReplayStateFromContext(retryCtx)
+						if replayState != nil && replayState.midstreamRecoveryClass() == MidstreamRecoveryTextContinue {
+							textContinueStripper = newMidstreamTextContinueStripper(replayState.midstreamRecoverySnapshot())
+						}
 						holdUntilComplete = activeReplay != nil && m.requestRetryLimit() < 0 && replayState != nil && replayState.holdUntilComplete()
 						resetBootstrapTimer()
 						return retryResult.Chunks, true

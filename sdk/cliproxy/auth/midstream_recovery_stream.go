@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -22,8 +23,10 @@ func midstreamOriginalResendClass(class MidstreamRecoveryClass) bool {
 	return class == MidstreamRecoveryNone || class == MidstreamRecoveryToolResend
 }
 
-func midstreamOriginalResendAllowed(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass) bool {
-	if class != MidstreamRecoveryToolResend {
+func midstreamRecoveryAllowed(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass) bool {
+	switch class {
+	case MidstreamRecoveryToolResend, MidstreamRecoveryTextContinue:
+	default:
 		return false
 	}
 	if streamReplayForbidden(opts) {
@@ -38,12 +41,42 @@ func midstreamOriginalResendAllowed(ctx context.Context, req cliproxyexecutor.Re
 	return true
 }
 
+func midstreamOriginalResendAllowed(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass) bool {
+	return class == MidstreamRecoveryToolResend && midstreamRecoveryAllowed(ctx, req, opts, class)
+}
+
+func midstreamRecoveryEligible(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass, snap MidstreamForwardedSnapshot, deliveredAny, outputCommitted bool) bool {
+	if !midstreamRecoveryAllowed(ctx, req, opts, class) {
+		return false
+	}
+	switch class {
+	case MidstreamRecoveryToolResend:
+		return deliveredAny
+	case MidstreamRecoveryTextContinue:
+		if strings.TrimSpace(snap.AssistantPlainText) == "" {
+			return false
+		}
+		return deliveredAny || outputCommitted
+	default:
+		return false
+	}
+}
+
+func midstreamRecoveryAfterDelivery(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass, deliveredAny bool) bool {
+	return midstreamRecoveryEligible(ctx, req, opts, class, MidstreamForwardedSnapshot{}, deliveredAny, false)
+}
+
 func midstreamOriginalResendAfterDelivery(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass, deliveredAny bool) bool {
-	return deliveredAny && midstreamOriginalResendAllowed(ctx, req, opts, class)
+	return midstreamRecoveryAfterDelivery(ctx, req, opts, class, deliveredAny) && class == MidstreamRecoveryToolResend
 }
 
 func (s *streamReplayState) armMidstreamOriginalResend(class MidstreamRecoveryClass, snap MidstreamForwardedSnapshot) {
-	if s == nil || class != MidstreamRecoveryToolResend {
+	switch class {
+	case MidstreamRecoveryToolResend, MidstreamRecoveryTextContinue:
+	default:
+		return
+	}
+	if s == nil {
 		return
 	}
 	s.midstreamClass.Store(class)
