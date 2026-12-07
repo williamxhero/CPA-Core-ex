@@ -511,14 +511,11 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 			return err
 		}
-		retryable := func(err error) bool {
+		retryable := func(err error, allowMidstreamRecovery bool) bool {
 			activeReplay := streamReplayCoordinatorFromContext(ctx)
 			if activeReplay == nil {
 				activeReplay = replay
 			}
-			recoveryClass, recoverySnap := midstreamAcc.Classify()
-			streamReq := cliproxyexecutor.Request{Payload: opts.OriginalRequest}
-			allowMidstreamRecovery := midstreamRecoveryEligible(ctx, streamReq, opts, recoveryClass, recoverySnap, deliveredAny, committed)
 			if err == nil || activeReplay == nil || (deliveredAny && !allowMidstreamRecovery) || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
 				return false
 			}
@@ -653,7 +650,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				activeReplay = replay
 			}
 			_, creditsContinue := err.(antigravityCreditsBootstrapContinue)
-			if !creditsContinue && !(creditsStream && isRequestStopError(err)) && retryable(err) {
+			if !creditsContinue && !(creditsStream && isRequestStopError(err)) && retryable(err, allowMidstreamRecovery) {
 				// The call that just failed shares the sweep gate with later
 				// replays, so the ladder cannot add another 1+n on top.
 				if g := providerRetryGateFromContext(ctx); g != nil && auth != nil {

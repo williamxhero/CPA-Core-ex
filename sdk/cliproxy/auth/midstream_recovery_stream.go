@@ -19,10 +19,6 @@ func scheduledRecoveryTransient(ctx context.Context, err error) bool {
 	return isRetryableUpstreamFailure(err, clienterror.Classify(statusCodeFromError(err), err.Error()))
 }
 
-func midstreamOriginalResendClass(class MidstreamRecoveryClass) bool {
-	return class == MidstreamRecoveryNone || class == MidstreamRecoveryToolResend
-}
-
 func midstreamRecoveryAllowed(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass) bool {
 	switch class {
 	case MidstreamRecoveryToolResend, MidstreamRecoveryTextContinue:
@@ -32,17 +28,17 @@ func midstreamRecoveryAllowed(ctx context.Context, req cliproxyexecutor.Request,
 	if streamReplayForbidden(opts) {
 		return false
 	}
-	if requestMayRunHostedTools(opts.OriginalRequest) || requestMayRunHostedTools(req.Payload) {
+	if requestMayRunHostedTools(opts.OriginalRequest) {
+		return false
+	}
+	if len(req.Payload) > 0 && (len(opts.OriginalRequest) == 0 || !bytes.Equal(opts.OriginalRequest, req.Payload)) &&
+		requestMayRunHostedTools(req.Payload) {
 		return false
 	}
 	if budget, ok := RequestBudgetSnapshotFromContext(ctx); !ok || budget.ReplayUnsafe {
 		return false
 	}
 	return true
-}
-
-func midstreamOriginalResendAllowed(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass) bool {
-	return class == MidstreamRecoveryToolResend && midstreamRecoveryAllowed(ctx, req, opts, class)
 }
 
 func midstreamRecoveryEligible(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass, snap MidstreamForwardedSnapshot, deliveredAny, outputCommitted bool) bool {
@@ -60,14 +56,6 @@ func midstreamRecoveryEligible(ctx context.Context, req cliproxyexecutor.Request
 	default:
 		return false
 	}
-}
-
-func midstreamRecoveryAfterDelivery(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass, deliveredAny bool) bool {
-	return midstreamRecoveryEligible(ctx, req, opts, class, MidstreamForwardedSnapshot{}, deliveredAny, false)
-}
-
-func midstreamOriginalResendAfterDelivery(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass, deliveredAny bool) bool {
-	return midstreamRecoveryAfterDelivery(ctx, req, opts, class, deliveredAny) && class == MidstreamRecoveryToolResend
 }
 
 func (s *streamReplayState) armMidstreamOriginalResend(class MidstreamRecoveryClass, snap MidstreamForwardedSnapshot) {
@@ -93,6 +81,8 @@ func (s *streamReplayState) clearMidstreamOriginalResend() {
 		return
 	}
 	s.midstreamRepeat.Store(false)
+	s.midstreamClass.Store(MidstreamRecoveryClass(""))
+	s.midstreamSnapshot.Store(MidstreamForwardedSnapshot{})
 }
 
 func (s *streamReplayState) midstreamRecoveryClass() MidstreamRecoveryClass {
@@ -147,13 +137,22 @@ func (b *requestBudget) clearMidstreamOriginalResend() {
 }
 
 func budgetAllowsMidstreamOriginalResend(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
 	if state := streamReplayStateFromContext(ctx); state != nil && state.midstreamOriginalResendRepeatAllowed() {
-		if budget, ok := RequestBudgetSnapshotFromContext(ctx); ok && !budget.ReplayUnsafe && ctx.Err() == nil {
+		if budget, ok := RequestBudgetSnapshotFromContext(ctx); ok && !budget.ReplayUnsafe {
 			return true
 		}
 	}
 	b := requestBudgetFromContext(ctx)
-	return b != nil && b.midstreamOriginalResendActive() && ctx.Err() == nil
+	if b == nil || !b.midstreamOriginalResendActive() {
+		return false
+	}
+	if budget, ok := RequestBudgetSnapshotFromContext(ctx); ok && budget.ReplayUnsafe {
+		return false
+	}
+	return true
 }
 
 func recordMidstreamRecoveryForReplay(ctx context.Context) {
@@ -167,14 +166,15 @@ func recordMidstreamRecoveryForReplay(ctx context.Context) {
 
 func recordMidstreamRecoveryObserved(ctx context.Context, class MidstreamRecoveryClass) {
 	mode := MidstreamRecoveryObservedMode(class)
-	if mode == "" {
-		return
-	}
 	b := requestBudgetFromContext(ctx)
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
+	if b.MidstreamRecoveryMode == mode {
+		b.mu.Unlock()
+		return
+	}
 	b.MidstreamRecoveryMode = mode
 	snapshot := b.RequestBudgetSnapshot
 	b.mu.Unlock()

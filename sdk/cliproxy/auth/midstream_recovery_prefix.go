@@ -18,7 +18,7 @@ func newMidstreamTextContinueStripper(snap MidstreamForwardedSnapshot) *midstrea
 }
 
 func (s *midstreamTextContinueStripper) StripPayload(payload []byte) []byte {
-	if s == nil || len(payload) == 0 || s.remaining == "" && !s.hasRemaining() {
+	if s == nil || len(payload) == 0 || !s.hasRemaining() {
 		return payload
 	}
 	lines := bytes.Split(payload, []byte("\n"))
@@ -153,23 +153,19 @@ func (s *midstreamTextContinueStripper) stripSSEData(data []byte) ([]byte, bool)
 	if !changed {
 		return data, false
 	}
+	if !midstreamJSONObjectVisible(obj) {
+		return nil, true
+	}
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return data, false
 	}
-	if !midstreamJSONChunkVisible(out) {
-		return nil, true
-	}
 	return out, true
 }
 
-func midstreamJSONChunkVisible(data []byte) bool {
-	if len(bytes.TrimSpace(data)) == 0 {
+func midstreamJSONObjectVisible(obj map[string]any) bool {
+	if len(obj) == 0 {
 		return false
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(data, &obj); err != nil || len(obj) == 0 {
-		return len(bytes.TrimSpace(data)) > 0
 	}
 	if choices, ok := obj["choices"].([]any); ok {
 		for _, item := range choices {
@@ -181,30 +177,22 @@ func midstreamJSONChunkVisible(data []byte) bool {
 			if !ok || len(delta) == 0 {
 				continue
 			}
-			if content, ok := delta["content"].(string); ok && content != "" {
-				return true
-			}
-			if len(delta) > 0 {
-				return true
-			}
+			return true
 		}
 		return false
 	}
 	if eventType, ok := obj["type"].(string); ok {
 		switch strings.ToLower(strings.TrimSpace(eventType)) {
 		case "response.output_text.delta", "response.refusal.delta":
-			if delta, ok := obj["delta"].(string); ok && delta != "" {
-				return true
-			}
-			return false
+			delta, _ := obj["delta"].(string)
+			return delta != ""
 		case "content_block_delta":
 			delta, _ := obj["delta"].(map[string]any)
-			if text, _ := delta["text"].(string); text != "" {
-				return true
-			}
+			text, _ := delta["text"].(string)
+			return text != ""
 		}
 	}
-	return len(obj) > 0
+	return true
 }
 
 func consumeForwardedPrefix(remaining *string, chunk string) string {

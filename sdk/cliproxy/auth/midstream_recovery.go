@@ -9,7 +9,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-// MidstreamRecoveryClass names the forwarded-output shape that drives mid-stream recovery.
 type MidstreamRecoveryClass string
 
 const (
@@ -17,15 +16,14 @@ const (
 	MidstreamRecoveryTextContinue MidstreamRecoveryClass = "text_continue"
 	MidstreamRecoveryToolResend   MidstreamRecoveryClass = "tool_resend"
 
-	midstreamContinueUserText = "Continue from where you stopped. Do not repeat any text you already wrote."
+	midstreamContinueUserText           = "Continue from where you stopped. Do not repeat any text you already wrote."
+	midstreamRecoveryModeOriginalResend = "original_resend"
 )
 
-// MidstreamForwardedSnapshot captures assistant plain text accumulated from forwarded chunks.
 type MidstreamForwardedSnapshot struct {
 	AssistantPlainText string
 }
 
-// MidstreamForwardedAccumulator ingests client-forwarded stream payloads until Classify is called.
 type MidstreamForwardedAccumulator struct {
 	plainText       strings.Builder
 	incompleteTool  bool
@@ -33,19 +31,13 @@ type MidstreamForwardedAccumulator struct {
 	chatToolOpen    map[int]bool
 }
 
-// Observe records one forwarded stream payload (raw bytes written to the downstream client).
 func (a *MidstreamForwardedAccumulator) Observe(payload []byte) {
 	if a == nil || len(payload) == 0 {
 		return
 	}
-	if a.chatToolOpen == nil {
-		a.chatToolOpen = make(map[int]bool)
-	}
 	for _, rawLine := range bytes.Split(payload, []byte("\n")) {
 		line := bytes.TrimSpace(rawLine)
-		if len(line) == 0 || bytes.HasPrefix(line, []byte(":")) ||
-			bytes.HasPrefix(line, []byte("event:")) || bytes.HasPrefix(line, []byte("id:")) ||
-			bytes.HasPrefix(line, []byte("retry:")) {
+		if len(line) == 0 || isSSEMetadataLine(line) {
 			continue
 		}
 		data := line
@@ -65,7 +57,6 @@ func (a *MidstreamForwardedAccumulator) observeJSON(data []byte) {
 	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) > 0 && trimmed[0] != '{' {
-		// Opaque non-JSON payload counts as plain text for recovery classification.
 		a.plainText.Write(data)
 		return
 	}
@@ -87,7 +78,6 @@ func (a *MidstreamForwardedAccumulator) observeJSON(data []byte) {
 			a.plainText.WriteString(delta)
 		}
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
-		// Reasoning-only deltas do not qualify for text continue.
 	case "response.output_item.added", "response.output_item.done":
 		item, _ := obj["item"].(map[string]any)
 		a.observeResponsesOutputItem(eventType, item)
@@ -129,6 +119,9 @@ func (a *MidstreamForwardedAccumulator) observeChatChoices(choices []any) {
 				a.plainText.WriteString(content)
 			}
 			if toolCalls, ok := delta["tool_calls"].([]any); ok {
+				if a.chatToolOpen == nil {
+					a.chatToolOpen = make(map[int]bool)
+				}
 				for _, tc := range toolCalls {
 					call, ok := tc.(map[string]any)
 					if !ok {
@@ -143,10 +136,6 @@ func (a *MidstreamForwardedAccumulator) observeChatChoices(choices []any) {
 					}
 					a.chatToolOpen[idx] = true
 					a.incompleteTool = true
-					fn, _ := call["function"].(map[string]any)
-					if args, _ := fn["arguments"].(string); args != "" && !json.Valid([]byte(args)) {
-						a.incompleteTool = true
-					}
 				}
 			}
 		}
@@ -199,21 +188,21 @@ func (a *MidstreamForwardedAccumulator) noteResponsesToolActivity() {
 	a.incompleteTool = true
 }
 
-// Classify returns the recovery class and accumulated plain text for the forwarded stream so far.
 func (a *MidstreamForwardedAccumulator) Classify() (MidstreamRecoveryClass, MidstreamForwardedSnapshot) {
 	if a == nil {
 		return MidstreamRecoveryNone, MidstreamForwardedSnapshot{}
 	}
+	text := a.plainText.String()
+	snap := MidstreamForwardedSnapshot{AssistantPlainText: text}
 	if a.incompleteTool || a.toolOutstanding > 0 || len(a.chatToolOpen) > 0 {
-		return MidstreamRecoveryToolResend, MidstreamForwardedSnapshot{AssistantPlainText: a.plainText.String()}
+		return MidstreamRecoveryToolResend, snap
 	}
-	if text := strings.TrimSpace(a.plainText.String()); text != "" {
-		return MidstreamRecoveryTextContinue, MidstreamForwardedSnapshot{AssistantPlainText: a.plainText.String()}
+	if strings.TrimSpace(text) != "" {
+		return MidstreamRecoveryTextContinue, snap
 	}
 	return MidstreamRecoveryNone, MidstreamForwardedSnapshot{}
 }
 
-// ClassifyMidstreamForwarded classifies one or more forwarded stream payloads.
 func ClassifyMidstreamForwarded(payloads ...[]byte) (MidstreamRecoveryClass, MidstreamForwardedSnapshot) {
 	var acc MidstreamForwardedAccumulator
 	for _, payload := range payloads {
@@ -222,19 +211,15 @@ func ClassifyMidstreamForwarded(payloads ...[]byte) (MidstreamRecoveryClass, Mid
 	return acc.Classify()
 }
 
-// MidstreamRecoveryObservedMode maps a class to the recovery-mode label used in request diagnostics.
 func MidstreamRecoveryObservedMode(class MidstreamRecoveryClass) string {
 	switch class {
-	case MidstreamRecoveryTextContinue:
-		return "text_continue"
-	case MidstreamRecoveryToolResend:
-		return "tool_resend"
+	case MidstreamRecoveryTextContinue, MidstreamRecoveryToolResend:
+		return string(class)
 	default:
-		return "original_resend"
+		return midstreamRecoveryModeOriginalResend
 	}
 }
 
-// BuildMidstreamRecoveryUpstreamBody clones or extends the downstream original request for a recovery attempt.
 func BuildMidstreamRecoveryUpstreamBody(originalRequest []byte, sourceFormat translator.Format, class MidstreamRecoveryClass, snapshot MidstreamForwardedSnapshot) ([]byte, error) {
 	switch class {
 	case MidstreamRecoveryNone, MidstreamRecoveryToolResend:
