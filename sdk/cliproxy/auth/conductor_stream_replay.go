@@ -74,6 +74,9 @@ type streamReplayState struct {
 	excludedAuthStore atomic.Value
 	replayProviders   atomic.Value
 	replayModel       atomic.Value
+	midstreamRepeat   atomic.Bool
+	midstreamClass    atomic.Value
+	midstreamSnapshot atomic.Value
 }
 
 func (s *streamReplayState) setReplayScope(providers []string, model string) {

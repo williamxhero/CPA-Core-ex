@@ -832,6 +832,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}
 
 	if RequestBudgetEnforced(ctx) {
+		if !streamReplayForbidden(opts) && !streamReplayDisabled(ctx) {
+			var replayState *streamReplayState
+			ctx, replayState = bindStreamReplayState(ctx, &opts)
+			replayState.setReplayScope(append([]string(nil), normalized...), authSelectionModelFromOptions(opts, req.Model))
+		}
 		return m.executeScheduledStream(ctx, normalized, req, opts, pinnedThread)
 	}
 
@@ -869,7 +874,10 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				childCtx = withStreamReplayState(childCtx, replayState)
 				childCtx = withStreamReplayExcludedAuthIDs(childCtx, replayState.excludedAuthIDs())
 				stageProviders := replayState.filterProviders(replayProviders)
-				result, errReplay := m.ExecuteStream(childCtx, stageProviders, replayReq, replayOpts)
+				replayAttemptReq := replayReq
+				replayAttemptOpts := replayOpts
+				applyMidstreamRecoveryToReplay(replayState, &replayAttemptReq, &replayAttemptOpts)
+				result, errReplay := m.ExecuteStream(childCtx, stageProviders, replayAttemptReq, replayAttemptOpts)
 				if errReplay == nil {
 					return result, nil
 				}
