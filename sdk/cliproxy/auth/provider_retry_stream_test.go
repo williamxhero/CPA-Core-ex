@@ -166,10 +166,11 @@ func TestExecuteStream_ReplayUnsafeDoesNotStayOnProvider(t *testing.T) {
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID})
 }
 
-func TestExecuteStream_CommittedOutputIsNotRetried(t *testing.T) {
+func TestExecuteStream_CommittedTextUsesMidstreamContinue(t *testing.T) {
 	disableTransientCooldown(t)
 	const model = "stream-provider-retry-committed"
 	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	manager.SetUpstreamErrorRetryLimit(-1)
 	providerA := "stream-retry-committed-a"
 	providerB := "stream-retry-committed-b"
 	authA := &Auth{ID: "stream-committed-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
@@ -179,10 +180,16 @@ func TestExecuteStream_CommittedOutputIsNotRetried(t *testing.T) {
 	log := &providerRetryLog{}
 	manager.RegisterExecutor(&providerRetryStreamExecutor{
 		providerRetryScriptExecutor: providerRetryScriptExecutor{provider: providerA, log: log},
-		stream: func(authID string, _ int) (*cliproxyexecutor.StreamResult, error) {
-			chunks := make(chan cliproxyexecutor.StreamChunk, 2)
-			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n")}
-			chunks <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}}
+		stream: func(authID string, call int) (*cliproxyexecutor.StreamResult, error) {
+			chunks := make(chan cliproxyexecutor.StreamChunk, 3)
+			if call == 1 {
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n")}
+				chunks <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway", Retryable: true}}
+			} else {
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n")}
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\" again\"}\n\n")}
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"ok\",\"status\":\"completed\"}}\n\n")}
+			}
 			close(chunks)
 			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
 		},
@@ -191,18 +198,24 @@ func TestExecuteStream_CommittedOutputIsNotRetried(t *testing.T) {
 		providerRetryScriptExecutor: providerRetryScriptExecutor{provider: providerB, log: log},
 	})
 
-	stream, err := manager.ExecuteStream(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	original := []byte(`{"model":"stream-provider-retry-committed","input":"hello"}`)
+	stream, err := manager.ExecuteStream(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model, Payload: original}, cliproxyexecutor.Options{
+		Stream:          true,
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: original,
+	})
 	if err != nil {
 		t.Fatalf("ExecuteStream() error = %v, calls %v", err, log.snapshot())
 	}
 	payload, streamErr := drainProviderRetryStream(t, stream)
-	if streamErr == nil {
-		t.Fatalf("expected terminal stream error, payload %q, calls %v", payload, log.snapshot())
+	if streamErr != nil {
+		t.Fatalf("expected mid-stream text_continue recovery, stream error = %v, calls %v", streamErr, log.snapshot())
 	}
-	if !strings.Contains(payload, "visible") {
-		t.Fatalf("payload = %q, want committed text, calls %v", payload, log.snapshot())
+	class, snap := ClassifyMidstreamForwarded([]byte(payload))
+	if class != MidstreamRecoveryTextContinue || snap.AssistantPlainText != "visible again" {
+		t.Fatalf("payload text = %q, calls %v", snap.AssistantPlainText, log.snapshot())
 	}
-	requireCallOrder(t, log.snapshot(), []string{authA.ID})
+	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID})
 }
 
 func TestExecuteStream_EnforceMatchesLegacySameProviderRetry(t *testing.T) {
