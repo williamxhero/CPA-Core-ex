@@ -166,7 +166,7 @@ func TestExecuteStream_ReplayUnsafeDoesNotStayOnProvider(t *testing.T) {
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID})
 }
 
-func TestExecuteStream_CommittedOutputIsNotRetried(t *testing.T) {
+func TestExecuteStream_CommittedTextUsesMidstreamContinue(t *testing.T) {
 	disableTransientCooldown(t)
 	const model = "stream-provider-retry-committed"
 	manager := newProviderRetryManager(2, 0, 0, time.Hour)

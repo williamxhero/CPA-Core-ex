@@ -156,6 +156,31 @@ func budgetAllowsMidstreamOriginalResend(ctx context.Context) bool {
 	return b != nil && b.midstreamOriginalResendActive() && ctx.Err() == nil
 }
 
+func recordMidstreamRecoveryForReplay(ctx context.Context) {
+	state := streamReplayStateFromContext(ctx)
+	if state == nil || !state.midstreamOriginalResendRepeatAllowed() {
+		recordMidstreamRecoveryObserved(ctx, MidstreamRecoveryNone)
+		return
+	}
+	recordMidstreamRecoveryObserved(ctx, state.midstreamRecoveryClass())
+}
+
+func recordMidstreamRecoveryObserved(ctx context.Context, class MidstreamRecoveryClass) {
+	mode := MidstreamRecoveryObservedMode(class)
+	if mode == "" {
+		return
+	}
+	b := requestBudgetFromContext(ctx)
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.MidstreamRecoveryMode = mode
+	snapshot := b.RequestBudgetSnapshot
+	b.mu.Unlock()
+	updateRoutingAccounting(b.trace.Load(), snapshot)
+}
+
 func armMidstreamOriginalResendAccounting(ctx context.Context, state *streamReplayState, class MidstreamRecoveryClass, snap MidstreamForwardedSnapshot) {
 	if state != nil {
 		state.armMidstreamOriginalResend(class, snap)
@@ -163,6 +188,7 @@ func armMidstreamOriginalResendAccounting(ctx context.Context, state *streamRepl
 	if b := requestBudgetFromContext(ctx); b != nil {
 		b.armMidstreamOriginalResend()
 	}
+	recordMidstreamRecoveryObserved(ctx, class)
 }
 
 func clearMidstreamOriginalResendAccounting(ctx context.Context) {

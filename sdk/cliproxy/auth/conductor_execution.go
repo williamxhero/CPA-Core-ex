@@ -876,6 +876,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				stageProviders := replayState.filterProviders(replayProviders)
 				replayAttemptReq := replayReq
 				replayAttemptOpts := replayOpts
+				recordMidstreamRecoveryForReplay(childCtx)
 				applyMidstreamRecoveryToReplay(replayState, &replayAttemptReq, &replayAttemptOpts)
 				result, errReplay := m.ExecuteStream(childCtx, stageProviders, replayAttemptReq, replayAttemptOpts)
 				if errReplay == nil {
