@@ -341,6 +341,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 	reservation, _ := ctx.Value(persistentReservationKey{}).(*routeReservation)
 	go func() {
 		defer close(out)
+		defer recordMidstreamRecoveryModeIfAbsent(ctx)
 		defer reservation.release()
 		if state := streamReplayStateFromContext(ctx); state != nil {
 			ctx = withStreamReplayState(ctx, state)

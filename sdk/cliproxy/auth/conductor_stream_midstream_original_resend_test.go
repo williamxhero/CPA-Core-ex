@@ -158,6 +158,77 @@ func TestExecuteStream_MidstreamOriginalResendUnderEnforce(t *testing.T) {
 	}
 }
 
+func TestExecuteStream_MidstreamOriginalResendAfterReasoningOnly(t *testing.T) {
+	disableTransientCooldown(t)
+	const (
+		model  = "midstream-reasoning-model"
+		authID = "midstream-reasoning-a"
+	)
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	cfg := &internalconfig.Config{ProviderTransientRetries: 2}
+	cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingEnforce
+	manager.SetConfig(cfg)
+	manager.SetUpstreamErrorRetryLimit(-1)
+	manager.SetRetryConfig(0, time.Hour, 0)
+	if _, err := manager.Register(context.Background(), &Auth{ID: authID, Provider: "codex", Status: StatusActive}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+	var mu sync.Mutex
+	var upstreamBodies []string
+	reasoning := `data: {"type":"response.reasoning_text.delta","delta":"private reasoning"}` + "\n\n"
+	manager.RegisterExecutor(&customStreamMockExecutor{
+		identifier: "codex",
+		streamFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			mu.Lock()
+			upstreamBodies = append(upstreamBodies, string(opts.OriginalRequest))
+			attempt := len(upstreamBodies)
+			mu.Unlock()
+			chunks := make(chan cliproxyexecutor.StreamChunk, 4)
+			if attempt == 1 {
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(reasoning)}
+				chunks <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway", Retryable: true}}
+			} else {
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"ok\",\"status\":\"completed\"}}\n\n")}
+			}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+
+	original := `{"model":"midstream-reasoning-model","input":"hello"}`
+	stream, err := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{
+		Model:   model,
+		Payload: []byte(original),
+	}, cliproxyexecutor.Options{
+		Stream:          true,
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: []byte(original),
+	})
+	if err != nil {
+		t.Fatalf("ExecuteStream(): %v", err)
+	}
+	if _, streamErr := drainProviderRetryStream(t, stream); streamErr != nil {
+		t.Fatalf("reasoning-only recovery leaked error: %v", streamErr)
+	}
+	mu.Lock()
+	bodies := append([]string(nil), upstreamBodies...)
+	mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("upstream sends = %d, want 2; bodies=%v", len(bodies), bodies)
+	}
+	for i, body := range bodies {
+		if body != original {
+			t.Fatalf("send %d body = %q, want original", i+1, body)
+		}
+		if strings.Contains(body, midstreamContinueUserText) {
+			t.Fatalf("send %d included a continue user message", i+1)
+		}
+	}
+}
+
 func TestExecuteStream_MidstreamOriginalResendCancelNoSecondSend(t *testing.T) {
 	disableTransientCooldown(t)
 	const (

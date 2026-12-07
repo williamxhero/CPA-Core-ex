@@ -222,6 +222,34 @@ func TestBuildMidstreamRecoveryUpstreamBody_Responses(t *testing.T) {
 	}
 }
 
+func TestBuildMidstreamRecoveryUpstreamBody_ResponsesStringInput(t *testing.T) {
+	original := []byte(`{"model":"gpt-test","stream":true,"input":"hello","previous_response_id":"resp_old"}`)
+	cont, err := BuildMidstreamRecoveryUpstreamBody(original, translator.FormatOpenAIResponse, MidstreamRecoveryTextContinue, MidstreamForwardedSnapshot{AssistantPlainText: "Partial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ojson.GetBytesNoCopy(cont, "previous_response_id").Exists() {
+		t.Fatalf("continue body must drop previous_response_id: %s", cont)
+	}
+	input := ojson.GetBytesNoCopy(cont, "input")
+	if !input.IsArray() {
+		t.Fatalf("string input was not rewritten to an array: %s", cont)
+	}
+	items := input.Array()
+	if len(items) != 3 {
+		t.Fatalf("input length = %d, want 3: %s", len(items), cont)
+	}
+	if items[0].Get("role").String() != "user" || items[0].Get("content.0.text").String() != "hello" {
+		t.Fatalf("original string input = %s", items[0].Raw)
+	}
+	if items[1].Get("role").String() != "assistant" || items[1].Get("content.0.text").String() != "Partial" {
+		t.Fatalf("assistant item = %s", items[1].Raw)
+	}
+	if items[2].Get("role").String() != "user" || !strings.Contains(items[2].Get("content.0.text").String(), "Continue") {
+		t.Fatalf("continue user item = %s", items[2].Raw)
+	}
+}
+
 func TestMidstreamTextContinueStripPayload(t *testing.T) {
 	t.Run("chat_completions", func(t *testing.T) {
 		stripper := newMidstreamTextContinueStripper(MidstreamForwardedSnapshot{AssistantPlainText: "Hello par"})

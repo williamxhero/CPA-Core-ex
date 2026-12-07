@@ -2,8 +2,10 @@ package auth
 
 import (
 	"bytes"
-	"encoding/json"
+	"strconv"
 	"strings"
+
+	"github.com/MoeForge/moego/ojson"
 )
 
 type midstreamTextContinueStripper struct {
@@ -89,62 +91,75 @@ func (s *midstreamTextContinueStripper) stripSSEData(data []byte) ([]byte, bool)
 		}
 		return []byte(stripped), true
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(data, &obj); err != nil {
+	if !ojson.ValidBytes(data) {
 		return data, false
 	}
+	doc := ojson.NewDoc(bytes.Clone(data))
 	changed := false
-	if choices, ok := obj["choices"].([]any); ok {
-		for _, item := range choices {
-			choice, ok := item.(map[string]any)
-			if !ok {
+	if choices := doc.Get("choices"); choices.IsArray() {
+		for i, item := range choices.Array() {
+			if !item.IsObject() {
 				continue
 			}
-			delta, ok := choice["delta"].(map[string]any)
-			if !ok {
+			content := item.Get("delta.content")
+			text, ok := ojsonString(content)
+			if !ok || text == "" {
 				continue
 			}
-			content, ok := delta["content"].(string)
-			if !ok || content == "" {
+			stripped := consumeForwardedPrefix(&s.remaining, text)
+			if stripped == text {
 				continue
 			}
-			stripped := consumeForwardedPrefix(&s.remaining, content)
-			if stripped != content {
-				changed = true
-			}
+			changed = true
+			path := "choices." + strconv.Itoa(i) + ".delta.content"
+			var err error
 			if stripped == "" {
-				delete(delta, "content")
+				err = doc.Delete(path)
 			} else {
-				delta["content"] = stripped
+				err = doc.Set(path, stripped)
+			}
+			if err != nil {
+				return data, false
 			}
 		}
 	}
-	if eventType, ok := obj["type"].(string); ok {
+	if eventType, ok := ojsonString(doc.Get("type")); ok {
 		switch strings.ToLower(strings.TrimSpace(eventType)) {
 		case "response.output_text.delta", "response.refusal.delta":
-			if delta, ok := obj["delta"].(string); ok && delta != "" {
-				stripped := consumeForwardedPrefix(&s.remaining, delta)
-				if stripped != delta {
+			delta := doc.Get("delta")
+			text, ok := ojsonString(delta)
+			if ok && text != "" {
+				stripped := consumeForwardedPrefix(&s.remaining, text)
+				if stripped != text {
 					changed = true
-				}
-				if stripped == "" {
-					delete(obj, "delta")
-				} else {
-					obj["delta"] = stripped
+					var err error
+					if stripped == "" {
+						err = doc.Delete("delta")
+					} else {
+						err = doc.Set("delta", stripped)
+					}
+					if err != nil {
+						return data, false
+					}
 				}
 			}
 		case "content_block_delta":
-			delta, _ := obj["delta"].(map[string]any)
-			if deltaType, _ := delta["type"].(string); deltaType == "text_delta" {
-				if text, _ := delta["text"].(string); text != "" {
+			if deltaType, ok := ojsonString(doc.Get("delta.type")); ok && deltaType == "text_delta" {
+				textValue := doc.Get("delta.text")
+				text, ok := ojsonString(textValue)
+				if ok && text != "" {
 					stripped := consumeForwardedPrefix(&s.remaining, text)
 					if stripped != text {
 						changed = true
-					}
-					if stripped == "" {
-						delete(delta, "text")
-					} else {
-						delta["text"] = stripped
+						var err error
+						if stripped == "" {
+							err = doc.Delete("delta.text")
+						} else {
+							err = doc.Set("delta.text", stripped)
+						}
+						if err != nil {
+							return data, false
+						}
 					}
 				}
 			}
@@ -153,43 +168,38 @@ func (s *midstreamTextContinueStripper) stripSSEData(data []byte) ([]byte, bool)
 	if !changed {
 		return data, false
 	}
-	if !midstreamJSONObjectVisible(obj) {
+	if !midstreamDocVisible(doc) {
 		return nil, true
 	}
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return data, false
-	}
-	return out, true
+	return doc.Bytes(), true
 }
 
-func midstreamJSONObjectVisible(obj map[string]any) bool {
-	if len(obj) == 0 {
+func midstreamDocVisible(doc *ojson.Doc) bool {
+	if doc == nil {
 		return false
 	}
-	if choices, ok := obj["choices"].([]any); ok {
-		for _, item := range choices {
-			choice, ok := item.(map[string]any)
-			if !ok {
-				continue
+	root := ojson.ParseBytes(doc.Bytes())
+	if !root.IsObject() || !ojsonObjectHasMember(root) {
+		return false
+	}
+	if choices := root.Get("choices"); choices.IsArray() {
+		for _, item := range choices.Array() {
+			delta := item.Get("delta")
+			if delta.IsObject() && ojsonObjectHasMember(delta) {
+				return true
 			}
-			delta, ok := choice["delta"].(map[string]any)
-			if !ok || len(delta) == 0 {
-				continue
-			}
-			return true
 		}
 		return false
 	}
-	if eventType, ok := obj["type"].(string); ok {
+	if eventType, ok := ojsonString(root.Get("type")); ok {
 		switch strings.ToLower(strings.TrimSpace(eventType)) {
 		case "response.output_text.delta", "response.refusal.delta":
-			delta, _ := obj["delta"].(string)
-			return delta != ""
+			delta := root.Get("delta")
+			text, ok := ojsonString(delta)
+			return ok && text != ""
 		case "content_block_delta":
-			delta, _ := obj["delta"].(map[string]any)
-			text, _ := delta["text"].(string)
-			return text != ""
+			text, ok := ojsonString(root.Get("delta.text"))
+			return ok && text != ""
 		}
 	}
 	return true

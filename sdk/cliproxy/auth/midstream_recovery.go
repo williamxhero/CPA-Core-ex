@@ -2,7 +2,6 @@ package auth
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -60,86 +59,83 @@ func (a *MidstreamForwardedAccumulator) observeJSON(data []byte) {
 		a.plainText.Write(data)
 		return
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(data, &obj); err != nil || len(obj) == 0 {
+	if !ojson.ValidBytes(trimmed) {
+		return
+	}
+	root := ojson.ParseBytes(trimmed)
+	if !root.IsObject() || !ojsonObjectHasMember(root) {
 		return
 	}
 
-	if choices, ok := obj["choices"].([]any); ok {
+	if choices := root.Get("choices"); choices.IsArray() {
 		a.observeChatChoices(choices)
 		return
 	}
 
-	eventType, _ := obj["type"].(string)
+	eventType, _ := ojsonString(root.Get("type"))
 	eventType = strings.TrimSpace(eventType)
 	switch strings.ToLower(eventType) {
 	case "response.output_text.delta", "response.refusal.delta":
-		if delta, ok := obj["delta"].(string); ok && delta != "" {
+		if delta, ok := ojsonString(root.Get("delta")); ok && delta != "" {
 			a.plainText.WriteString(delta)
 		}
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 	case "response.output_item.added", "response.output_item.done":
-		item, _ := obj["item"].(map[string]any)
-		a.observeResponsesOutputItem(eventType, item)
+		a.observeResponsesOutputItem(eventType, root.Get("item"))
 	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
 		a.noteResponsesToolActivity()
 	case "content_block_delta":
-		delta, _ := obj["delta"].(map[string]any)
-		deltaType, _ := delta["type"].(string)
+		delta := root.Get("delta")
+		deltaType, _ := ojsonString(delta.Get("type"))
 		switch deltaType {
 		case "text_delta":
-			if text, _ := delta["text"].(string); text != "" {
+			if text, ok := ojsonString(delta.Get("text")); ok && text != "" {
 				a.plainText.WriteString(text)
 			}
 		case "thinking_delta", "signature_delta":
 		}
 	case "content_block_start":
-		block, _ := obj["content_block"].(map[string]any)
-		blockType, _ := block["type"].(string)
+		block := root.Get("content_block")
+		blockType, _ := ojsonString(block.Get("type"))
 		switch blockType {
 		case "tool_use":
 			a.incompleteTool = true
 			a.toolOutstanding++
 		case "text":
-			if text, _ := block["text"].(string); text != "" {
+			if text, ok := ojsonString(block.Get("text")); ok && text != "" {
 				a.plainText.WriteString(text)
 			}
 		}
 	}
 }
 
-func (a *MidstreamForwardedAccumulator) observeChatChoices(choices []any) {
-	for _, item := range choices {
-		choice, ok := item.(map[string]any)
-		if !ok {
+func (a *MidstreamForwardedAccumulator) observeChatChoices(choices ojson.Result) {
+	for _, item := range choices.Array() {
+		if !item.IsObject() {
 			continue
 		}
-		if delta, ok := choice["delta"].(map[string]any); ok {
-			if content, ok := delta["content"].(string); ok && content != "" {
+		if delta := item.Get("delta"); delta.IsObject() {
+			if content, ok := ojsonString(delta.Get("content")); ok && content != "" {
 				a.plainText.WriteString(content)
 			}
-			if toolCalls, ok := delta["tool_calls"].([]any); ok {
+			if toolCalls := delta.Get("tool_calls"); toolCalls.IsArray() {
 				if a.chatToolOpen == nil {
 					a.chatToolOpen = make(map[int]bool)
 				}
-				for _, tc := range toolCalls {
-					call, ok := tc.(map[string]any)
-					if !ok {
+				for _, call := range toolCalls.Array() {
+					if !call.IsObject() {
 						continue
 					}
 					idx := 0
-					switch v := call["index"].(type) {
-					case float64:
-						idx = int(v)
-					case int:
-						idx = v
+					if index := call.Get("index"); index.Type == ojson.Number {
+						idx = int(index.Int())
 					}
 					a.chatToolOpen[idx] = true
 					a.incompleteTool = true
 				}
 			}
 		}
-		if fr, ok := choice["finish_reason"].(string); ok {
+		if fr, ok := ojsonString(item.Get("finish_reason")); ok {
 			switch strings.ToLower(strings.TrimSpace(fr)) {
 			case "tool_calls", "function_call":
 				for idx := range a.chatToolOpen {
@@ -156,11 +152,11 @@ func (a *MidstreamForwardedAccumulator) observeChatChoices(choices []any) {
 	}
 }
 
-func (a *MidstreamForwardedAccumulator) observeResponsesOutputItem(eventType string, item map[string]any) {
-	if len(item) == 0 {
+func (a *MidstreamForwardedAccumulator) observeResponsesOutputItem(eventType string, item ojson.Result) {
+	if !item.IsObject() || !ojsonObjectHasMember(item) {
 		return
 	}
-	itemType, _ := item["type"].(string)
+	itemType, _ := ojsonString(item.Get("type"))
 	itemType = strings.ToLower(strings.TrimSpace(itemType))
 	if itemType != "function_call" && itemType != "custom_tool_call" {
 		return
@@ -170,7 +166,7 @@ func (a *MidstreamForwardedAccumulator) observeResponsesOutputItem(eventType str
 		a.noteResponsesToolActivity()
 		a.toolOutstanding++
 	case "response.output_item.done":
-		status, _ := item["status"].(string)
+		status, _ := ojsonString(item.Get("status"))
 		if strings.EqualFold(strings.TrimSpace(status), "completed") {
 			if a.toolOutstanding > 0 {
 				a.toolOutstanding--
@@ -237,19 +233,94 @@ func buildMidstreamTextContinueBody(originalRequest []byte, sourceFormat transla
 		return append([]byte(nil), originalRequest...), nil
 	}
 	doc := ojson.NewDoc(append([]byte(nil), originalRequest...))
-	_ = doc.Delete("previous_response_id")
-	_ = doc.Delete("previous_response")
+	if err := deleteMidstreamInputAnchor(doc, "previous_response_id"); err != nil {
+		return nil, err
+	}
+	if err := deleteMidstreamInputAnchor(doc, "previous_response"); err != nil {
+		return nil, err
+	}
 	switch sourceFormat {
 	case translator.FormatOpenAIResponse:
+		if err := ensureResponsesInputArray(doc); err != nil {
+			return nil, err
+		}
 		assistantItem := ojson.NewDocString(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]}`)
-		_ = assistantItem.Set("content.0.text", assistantText)
+		if err := assistantItem.Set("content.0.text", assistantText); err != nil {
+			return nil, err
+		}
 		userItem := ojson.NewDocString(`{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}`)
-		_ = userItem.Set("content.0.text", midstreamContinueUserText)
-		_ = doc.SetRaw("input.-1", assistantItem.String())
-		_ = doc.SetRaw("input.-1", userItem.String())
+		if err := userItem.Set("content.0.text", midstreamContinueUserText); err != nil {
+			return nil, err
+		}
+		if err := doc.SetRaw("input.-1", assistantItem.String()); err != nil {
+			return nil, err
+		}
+		if err := doc.SetRaw("input.-1", userItem.String()); err != nil {
+			return nil, err
+		}
 	default:
-		_ = doc.Set("messages.-1", map[string]string{"role": "assistant", "content": assistantText})
-		_ = doc.Set("messages.-1", map[string]string{"role": "user", "content": midstreamContinueUserText})
+		if err := doc.Set("messages.-1", map[string]string{"role": "assistant", "content": assistantText}); err != nil {
+			return nil, err
+		}
+		if err := doc.Set("messages.-1", map[string]string{"role": "user", "content": midstreamContinueUserText}); err != nil {
+			return nil, err
+		}
 	}
 	return doc.Bytes(), nil
+}
+
+func deleteMidstreamInputAnchor(doc *ojson.Doc, path string) error {
+	if doc == nil || !doc.Get(path).Exists() {
+		return nil
+	}
+	return doc.Delete(path)
+}
+
+// ensureResponsesInputArray makes input appendable. A string input is one user
+// message; other scalars are wrapped so a later input.-1 append cannot replace them.
+func ensureResponsesInputArray(doc *ojson.Doc) error {
+	if doc == nil {
+		return nil
+	}
+	input := doc.Get("input")
+	if !input.Exists() || input.Type == ojson.Null {
+		return doc.SetRaw("input", "[]")
+	}
+	if input.IsArray() {
+		return nil
+	}
+	if input.Type == ojson.String {
+		item := ojson.NewDocString(`{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}`)
+		if err := item.Set("content.0.text", input.String()); err != nil {
+			return err
+		}
+		if err := doc.SetRaw("input", "[]"); err != nil {
+			return err
+		}
+		return doc.SetRaw("input.-1", item.String())
+	}
+	raw := strings.TrimSpace(input.Raw)
+	if raw == "" {
+		return doc.SetRaw("input", "[]")
+	}
+	return doc.SetRaw("input", "["+raw+"]")
+}
+
+func ojsonString(v ojson.Result) (string, bool) {
+	if v.Type != ojson.String {
+		return "", false
+	}
+	return v.Str, true
+}
+
+func ojsonObjectHasMember(v ojson.Result) bool {
+	if !v.IsObject() {
+		return false
+	}
+	found := false
+	v.ForEach(func(_, _ ojson.Result) bool {
+		found = true
+		return false
+	})
+	return found
 }

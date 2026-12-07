@@ -232,7 +232,44 @@ func TestMidstreamRecoveryHostedToolsDoNotRecordMode(t *testing.T) {
 	if !ok {
 		t.Fatal("routing trace missing")
 	}
-	if trace.MidstreamRecoveryMode != "" {
-		t.Fatalf("replay-unsafe request recorded midstream mode %q", trace.MidstreamRecoveryMode)
+	if trace.MidstreamRecoveryMode != "none" {
+		t.Fatalf("replay-unsafe request midstream mode = %q, want none", trace.MidstreamRecoveryMode)
+	}
+}
+
+func TestMidstreamRecoveryAbsentRecordsNone(t *testing.T) {
+	disableTransientCooldown(t)
+	const (
+		model  = "midstream-observe-absent-model"
+		authID = "midstream-observe-absent-a"
+		prompt = `{"model":"midstream-observe-absent-model","messages":[{"role":"user","content":"hello"}]}`
+	)
+	manager, ctx, traceID := midstreamObservabilityEnforceManager(t, model, authID)
+	manager.RegisterExecutor(&customStreamMockExecutor{
+		identifier: "openai",
+		streamFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			chunks := make(chan cliproxyexecutor.StreamChunk, 2)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n")}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+	stream, err := manager.ExecuteStream(ctx, []string{"openai"}, cliproxyexecutor.Request{
+		Model: model, Payload: []byte(prompt),
+	}, cliproxyexecutor.Options{
+		Stream: true, SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: []byte(prompt),
+	})
+	if err != nil {
+		t.Fatalf("ExecuteStream(): %v", err)
+	}
+	if _, streamErr := drainProviderRetryStream(t, stream); streamErr != nil {
+		t.Fatalf("clean stream returned %v", streamErr)
+	}
+	trace, ok := manager.RoutingTrace(traceID)
+	if !ok {
+		t.Fatal("routing trace missing")
+	}
+	if trace.MidstreamRecoveryMode != "none" {
+		t.Fatalf("trace midstream_recovery_mode = %q, want none", trace.MidstreamRecoveryMode)
 	}
 }

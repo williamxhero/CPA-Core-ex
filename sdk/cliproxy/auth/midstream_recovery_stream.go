@@ -21,7 +21,7 @@ func scheduledRecoveryTransient(ctx context.Context, err error) bool {
 
 func midstreamRecoveryAllowed(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, class MidstreamRecoveryClass) bool {
 	switch class {
-	case MidstreamRecoveryToolResend, MidstreamRecoveryTextContinue:
+	case MidstreamRecoveryToolResend, MidstreamRecoveryTextContinue, MidstreamRecoveryNone:
 	default:
 		return false
 	}
@@ -53,6 +53,11 @@ func midstreamRecoveryEligible(ctx context.Context, req cliproxyexecutor.Request
 			return false
 		}
 		return deliveredAny || outputCommitted
+	case MidstreamRecoveryNone:
+		// Reasoning-only output cannot continue as plain text. Resend the
+		// original body after something was committed. An empty attempt stays
+		// on the classic retry and is not armed here.
+		return deliveredAny || outputCommitted
 	default:
 		return false
 	}
@@ -60,7 +65,7 @@ func midstreamRecoveryEligible(ctx context.Context, req cliproxyexecutor.Request
 
 func (s *streamReplayState) armMidstreamOriginalResend(class MidstreamRecoveryClass, snap MidstreamForwardedSnapshot) {
 	switch class {
-	case MidstreamRecoveryToolResend, MidstreamRecoveryTextContinue:
+	case MidstreamRecoveryToolResend, MidstreamRecoveryTextContinue, MidstreamRecoveryNone:
 	default:
 		return
 	}
@@ -153,6 +158,24 @@ func budgetAllowsMidstreamOriginalResend(ctx context.Context) bool {
 		return false
 	}
 	return true
+}
+
+const midstreamRecoveryModeNone = "none"
+
+func recordMidstreamRecoveryModeIfAbsent(ctx context.Context) {
+	b := requestBudgetFromContext(ctx)
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.MidstreamRecoveryMode != "" {
+		b.mu.Unlock()
+		return
+	}
+	b.MidstreamRecoveryMode = midstreamRecoveryModeNone
+	snapshot := b.RequestBudgetSnapshot
+	b.mu.Unlock()
+	updateRoutingAccounting(b.trace.Load(), snapshot)
 }
 
 func recordMidstreamRecoveryForReplay(ctx context.Context) {
