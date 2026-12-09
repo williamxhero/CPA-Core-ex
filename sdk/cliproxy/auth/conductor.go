@@ -266,6 +266,9 @@ type Manager struct {
 	maxRetryInterval    atomic.Int64
 	// minRetryInterval is the same-credential floor. It is not the round ceiling.
 	minRetryInterval atomic.Int64
+	// streamFirstPayloadStall bounds waiting for the first real (non-PING)
+	// payload inside wrapStreamResult. Zero means the SPEC #192 default.
+	streamFirstPayloadStall atomic.Int64
 
 	// oauthModelAlias stores global OAuth model alias mappings (alias -> upstream name) keyed by channel.
 	oauthModelAlias atomic.Value

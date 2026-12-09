@@ -285,6 +285,27 @@ func (m *Manager) streamBootstrapTimeout() time.Duration {
 	return cfg.Codex.StreamBootstrapTimeoutDuration()
 }
 
+// defaultStreamFirstPayloadStall is the SPEC #192 first-real-payload wait.
+// It must stay shorter than common client read timeouts (~120s). The longer
+// codex stream-bootstrap-timeout only gates stream creation, not PING-only idle.
+const defaultStreamFirstPayloadStall = 45 * time.Second
+
+func (m *Manager) firstPayloadStallTimeout() time.Duration {
+	if m != nil {
+		if override := time.Duration(m.streamFirstPayloadStall.Load()); override > 0 {
+			return override
+		}
+	}
+	return defaultStreamFirstPayloadStall
+}
+
+func (m *Manager) setStreamFirstPayloadStallForTest(d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.streamFirstPayloadStall.Store(int64(d))
+}
+
 // streamGateAttemptWithTimeout bounds the provider call that creates the
 // stream itself. A provider can stall before returning headers or a channel;
 // readStreamBootstrapWithTimeout cannot protect that phase because it has not
@@ -360,7 +381,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		for _, chunk := range buffered {
 			pendingBytes += len(chunk.Payload)
 		}
-		bootstrapTimeout := m.streamBootstrapTimeout()
+		// First-real-payload stall (SPEC #192): PING/keepalive must not extend this.
+		// Do not reuse the longer stream-bootstrap-timeout here.
+		bootstrapTimeout := m.firstPayloadStallTimeout()
 		var bootstrapTimer *time.Timer
 		var bootstrapTimeoutCh <-chan time.Time
 		startBootstrapTimer := func() {
@@ -517,7 +540,10 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if activeReplay == nil {
 				activeReplay = replay
 			}
-			if err == nil || activeReplay == nil || (deliveredAny && !allowMidstreamRecovery) || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
+			// SPEC #192: already delivering tokens is not a hard stop. Midstream
+			// recovery (or armed original resend) owns safe continuation; do not
+			// gate solely on deliveredAny.
+			if err == nil || activeReplay == nil || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
 				return false
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, err, m.requestScopedErrorConfig(ctx))
@@ -639,13 +665,19 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			recoveryClass, recoverySnap := midstreamAcc.Classify()
 			streamReq := cliproxyexecutor.Request{Payload: opts.OriginalRequest}
 			allowMidstreamRecovery := midstreamRecoveryEligible(ctx, streamReq, opts, recoveryClass, recoverySnap, deliveredAny, committed)
+			if !allowMidstreamRecovery && (deliveredAny || committed) &&
+				midstreamRecoveryEligible(ctx, streamReq, opts, MidstreamRecoveryNone, MidstreamForwardedSnapshot{}, deliveredAny, committed) {
+				// Visible or committed output without a text/tool class still
+				// needs an armed original resend so the request budget can repeat.
+				recoveryClass = MidstreamRecoveryNone
+				recoverySnap = MidstreamForwardedSnapshot{}
+				allowMidstreamRecovery = true
+			}
 			if allowMidstreamRecovery {
 				replayState = streamReplayStateFromContext(ctx)
 				armMidstreamOriginalResendAccounting(ctx, replayState, recoveryClass, recoverySnap)
 			}
-			if pilotCodex(ctx, provider) && deliveredAny && !allowMidstreamRecovery {
-				requestBudgetFromContext(ctx).setRetryStop(retryStopOutputCommitted)
-			}
+			// SPEC #192: do not treat deliveredAny alone as retryStopOutputCommitted.
 			activeReplay := streamReplayCoordinatorFromContext(ctx)
 			if activeReplay == nil {
 				activeReplay = replay
@@ -850,7 +882,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		}
 		processNext := func(next cliproxyexecutor.StreamChunk, ok bool, source <-chan cliproxyexecutor.StreamChunk, rewrite bool) (<-chan cliproxyexecutor.StreamChunk, bool, bool) {
 			if !ok {
-				if (holdUntilComplete || (RequestBudgetEnforced(ctx) && sawIncomplete)) && !sawCompleted && !failed {
+				// SPEC #192: under enforce, a clean close without response.completed
+				// is incomplete even when no incomplete flag was observed (near-empty).
+				if (holdUntilComplete || RequestBudgetEnforced(ctx) || sawIncomplete) && !sawCompleted && !failed {
 					retry, okRetry := processError(&Error{Code: "incomplete_stream", Message: "upstream stream closed before response.completed", Retryable: true}, source)
 					if okRetry {
 						return retry, true, false
@@ -1020,7 +1054,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					}
 				}
 				if !ok {
-					if holdUntilComplete && !sawCompleted && !failed {
+					if (holdUntilComplete || RequestBudgetEnforced(ctx) || sawIncomplete) && !sawCompleted && !failed {
 						retry, okRetry := processError(&Error{Code: "incomplete_stream", Message: "upstream stream closed before response.completed", Retryable: true}, current)
 						if okRetry {
 							current = retry

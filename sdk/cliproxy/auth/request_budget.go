@@ -372,7 +372,12 @@ func budgetCanRepeat(ctx context.Context) bool {
 		return true
 	}
 	s, _ := RequestBudgetSnapshotFromContext(ctx)
-	return !s.OutputCommitted && !s.ReplayUnsafe && ctx.Err() == nil
+	if s.ReplayUnsafe || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	// SPEC #192: OutputCommitted alone must not block armed stream recovery.
+	// Without a midstream arm, committed output still stops further rounds.
+	return !s.OutputCommitted
 }
 
 // IsPilotBusinessSendDenied distinguishes the local ledger's denial of a
@@ -386,12 +391,20 @@ func isBudgetReplayStop(err error) bool {
 }
 
 func scheduledUpstreamTransient(err error) bool {
-	if err == nil || !hasUpstreamExecutionAttempt(err) {
+	if err == nil {
 		return false
 	}
 	var streamErr *Error
-	if errors.As(err, &streamErr) && (streamErr.Code == "empty_stream" || streamErr.Code == "incomplete_stream") {
-		return true
+	if errors.As(err, &streamErr) && streamErr != nil {
+		switch streamErr.Code {
+		case "empty_stream", "incomplete_stream", "stream_bootstrap_timeout":
+			// First-payload stall and incomplete/empty closes are recoverable
+			// even when the attempt marker was not re-wrapped on the synthetic err.
+			return true
+		}
+	}
+	if !hasUpstreamExecutionAttempt(err) {
+		return false
 	}
 	if isRequestInvalidError(err) {
 		return false
