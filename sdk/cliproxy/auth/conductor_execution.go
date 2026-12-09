@@ -100,6 +100,12 @@ func (m *Manager) streamReplayStageExhausted(providers []string, model string, e
 		if auth == nil {
 			continue
 		}
+		// Disabled / marked-disabled credentials cannot be selected; counting
+		// them keeps stageExhausted false forever and lets unbounded recovery
+		// dry-wait on keepalives (CPA#199).
+		if auth.Disabled || auth.Status == StatusDisabled {
+			continue
+		}
 		if _, ok := providerSet[canonicalSchedulingProvider(auth.Provider)]; !ok {
 			continue
 		}
@@ -954,7 +960,10 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 					}
 					return nil, errReplay
 				}
-				return nil, cause
+				// CPA#199: surface the selection failure itself (not the prior
+				// upstream cause) so wrapStreamResult can stop unbounded
+				// keepalive spins when no real send is possible.
+				return nil, errReplay
 			}
 		})
 	}
