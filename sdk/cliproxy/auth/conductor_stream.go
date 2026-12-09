@@ -774,6 +774,12 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					retryCtx = withStreamReplayState(retryCtx, replayState)
 				}
 				for {
+					// CPA#198: while live SSE is already open, emit a comment
+					// keepalive before each blocking replay so clients do not
+					// idle-timeout while CPA still has budget to send.
+					if !holdUntilComplete {
+						_ = send(cliproxyexecutor.StreamChunk{Payload: []byte(": cpa-retry\n\n")})
+					}
 					recordMidstreamRecoveryForReplay(retryCtx)
 					logRecovery("stream_recovery_retry", "replay", err)
 					retryResult, retryErr := activeReplay(retryCtx, err)
@@ -798,7 +804,13 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					if retryErr != nil && !isCredentialSelectionFailure(retryErr) {
 						err = retryErr
 					}
-					if replayState == nil || m.requestRetryLimit() >= 0 {
+					if replayState == nil {
+						break
+					}
+					limit := m.requestRetryLimit()
+					// Finite budgets are consumed inside activeReplay; one call
+					// either yields a stream or exhausts attempts.
+					if limit >= 0 {
 						break
 					}
 					scopeProviders := replayState.replayProvidersSnapshot()
@@ -807,8 +819,18 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						stageModel = routeModel
 					}
 					exhaustionProviders := replayState.exhaustionProviders(scopeProviders)
-					if !m.streamReplayStageExhausted(exhaustionProviders, stageModel, replayState.excludedAuthIDs()) {
-						break
+					stageExhausted := m.streamReplayStageExhausted(exhaustionProviders, stageModel, replayState.excludedAuthIDs())
+					// CPA#198: with unbounded request-retry, do not notify the
+					// client while other eligible credentials remain — keep
+					// calling activeReplay instead of send(Err).
+					if !stageExhausted {
+						if !retryable(err, true) {
+							break
+						}
+						excludedAuthIDs = replayState.excludedAuthIDs()
+						retryCtx = withStreamReplayExcludedAuthIDs(ctx, excludedAuthIDs)
+						retryCtx = withStreamReplayState(retryCtx, replayState)
+						continue
 					}
 					nextMode := replayState.recoveryMode()
 					if !replayState.advanceOnAuthExhaustion() {

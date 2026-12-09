@@ -25,6 +25,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -35,6 +36,39 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
+
+// streamReplayShouldContinue reports whether a failed replay send must stay
+// inside CPA (CPA#198): request budget remains and either other credentials
+// are still eligible or infinite retry can advance the recovery stage.
+func streamReplayShouldContinue(err error, limit, attempts int, stageExhausted bool) bool {
+	if err == nil || isRequestStopError(err) || isRequestTerminatedError(err) || isRequestInvalidError(err) {
+		return false
+	}
+	if IsTerminalAuthError(err) && !isInferenceAdmissionFailure(err) {
+		return false
+	}
+	if limit >= 0 && attempts >= limit {
+		return false
+	}
+	if !stageExhausted {
+		return scheduledUpstreamTransient(err) ||
+			isRetryableUpstreamFailure(err, clienterrorClassifyForReplay(err)) ||
+			isInferenceAdmissionFailure(err) ||
+			isCredentialSelectionFailure(err)
+	}
+	// Stage exhausted: only infinite retry may advance; callers gate advance.
+	return limit < 0 && (scheduledUpstreamTransient(err) ||
+		isRetryableUpstreamFailure(err, clienterrorClassifyForReplay(err)) ||
+		isInferenceAdmissionFailure(err) ||
+		isCredentialSelectionFailure(err))
+}
+
+func clienterrorClassifyForReplay(err error) clienterror.FailureClass {
+	if err == nil {
+		return clienterror.FailureUnknown
+	}
+	return clienterror.Classify(statusCodeFromError(err), err.Error())
+}
 
 func (m *Manager) streamReplayStageExhausted(providers []string, model string, excluded []string) bool {
 	if m == nil || len(excluded) == 0 {
@@ -898,10 +932,26 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 					replayState.attempts.Add(-1)
 					continue
 				}
-				if isInferenceAdmissionFailure(errReplay) {
+				selectionFail := isCredentialSelectionFailure(errReplay)
+				admissionFail := isInferenceAdmissionFailure(errReplay)
+				if !selectionFail && !admissionFail {
+					// CPA#198: a single upstream send failure must not escape to
+					// the client while request budget and other eligible routes
+					// remain. Keep trying real sends inside the coordinator.
+					if streamReplayShouldContinue(errReplay, limit, int(replayState.attempts.Load()), stageExhausted) {
+						cause = errReplay
+						if stageExhausted && limit == -1 && replayState.advanceOnAuthExhaustion() {
+							replayState.attempts.Add(-1)
+						}
+						continue
+					}
 					return nil, errReplay
 				}
-				if !isCredentialSelectionFailure(errReplay) {
+				if admissionFail {
+					if streamReplayShouldContinue(errReplay, limit, int(replayState.attempts.Load()), stageExhausted) {
+						cause = errReplay
+						continue
+					}
 					return nil, errReplay
 				}
 				return nil, cause
@@ -4473,18 +4523,29 @@ func warnLogUpstreamFailure(ctx context.Context, entry *log.Entry, provider, mod
 			entry = log.NewEntry(log.StandardLogger())
 		}
 	}
-	if trace := routingTraceFromContext(ctx); trace != nil {
-		entry.WithFields(log.Fields{
-			"routing_request_id": trace.data.RequestID,
-			"model":              trace.data.Model,
-			"status":             statusCodeFromError(err),
-		}).Warn("upstream execution failed")
-		return
-	}
 	authIdent := formatAuthIdentity(auth, provider)
 	errSummary := safeErrorDiagnosticForLog(err)
 	duration = duration.Round(time.Millisecond)
-	if statusCode := statusCodeFromError(err); statusCode != 0 {
+	statusCode := statusCodeFromError(err)
+	if trace := routingTraceFromContext(ctx); trace != nil {
+		// CPA#198: keep status/err in the message body even under routing
+		// traces so operators can tell premature client notify from real
+		// budget exhaustion without relying on structured field rendering.
+		fields := log.Fields{
+			"routing_request_id": trace.data.RequestID,
+			"model":              trace.data.Model,
+			"status":             statusCode,
+			"provider":           provider,
+			"auth":               authIdent,
+		}
+		if statusCode != 0 {
+			entry.WithFields(fields).Warnf("%3d | %13v | upstream execution failed: err=%s", statusCode, duration, errSummary)
+			return
+		}
+		entry.WithFields(fields).Warnf("upstream execution failed: duration=%s err=%s", duration, errSummary)
+		return
+	}
+	if statusCode != 0 {
 		entry.Warnf("%3d | %13v | upstream execution failed: provider=%s model=%s auth=%s err=%s", statusCode, duration, provider, model, authIdent, errSummary)
 		return
 	}
