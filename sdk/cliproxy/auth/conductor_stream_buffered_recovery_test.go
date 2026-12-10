@@ -585,9 +585,9 @@ func TestExecuteStreamDisableStreamReplaySkipsRecovery(t *testing.T) {
 // forbidden dry-wait third state from CPA#120.
 func TestUnboundedStreamRecoveryStopsWhenRemainingAuthsUnselectable(t *testing.T) {
 	const (
-		model  = "stream-zombie-recovery-model"
-		authA  = "stream-zombie-recovery-a"
-		authB  = "stream-zombie-recovery-b"
+		model = "stream-zombie-recovery-model"
+		authA = "stream-zombie-recovery-a"
+		authB = "stream-zombie-recovery-b"
 	)
 	manager := NewManager(nil, &FillFirstSelector{}, nil)
 	manager.SetRetryConfig(-1, 0, 0)
@@ -612,17 +612,14 @@ func TestUnboundedStreamRecoveryStopsWhenRemainingAuthsUnselectable(t *testing.T
 			attempts = append(attempts, auth.ID)
 			n := len(attempts)
 			mu.Unlock()
-			if auth.ID != authA {
-				t.Fatalf("unexpected auth %s", auth.ID)
+			if auth.ID != authA || n > 8 {
+				return nil, &Error{HTTPStatus: http.StatusBadRequest, Message: "unexpected recovery send"}
 			}
 			chunks := make(chan cliproxyexecutor.StreamChunk, 3)
 			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"zombie-attempt\"}}\n\n")}
 			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")}
 			chunks <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusBadGateway, Message: "upstream_unavailable", Retryable: true}}
 			close(chunks)
-			if n > 8 {
-				t.Fatalf("recovery spun too many upstream attempts: %d", n)
-			}
 			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
 		},
 	})
@@ -653,6 +650,11 @@ func TestUnboundedStreamRecoveryStopsWhenRemainingAuthsUnselectable(t *testing.T
 	}
 	if len(gotAttempts) > 8 {
 		t.Fatalf("attempts = %v, want a short finite ladder before selection-stop", gotAttempts)
+	}
+	for _, id := range gotAttempts {
+		if id != authA {
+			t.Fatalf("attempted unselectable auth %q: %v", id, gotAttempts)
+		}
 	}
 }
 

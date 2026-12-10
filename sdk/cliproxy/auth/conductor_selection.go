@@ -87,8 +87,28 @@ func isBuiltInSelector(selector Selector) bool {
 
 type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
+type requestCandidateEpochsKey struct{}
+
+func (m *Manager) withRequestCandidateEpochs(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options) context.Context {
+	if m.HomeEnabled() || ctx.Value(requestCandidateEpochsKey{}) != nil {
+		return ctx
+	}
+	providerSet := mixedProviderSet(providers)
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	reg := registry.GetGlobalRegistry()
+	epochs := make(map[string]uint64)
+	m.mu.RLock()
+	for _, auth := range m.auths {
+		if m.mixedCandidateEligibleLocked(auth, providerSet, eligibility, reg, model) {
+			epochs[auth.ID] = auth.RegistrationEpoch
+		}
+	}
+	m.mu.RUnlock()
+	return context.WithValue(ctx, requestCandidateEpochsKey{}, epochs)
+}
 
 type authSelectionEligibility struct {
+	candidateEpochs  map[string]uint64
 	decisions        bool
 	requiredKind     string
 	credentialPolicy string
@@ -114,6 +134,7 @@ func credentialPolicyFromContext(ctx context.Context) string {
 func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	eligibility := authSelectionEligibility{decisions: opts.SourceFormat == translator.FormatOpenAIDecisions, disallowFreeAuth: disallowFreeAuthFromMetadata(opts.Metadata)}
 	if ctx != nil {
+		eligibility.candidateEpochs, _ = ctx.Value(requestCandidateEpochsKey{}).(map[string]uint64)
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
 	}
@@ -123,6 +144,12 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if auth == nil {
 		return false
+	}
+	if e.candidateEpochs != nil {
+		epoch, ok := e.candidateEpochs[auth.ID]
+		if !ok || epoch != auth.RegistrationEpoch {
+			return false
+		}
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
 		return false
@@ -2019,6 +2046,82 @@ func (m *Manager) shouldRetryAfterError(err error, attempt int, providers []stri
 	return m.shouldRetryAfterErrorWithHomeRetryLimit(context.Background(), cliproxyexecutor.Options{}, err, attempt, providers, model, maxWait, -1, defaultRequestRetry)
 }
 
+func (m *Manager) soleTransientRetryCandidate(ctx context.Context, opts cliproxyexecutor.Options, providers []string, model string, attempt, retryLimit int, attempted map[string]struct{}) *Auth {
+	if m.HomeEnabled() || len(attempted) == 0 {
+		return nil
+	}
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	pinned := pinnedAuthIDFromMetadata(opts.Metadata)
+	terminal := requestTerminalAuthIDs(ctx)
+	providerSet := mixedProviderSet(providers)
+	reg := registry.GetGlobalRegistry()
+	now := time.Now()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var candidate *Auth
+	for _, auth := range m.auths {
+		if !m.mixedCandidateEligibleLocked(auth, providerSet, eligibility, reg, model) ||
+			(pinned != "" && auth.ID != pinned) || isAuthRefusedForRequestRetry(ctx, auth.ID) {
+			continue
+		}
+		if _, stopped := terminal[auth.ID]; stopped {
+			continue
+		}
+		limit := effectiveRequestRetryLimit(auth, retryLimit)
+		if limit >= 0 && attempt >= limit {
+			continue
+		}
+		checkModel := m.selectionModelForAuth(auth, model)
+		if eligible, _ := retryRoundAvailabilityForAuthForRequest(ctx, auth, checkModel, now, opts.Headers); !eligible {
+			continue
+		}
+		if hasLiveQuotaCooldown(auth, checkModel, now) || effectiveAuthForceUntil(auth).After(now) || effectiveModelForceUntil(existingModelState(auth, checkModel)).After(now) {
+			continue
+		}
+		if candidate != nil {
+			return nil
+		}
+		candidate = auth
+	}
+	if candidate == nil || isAntigravityProvider(candidate.Provider) {
+		return nil
+	}
+	if _, sent := attempted[candidate.ID]; !sent {
+		return nil
+	}
+	return candidate.Clone()
+}
+
+func (m *Manager) waitForRequestRetry(ctx context.Context, session *continuitySession, opts cliproxyexecutor.Options, cause error, attempt int, providers []string, model string, maxWait time.Duration, homeLimit, retryLimit int, attempted map[string]struct{}) (bool, error) {
+	wait, retry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, cause, attempt, providers, model, maxWait, homeLimit, retryLimit, attempted)
+	if providerTransientConsumesRetry(cause) && !isCredentialSelectionFailure(cause) &&
+		!isRequestStopError(cause) && !isSchedulerRejectError(cause) &&
+		(retryLimit < 0 || attempt < retryLimit) {
+		if auth := m.soleTransientRetryCandidate(ctx, opts, providers, model, attempt, retryLimit, attempted); auth != nil {
+			var deadline time.Time
+			if session != nil {
+				deadline = session.deadline
+			}
+			wait := m.sameCredentialWaitForError(ctx, auth, cause)
+			if !deadline.IsZero() && !m.getContinuityClock().Now().Add(wait).Before(deadline) {
+				return false, nil
+			}
+			if err := m.waitForSameCredentialRetry(ctx, wait); err != nil {
+				return false, err
+			}
+			if !m.reopenTransientRetryCredential(auth.ID, auth.RegistrationEpoch, auth.Generation, m.selectionModelForAuth(auth, model)) {
+				return false, nil
+			}
+			return true, nil
+		}
+	}
+	if !retry {
+		return false, nil
+	}
+	exceeded, err := m.waitForContinuityBoundedCooldown(ctx, session, wait, maxWait)
+	return !exceeded && err == nil, err
+}
+
 // maxWait limits only positive cooldown waits between credential retry rounds.
 // A non-positive value means no waiting: it does not disable same-round
 // credential failover or an additional round that request-retry permits to start
@@ -2063,11 +2166,9 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if !m.HomeEnabled() && transientUpstream && !hiddenRetry && sweepLimit >= 0 && attempt >= sweepLimit {
 		return 0, false
 	}
-	// Unlimited request-retry keeps recovering transient failures. A positive
-	// Retry-After is the whole wait. Without one, min-retry-interval applies.
-	// With neither, a safety gap keeps the loop from spinning. A finite limit
-	// still obeys the round wait ceiling below.
-	if transientUpstream && !credentialSelection && sweepLimit < 0 {
+	localTransientSweep := hasUpstreamExecutionAttempt(err) && transientUpstream && !m.HomeEnabled() &&
+		len(attempted) > 0 && !isAntigravityProvider(attemptProviderFromError(err))
+	if transientUpstream && sweepLimit < 0 && !localTransientSweep {
 		if hint := retryAfterFromError(err); hint != nil && *hint > 0 {
 			return *hint, true
 		}
@@ -2178,6 +2279,9 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		}
 		return wait, true
 	}
+	if localTransientSweep {
+		return giveUp()
+	}
 	if retryAfter := retryAfterFromError(err); retryAfter != nil {
 		if *retryAfter < 0 {
 			return giveUp()
@@ -2190,7 +2294,10 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	return 0, true
 }
 
-func (m *Manager) retryAfterSelectionFailure(ctx context.Context, opts cliproxyexecutor.Options, _, previousErr error, attempt int, providers []string, model string, maxWait time.Duration, homeRetryLimit, defaultRequestRetry int, attempted map[string]struct{}) (time.Duration, bool) {
+func (m *Manager) retryAfterSelectionFailure(ctx context.Context, opts cliproxyexecutor.Options, selectionErr, previousErr error, attempt int, providers []string, model string, maxWait time.Duration, homeRetryLimit, defaultRequestRetry int, attempted map[string]struct{}) (time.Duration, bool) {
+	if !m.HomeEnabled() && len(attempted) == 0 && providerTransientConsumesRetry(previousErr) {
+		return m.shouldRetryAfterErrorWithAttempted(ctx, opts, selectionErr, attempt, providers, model, maxWait, homeRetryLimit, defaultRequestRetry, attempted)
+	}
 	return m.shouldRetryAfterErrorWithAttempted(ctx, opts, previousErr, attempt, providers, model, maxWait, homeRetryLimit, defaultRequestRetry, attempted)
 }
 

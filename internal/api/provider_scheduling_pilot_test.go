@@ -109,7 +109,7 @@ routing:
 
 // useUniformProviderRetry installs the same-provider count, the same-credential
 // minimum wait, and the outer sweep limit. A positive cooldownSeconds is the
-// minimum retry interval: same-credential waits use max(Retry-After, this).
+// same-credential cooldown when cooling is enabled and Retry-After is absent.
 // maxIntervalSeconds remains only the between-round ceiling. It does not cap
 // Retry-After and it does not add a local wait. persistent-retry-* keys already
 // in the file stay parsed and do not change this count or wait.

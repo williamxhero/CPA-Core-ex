@@ -44,6 +44,18 @@ type providerRetryScriptExecutor struct {
 	onCall        func(authID string, call int) error
 }
 
+type providerRetryBusinessExecutor struct {
+	providerRetryScriptExecutor
+}
+
+func (e *providerRetryBusinessExecutor) Execute(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	if err := cliproxyexecutor.MarkBusinessUpstreamAttempt(ctx); err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	return e.providerRetryScriptExecutor.Execute(ctx, auth, req, opts)
+}
+
 func (e *providerRetryScriptExecutor) Identifier() string { return e.provider }
 
 func (e *providerRetryScriptExecutor) Execute(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -274,7 +286,7 @@ func TestProviderRetryExampleTable(t *testing.T) {
 	}
 }
 
-func TestExecuteProviderRetry_SameCredentialWaitIsMaxOfRetryAfterAndMinInterval(t *testing.T) {
+func TestExecuteProviderRetry_SameCredentialWaitPrefersRetryAfter(t *testing.T) {
 	pinQuotaCoolingEnabled(t)
 	cases := []struct {
 		name     string
@@ -471,6 +483,56 @@ func TestExecuteProviderRetry_SoleProviderKeepsSameCredentialWait(t *testing.T) 
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID})
 	if got := clock.waits(); len(got) != 1 || got[0] != 3*time.Second {
 		t.Fatalf("waits = %v, want 3s same-credential cooldown", got)
+	}
+}
+
+func TestExecuteProviderRetry_SoleCredentialAcrossSweeps(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int
+		disabled bool
+		enforced bool
+		want     time.Duration
+	}{
+		{name: "finite", limit: 1, want: 3 * time.Second},
+		{name: "unlimited-disabled", limit: -1, disabled: true},
+		{name: "enforced-finite", limit: 1, enforced: true, want: 3 * time.Second},
+		{name: "enforced-unlimited-disabled", limit: -1, enforced: true, disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTransientCooldownSeconds(t, 0)
+			const provider = "sweep-wait"
+			model := provider + "-" + tc.name
+			manager := newProviderRetryManager(0, tc.limit, 0, time.Second)
+			if tc.enforced {
+				cfg := *manager.runtimeConfigSnapshot()
+				cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingEnforce
+				manager.SetConfig(&cfg)
+			}
+			manager.SetMinRetryInterval(3 * time.Second)
+			clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Now())}
+			manager.SetContinuityClockForTest(clock)
+			auth := &Auth{ID: model, Provider: provider, Status: StatusActive, Metadata: map[string]any{"disable_cooling": tc.disabled}}
+			registerProviderRetryAuth(t, manager, auth, model)
+			log := &providerRetryLog{}
+			manager.RegisterExecutor(&providerRetryBusinessExecutor{
+				providerRetryScriptExecutor{provider: provider, log: log, failRemaining: map[string]int{auth.ID: 1}},
+			})
+
+			ctx := WithRequestBudget(t.Context())
+			if _, err := manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if RequestBudgetEnforced(ctx) != tc.enforced {
+				t.Fatalf("request budget enforcement = %v, want %v", RequestBudgetEnforced(ctx), tc.enforced)
+			}
+			requireCallOrder(t, log.snapshot(), []string{auth.ID, auth.ID})
+			if tc.want > 0 {
+				requireNearWaits(t, clock.waits(), tc.want)
+			} else {
+				requireNearWaits(t, clock.waits())
+			}
+		})
 	}
 }
 
@@ -1022,6 +1084,34 @@ func TestExecuteProviderRetry_TerminalCredentialIsNotReselected(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID, authB.ID, authB.ID})
+}
+
+func TestReopenTransientRetryCredentialPreservesConcurrentCooldown(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	const authID, model = "retry-concurrent-cooldown-auth", "retry-concurrent-cooldown-model"
+	registerProviderRetryAuth(t, manager, &Auth{ID: authID, Provider: "retry-concurrent-cooldown", Status: StatusActive}, model)
+	observed, ok := manager.GetByID(authID)
+	if !ok {
+		t.Fatal("registered auth was not found")
+	}
+	concurrent := observed.Clone()
+	concurrent.Status = StatusError
+	concurrent.StatusMessage = "transient upstream error"
+	concurrent.Unavailable = true
+	concurrent.NextRetryAfter = time.Now().Add(time.Hour)
+	if _, err := manager.Update(context.Background(), concurrent); err != nil {
+		t.Fatalf("update auth with concurrent cooldown: %v", err)
+	}
+	if manager.reopenTransientRetryCredential(authID, observed.RegistrationEpoch, observed.Generation, model) {
+		t.Fatal("reopened a credential after its shared generation changed")
+	}
+	current, ok := manager.GetByID(authID)
+	if !ok {
+		t.Fatal("auth disappeared after concurrent update")
+	}
+	if !current.Unavailable || !current.NextRetryAfter.After(time.Now()) {
+		t.Fatalf("concurrent cooldown was cleared: unavailable=%v retry_after=%v", current.Unavailable, current.NextRetryAfter)
+	}
 }
 
 type recordingContinuityClock struct {

@@ -496,6 +496,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if errCont != nil {
 		return cliproxyexecutor.Response{}, errCont
 	}
+	ctx = m.withRequestCandidateEpochs(ctx, normalized, authSelectionModelFromOptions(opts, req.Model), opts)
 	if RequestBudgetEnforced(ctx) {
 		if m.HomeEnabled() {
 			if unlock := m.lockHomeWebsocketSession(ctx, opts); unlock != nil {
@@ -650,15 +651,11 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if continuitySession.terminated || continuitySession.budgetExhausted || (!m.HomeEnabled() && maxRetryCredentials > 0 && defaultRequestRetry == 0) {
 			break
 		}
-		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errExec, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
-		if !shouldRetry {
-			break
-		}
-		exceeded, errWait := m.waitForContinuityBoundedCooldown(ctx, continuitySession, wait, maxWait)
+		shouldRetry, errWait := m.waitForRequestRetry(ctx, continuitySession, opts, errExec, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
 		if errWait != nil {
 			return cliproxyexecutor.Response{}, errWait
 		}
-		if exceeded {
+		if !shouldRetry {
 			break
 		}
 	}
@@ -731,6 +728,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	}
 	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	ctx = withRequestTerminalAuths(m.withFrozenProviderRetries(ctx))
+	ctx = m.withRequestCandidateEpochs(ctx, normalized, authSelectionModelFromOptions(opts, req.Model), opts)
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -794,12 +792,12 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		if !m.HomeEnabled() && maxRetryCredentials > 0 && defaultRequestRetry == 0 {
 			break
 		}
-		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errExec, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
+		shouldRetry, errWait := m.waitForRequestRetry(ctx, nil, opts, errExec, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
+		if errWait != nil {
+			return cliproxyexecutor.Response{}, errWait
+		}
 		if !shouldRetry {
 			break
-		}
-		if errWait := waitForCooldown(ctx, wait, maxWait); errWait != nil {
-			return cliproxyexecutor.Response{}, errWait
 		}
 	}
 	if lastErr != nil {
@@ -871,6 +869,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		return nil, errCont
 	}
 
+	ctx = m.withRequestCandidateEpochs(ctx, normalized, authSelectionModelFromOptions(opts, req.Model), opts)
 	if RequestBudgetEnforced(ctx) {
 		if !streamReplayForbidden(opts) && !streamReplayDisabled(ctx) {
 			var replayState *streamReplayState
@@ -1170,15 +1169,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if continuitySession.terminated || continuitySession.budgetExhausted || (!m.HomeEnabled() && maxRetryCredentials > 0 && defaultRequestRetry == 0) {
 			break
 		}
-		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errStream, attempt, normalized, retryModel, maxWait, homeRetryLimit, defaultRequestRetry, roundAttempted)
-		if !shouldRetry {
-			break
-		}
-		exceeded, errWait := m.waitForContinuityBoundedCooldown(ctx, continuitySession, wait, maxWait)
+		shouldRetry, errWait := m.waitForRequestRetry(ctx, continuitySession, opts, errStream, attempt, normalized, retryModel, maxWait, homeRetryLimit, defaultRequestRetry, roundAttempted)
 		if errWait != nil {
 			return nil, errWait
 		}
-		if exceeded {
+		if !shouldRetry {
 			break
 		}
 		attempt++
@@ -1900,6 +1895,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		var authErr error
 		didRefreshOnUnauthorized := false
 		for _, upstreamModel := range models {
+			if err := m.waitForAliasRetry(ctx, gate, auth, provider, authErr); err != nil {
+				return cliproxyexecutor.Response{}, err
+			}
 			execCtx = m.newUpstreamAttemptContext(execCtx)
 			resultModel := m.stateModelForExecution(auth, routeModel, upstreamModel, pooled)
 			execReq := req
@@ -2316,6 +2314,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		var authErr error
 		didRefreshOnUnauthorized := false
 		for _, upstreamModel := range models {
+			if err := m.waitForAliasRetry(ctx, gate, auth, provider, authErr); err != nil {
+				return cliproxyexecutor.Response{}, err
+			}
 			execCtx = m.newUpstreamAttemptContext(execCtx)
 			resultModel := m.stateModelForExecution(auth, routeModel, upstreamModel, pooled)
 			execReq := req

@@ -15,6 +15,7 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	old := transientErrorCooldownSeconds.Load()
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(old) })
+	SetTransientErrorCooldownSeconds(0)
 	cfg := &internalconfig.Config{MinRetryInterval: 3}
 	m.SetConfig(cfg)
 	m.SetMinRetryInterval(3 * time.Second)
@@ -55,8 +56,8 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 			t.Fatalf("disabled route retried after %v", wait)
 		}
 		wait, ok := m.retryAfterSelectionFailure(ctx, executor.Options{}, err, cause, 1, []string{provider}, model, time.Second, -1, -1, nil)
-		if !ok || wait != 3*time.Second {
-			t.Fatalf("previous 502 wait = %v retry %t, want the 3s minimum", wait, ok)
+		if ok || wait != 0 {
+			t.Fatalf("previous 502 followed by no eligible route: wait = %v retry %t, want termination", wait, ok)
 		}
 	})
 }

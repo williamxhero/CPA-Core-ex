@@ -1471,6 +1471,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		return buffered, closed, errBootstrap
 	}
 	for idx, execModel := range execModels {
+		if err := m.waitForAliasRetry(baseCtx, providerRetryGateFromContext(baseCtx), auth, provider, lastErr); err != nil {
+			return nil, err
+		}
 		ctx = withUpstreamAttemptProvider(m.newUpstreamAttemptContext(baseCtx), provider)
 		resultModel := m.stateModelForExecution(auth, routeModel, execModel, pooled)
 		execReq := req
