@@ -22,10 +22,12 @@ import (
 // Budgets are per credential (auth ID / API key). A transient failure keeps
 // the next pick on that credential until 1+n attempts are used; only then may
 // selection move to another credential that shares the same provider name.
-// Same-credential wait is max(positive Retry-After, min-retry-interval).
-// A missing or invalid Retry-After counts as zero. A non-positive minimum
-// adds no local wait, and a longer Retry-After is still waited in full.
-// Selecting a different credential or provider does not wait.
+// Same-credential wait is the positive Retry-After alone. Without one, it is
+// min-retry-interval when cooling is enabled for that auth, and zero when
+// cooling is disabled. A missing or invalid Retry-After counts as absent.
+// A non-positive minimum adds no local wait. Selecting a different
+// credential or provider does not wait. A sole remaining provider still
+// uses this wait; it is not a switch.
 type providerRetryGate struct {
 	n                int
 	minRetryInterval time.Duration
@@ -37,10 +39,10 @@ type providerRetryGate struct {
 	retryAfter map[string]time.Duration
 	exhausted  map[string]struct{}
 	// lock is the auth ID that still owes same-credential retries.
-	lock         string
-	released     bool
-	bypassLimit  bool
-	onlyAuthID   string
+	lock        string
+	released    bool
+	bypassLimit bool
+	onlyAuthID  string
 	// sweep is the 1-based index of this gate's pass. A positive value stops a
 	// reused stream gate from adopting a nested replay's round number.
 	sweep        int
@@ -80,7 +82,7 @@ func newProviderRetryGate(n int, minRetryInterval time.Duration) *providerRetryG
 	}
 }
 
-// withFrozenProviderRetries captures n and the same-credential minimum once.
+// withFrozenProviderRetries captures n and the same-credential cooldown once.
 // Later config reloads do not change an in-flight request.
 func (m *Manager) withFrozenProviderRetries(ctx context.Context) context.Context {
 	if ctx == nil {
@@ -292,25 +294,41 @@ func (g *providerRetryGate) lastFailedAuth() string {
 
 // SameCredentialWait is the delay before calling the credential that just
 // failed. Retry-After is a remaining duration: delay-seconds, or a future
-// HTTP-date already converted to remaining seconds. Absent or invalid hints
-// contribute zero. The result is the larger of that hint and the configured
-// minimum, and it is never turned into credential exhaustion.
-func (g *providerRetryGate) SameCredentialWait() time.Duration {
+// HTTP-date already converted to remaining seconds. A positive hint is the
+// whole wait. Absent or invalid hints leave the configured cooldown, unless
+// coolingDisabled, which zeros that local wait. The result is never turned
+// into credential exhaustion.
+func (g *providerRetryGate) SameCredentialWait(coolingDisabled bool) time.Duration {
 	if g == nil || !g.staying() {
 		return 0
 	}
-	retryAfter := time.Duration(0)
-	if hint := g.retryAfter[g.lock]; hint > 0 {
-		retryAfter = hint
+	return sameCredentialRetryWait(g.retryAfter[g.lock], g.minRetryInterval, coolingDisabled)
+}
+
+func sameCredentialRetryWait(hint, configured time.Duration, coolingDisabled bool) time.Duration {
+	if hint > 0 {
+		return hint
 	}
-	floor := g.minRetryInterval
-	if floor < 0 {
-		floor = 0
+	if coolingDisabled {
+		return 0
 	}
-	if retryAfter > floor {
-		return retryAfter
+	return max(0, configured)
+}
+
+func (m *Manager) sameCredentialWaitForError(ctx context.Context, auth *Auth, cause error) time.Duration {
+	frozen, _ := ctx.Value(frozenProviderRetriesKey{}).(frozenProviderRetries)
+	var hint time.Duration
+	if retryAfter := retryAfterFromError(cause); retryAfter != nil {
+		hint = *retryAfter
 	}
-	return floor
+	return sameCredentialRetryWait(hint, frozen.minRetryInterval, m.cooldownDisabledForAuth(auth))
+}
+
+func (m *Manager) waitForAliasRetry(ctx context.Context, gate *providerRetryGate, auth *Auth, provider string, cause error) error {
+	if gate == nil || !gate.wantsRearm() || isAntigravityProvider(provider) || !providerTransientConsumesRetry(cause) {
+		return nil
+	}
+	return m.waitForSameCredentialRetry(ctx, m.sameCredentialWaitForError(ctx, auth, cause))
 }
 
 func (g *providerRetryGate) markRearmed(authID string) {
@@ -356,58 +374,60 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 		return false, nil
 	}
 	authID := gate.lastFailedAuth()
-	wait := gate.SameCredentialWait()
+	auth, _ := m.GetByID(authID)
+	if err := m.waitForSameCredentialRetry(ctx, gate.SameCredentialWait(m.cooldownDisabledForAuth(auth))); err != nil {
+		return false, err
+	}
+	if auth != nil {
+		if !m.reopenTransientRetryCredential(authID, auth.RegistrationEpoch, auth.Generation, model) {
+			return false, nil
+		}
+		delete(tried, authID)
+	}
+	gate.markRearmed(authID)
+	return true, nil
+}
+
+func (m *Manager) waitForSameCredentialRetry(ctx context.Context, wait time.Duration) error {
 	if wait > 0 {
 		// The same signal the scheduler uses, so a long cooldown still emits
 		// downstream keep-alives for every provider.
 		cliproxyexecutor.NotifyContinuityWaitStart(ctx)
 		defer cliproxyexecutor.NotifyContinuityWaitEnd(ctx)
-		if err := m.getContinuityClock().Wait(ctx, wait); err != nil {
-			return false, err
-		}
-	} else if ctx != nil {
-		// A zero wait does not enter the clock, so a canceled context would
-		// otherwise put the same credential back into the sweep.
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
+		return m.getContinuityClock().Wait(ctx, wait)
 	}
-	if authID != "" {
-		delete(tried, authID)
-		m.reopenTransientRetryCredential(authID, model)
-	}
-	gate.markRearmed(authID)
-	return true, nil
+	return ctx.Err()
 }
 
 // reopenTransientRetryCredential drops the transient deadline this request
 // already waited out, so the selector can return the same credential. Quota,
 // disablement, and credential-scoped blocks are left in place. The wall clock
 // and an injected request clock can disagree; the wait above is the policy.
-func (m *Manager) reopenTransientRetryCredential(authID, model string) {
+func (m *Manager) reopenTransientRetryCredential(authID string, registrationEpoch, generation uint64, model string) bool {
 	if m == nil || authID == "" {
-		return
+		return false
 	}
 	release := m.lockAuthMutation(authID)
 	defer release()
 	m.mu.Lock()
 	auth := m.auths[authID]
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
+	if isAuthDisabled(auth) || auth.RegistrationEpoch != registrationEpoch || auth.Generation != generation || hasUnauthorizedAuthFailure(auth) {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	now := time.Now()
-	if state := existingModelState(auth, model); state != nil && !state.Quota.Exceeded {
+	if state := existingModelState(auth, model); state != nil && !state.Quota.Exceeded &&
+		state.Status != StatusDisabled && !effectiveModelForceUntil(state).After(now) {
 		state.Unavailable = false
 		state.NextRetryAfter = time.Time{}
 		state.Status = StatusActive
 		state.UpdatedAt = now
 	}
-	if auth.StatusMessage == "transient upstream error" {
+	if auth.StatusMessage == "transient upstream error" && !effectiveAuthForceUntil(auth).After(now) {
 		auth.Unavailable = false
 		auth.NextRetryAfter = time.Time{}
 		auth.Status = StatusActive
@@ -420,6 +440,7 @@ func (m *Manager) reopenTransientRetryCredential(authID, model string) {
 	if m.scheduler != nil {
 		m.scheduler.upsertAuth(snapshot)
 	}
+	return true
 }
 
 func pinProviderRetryAuth(opts cliproxyexecutor.Options, authID string) cliproxyexecutor.Options {

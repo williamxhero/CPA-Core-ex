@@ -38,8 +38,10 @@ func SetQuotaCooldownDisabled(disable bool) {
 	quotaCooldownDisabled.Store(disable)
 }
 
-// SetTransientErrorCooldownSeconds configures cooldowns for 408/500/502/503/504.
-// 0 keeps the legacy default; negative values disable transient error cooldowns.
+// SetTransientErrorCooldownSeconds configures cooldowns for transient 408/5xx failures.
+// Zero (unset) does not schedule the legacy pool-wide transient cooldown.
+// A positive value schedules that many seconds when the upstream supplies no Retry-After.
+// Negative values disable transient error cooldowns, including a positive Retry-After hint.
 func SetTransientErrorCooldownSeconds(seconds int) {
 	transientErrorCooldownSeconds.Store(int64(seconds))
 }
@@ -113,9 +115,9 @@ func recoverableFailureRetryAfter(now time.Time, disableCooling bool) time.Time 
 }
 
 // transientRateLimitRetryAfter resolves the model-scoped cooldown for a
-// transient capacity 429. An explicit zero retry hint means the upstream
-// accepts an immediate retry and suppresses the default transient cooldown;
-// only a missing hint falls back to that default.
+// transient capacity 429. An explicit zero retry hint, or an unset transient
+// cooldown with no positive Retry-After, leaves the credential selectable.
+// Quota exhaustion does not use this path.
 func transientRateLimitRetryAfter(now time.Time, retryAfter *time.Duration, disableCooling bool) time.Time {
 	if retryAfter != nil && *retryAfter == 0 {
 		return time.Time{}
@@ -135,7 +137,7 @@ func recoverableFailureRetryAfterWithHint(now time.Time, retryAfter *time.Durati
 		return now.Add(*retryAfter)
 	}
 	if seconds == 0 {
-		return now.Add(transientErrorCooldown)
+		return time.Time{}
 	}
 	return now.Add(time.Duration(seconds) * time.Second)
 }
@@ -2418,9 +2420,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					}
 					// A later failure only extends a still-live cooldown; it never
 					// shortens one. A deliberate zero write (disableCooling) still
-					// clears the deadline.
-					if !state.NextRetryAfter.IsZero() && prevModelRetryAfter.After(state.NextRetryAfter) && prevModelRetryAfter.After(now) {
+					// clears the deadline. An unset transient cooldown adds no new
+					// pool deadline and leaves a live one in place.
+					if prevModelRetryAfter.After(now) && prevModelRetryAfter.After(state.NextRetryAfter) &&
+						(!state.NextRetryAfter.IsZero() || !disableCooling) {
 						state.NextRetryAfter = prevModelRetryAfter
+						state.Unavailable = true
 					}
 					// Capture the dispatch watermark before composing layers so the
 					// independent shadow carries this failure's stale-success
@@ -5105,9 +5110,12 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 		}
 	}
 	// A later failure only extends a still-live credential cooldown; a
-	// deliberate zero write (disableCooling) still clears it.
-	if !auth.NextRetryAfter.IsZero() && prevAuthRetryAfter.After(auth.NextRetryAfter) && prevAuthRetryAfter.After(now) {
+	// deliberate zero write (disableCooling) still clears it. An unset
+	// transient cooldown adds no new pool deadline and leaves a live one.
+	if prevAuthRetryAfter.After(now) && prevAuthRetryAfter.After(auth.NextRetryAfter) &&
+		(!auth.NextRetryAfter.IsZero() || !disableCooling) {
 		auth.NextRetryAfter = prevAuthRetryAfter
+		auth.Unavailable = true
 	}
 	if !isForceAuth {
 		return time.Time{}, ownAuthRetryDeadline

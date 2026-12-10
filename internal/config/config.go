@@ -130,10 +130,10 @@ type Config struct {
 	// try in each credential retry round.
 	// Set to 0 or a negative value to keep trying all available credentials (legacy behavior).
 	MaxRetryCredentials int `yaml:"max-retry-credentials" json:"max-retry-credentials"`
-	// MinRetryInterval is the minimum same-credential retry wait, in seconds.
-	// The wait is the larger of this value and a positive Retry-After.
-	// A non-positive value adds no local wait; a positive Retry-After is still
-	// honored. A missing key may be filled from the deprecated max-retry-interval.
+	// MinRetryInterval is the same-credential retry cooldown, in seconds.
+	// It applies when cooling is enabled and there is no positive Retry-After.
+	// A non-positive value adds no local wait. A missing key may be filled
+	// from the deprecated max-retry-interval.
 	MinRetryInterval int `yaml:"min-retry-interval" json:"min-retry-interval"`
 	// ProviderTransientRetries is how many times one request may retry a
 	// transient failure on the same credential (API key / auth ID). Sibling

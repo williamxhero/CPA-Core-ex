@@ -20,6 +20,18 @@ type providerRetryStreamExecutor struct {
 	stream func(authID string, call int) (*cliproxyexecutor.StreamResult, error)
 }
 
+type providerRetryBudgetStreamExecutor struct {
+	providerRetryStreamExecutor
+}
+
+func (e *providerRetryBudgetStreamExecutor) ExecuteStream(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	if err := cliproxyexecutor.MarkBusinessUpstreamAttempt(ctx); err != nil {
+		return nil, err
+	}
+	return e.providerRetryStreamExecutor.ExecuteStream(ctx, auth, req, opts)
+}
+
 func (e *providerRetryStreamExecutor) ExecuteStream(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 	e.mu.Lock()
 	if e.calls == nil {
@@ -99,6 +111,43 @@ func TestExecuteStream_FirstChunkFailureN2CallsProviderThreeTimesThenSwitches(t 
 		t.Fatalf("payload = %q, want %s, calls %v", payload, authB.ID, log.snapshot())
 	}
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID, authA.ID, authB.ID})
+}
+
+func TestPersistentRetrySoleCredentialUsesSameCredentialCooldown(t *testing.T) {
+	setTransientCooldownSeconds(t, 0)
+	const model, authID = persistentRetryPilotModel, "persistent-sole-cooldown-auth"
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	cfg := &internalconfig.Config{ProviderTransientRetries: 0, MinRetryInterval: 3}
+	cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingEnforce
+	cfg.Routing.ProviderScheduling.PersistentRetryModels = []string{model}
+	manager.SetConfig(cfg)
+	manager.SetRetryConfig(-1, time.Hour, 0)
+	manager.SetMinRetryInterval(3 * time.Second)
+	clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Now())}
+	manager.SetContinuityClockForTest(clock)
+	auth := &Auth{ID: authID, Provider: "codex", Status: StatusActive}
+	registerProviderRetryAuth(t, manager, auth, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryBudgetStreamExecutor{
+		providerRetryStreamExecutor: providerRetryStreamExecutor{
+			providerRetryScriptExecutor: providerRetryScriptExecutor{provider: "codex", log: log, failRemaining: map[string]int{authID: 1}},
+		},
+	})
+
+	ctx := WithFreshRequestBudget(t.Context())
+	stream, err := manager.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{
+		Stream:       true,
+		SourceFormat: sdktranslator.FormatOpenAIResponse,
+		Metadata:     map[string]any{cliproxyexecutor.RequestPathMetadataKey: "/v1/responses"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := drainProviderRetryStream(t, stream); err != nil {
+		t.Fatal(err)
+	}
+	requireCallOrder(t, log.snapshot(), []string{authID, authID})
+	requireNearWaits(t, clock.waits(), 3*time.Second)
 }
 
 func TestExecuteStream_N0SwitchesProviderImmediately(t *testing.T) {

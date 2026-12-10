@@ -801,7 +801,14 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						resetBootstrapTimer()
 						return retryResult.Chunks, true
 					}
-					if retryErr != nil && !isCredentialSelectionFailure(retryErr) {
+					if retryErr != nil {
+						// CPA#199 / Ex retry semantics (CPA#120): credential
+						// selection failure means no real upstream send. Match
+						// the stream-replay coordinator — stop instead of
+						// spinning keepalives on an empty/cooling pool.
+						if isCredentialSelectionFailure(retryErr) {
+							break
+						}
 						err = retryErr
 					}
 					if replayState == nil {
@@ -1464,6 +1471,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		return buffered, closed, errBootstrap
 	}
 	for idx, execModel := range execModels {
+		if err := m.waitForAliasRetry(baseCtx, providerRetryGateFromContext(baseCtx), auth, provider, lastErr); err != nil {
+			return nil, err
+		}
 		ctx = withUpstreamAttemptProvider(m.newUpstreamAttemptContext(baseCtx), provider)
 		resultModel := m.stateModelForExecution(auth, routeModel, execModel, pooled)
 		execReq := req

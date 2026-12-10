@@ -22,7 +22,7 @@ func openAIListedModelSet(models []map[string]any) map[string]bool {
 
 func TestManager_ClientModelProjection_TransientCooldownExpiresWithForkedAlias(t *testing.T) {
 	previousCooldown := transientErrorCooldownSeconds.Load()
-	transientErrorCooldownSeconds.Store(0)
+	transientErrorCooldownSeconds.Store(60)
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousCooldown) })
 
 	m := NewManager(nil, nil, nil)

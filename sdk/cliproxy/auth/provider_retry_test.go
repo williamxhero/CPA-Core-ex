@@ -44,6 +44,18 @@ type providerRetryScriptExecutor struct {
 	onCall        func(authID string, call int) error
 }
 
+type providerRetryBusinessExecutor struct {
+	providerRetryScriptExecutor
+}
+
+func (e *providerRetryBusinessExecutor) Execute(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	if err := cliproxyexecutor.MarkBusinessUpstreamAttempt(ctx); err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	return e.providerRetryScriptExecutor.Execute(ctx, auth, req, opts)
+}
+
 func (e *providerRetryScriptExecutor) Identifier() string { return e.provider }
 
 func (e *providerRetryScriptExecutor) Execute(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -125,6 +137,21 @@ func requireCallOrder(t *testing.T, got, want []string) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("calls = %v, want %v", got, want)
+		}
+	}
+}
+
+// requireNearWaits allows a small undershoot. A trusted Retry-After is the
+// remaining time until a wall-clock deadline, so a few hundred microseconds
+// can elapse before the gate records it.
+func requireNearWaits(t *testing.T, got []time.Duration, want ...time.Duration) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("waits = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] > want[i] || want[i]-got[i] > 5*time.Millisecond {
+			t.Fatalf("waits = %v, want %v", got, want)
 		}
 	}
 }
@@ -259,7 +286,8 @@ func TestProviderRetryExampleTable(t *testing.T) {
 	}
 }
 
-func TestExecuteProviderRetry_SameCredentialWaitIsMaxOfRetryAfterAndMinInterval(t *testing.T) {
+func TestExecuteProviderRetry_SameCredentialWaitPrefersRetryAfter(t *testing.T) {
+	pinQuotaCoolingEnabled(t)
 	cases := []struct {
 		name     string
 		min      time.Duration
@@ -267,8 +295,10 @@ func TestExecuteProviderRetry_SameCredentialWaitIsMaxOfRetryAfterAndMinInterval(
 		ceiling  time.Duration
 		wantWait []time.Duration
 	}{
-		{name: "retry-after-2-min-5", min: 5 * time.Second, hint: 2 * time.Second, ceiling: time.Second, wantWait: []time.Duration{5 * time.Second}},
+		// Positive Retry-After is the whole wait, even when the same-credential cooldown is longer.
+		{name: "retry-after-2-min-10", min: 10 * time.Second, hint: 2 * time.Second, ceiling: time.Second, wantWait: []time.Duration{2 * time.Second}},
 		{name: "retry-after-60-min-5", min: 5 * time.Second, hint: 60 * time.Second, ceiling: time.Second, wantWait: []time.Duration{60 * time.Second}},
+		{name: "no-header-min-3", min: 3 * time.Second, ceiling: 0, wantWait: []time.Duration{3 * time.Second}},
 		{name: "no-header-min-5", min: 5 * time.Second, ceiling: 0, wantWait: []time.Duration{5 * time.Second}},
 		{name: "min-0-no-header", min: 0, ceiling: 0},
 		{name: "min-0-retry-after-2", min: 0, hint: 2 * time.Second, ceiling: 0, wantWait: []time.Duration{2 * time.Second}},
@@ -313,19 +343,204 @@ func TestExecuteProviderRetry_SameCredentialWaitIsMaxOfRetryAfterAndMinInterval(
 				t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authA.ID, log.snapshot())
 			}
 			requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID})
-			got := clock.waits()
-			if len(got) != len(tc.wantWait) {
-				t.Fatalf("waits = %v, want %v", got, tc.wantWait)
-			}
-			for i := range tc.wantWait {
-				// Continuity clocks may subtract already-elapsed time; allow a
-				// small undershoot while still requiring the configured floor.
-				if got[i] > tc.wantWait[i] || tc.wantWait[i]-got[i] > 5*time.Millisecond {
-					t.Fatalf("waits = %v, want %v", got, tc.wantWait)
+			requireNearWaits(t, clock.waits(), tc.wantWait...)
+		})
+	}
+}
+
+func TestExecuteProviderRetry_DisableCoolingZerosSameCredentialWait(t *testing.T) {
+	pinQuotaCoolingEnabled(t)
+	t.Run("auth-override", func(t *testing.T) {
+		assertDisableCoolingSameCredentialWait(t, true, false)
+	})
+	t.Run("global", func(t *testing.T) {
+		assertDisableCoolingSameCredentialWait(t, false, true)
+	})
+	t.Run("retry-after-still-waited", func(t *testing.T) {
+		setTransientCooldownSeconds(t, 0)
+		clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
+		model := "provider-retry-disable-cooling-hint"
+		manager := newProviderRetryManager(1, 0, 0, 0)
+		manager.SetMinRetryInterval(10 * time.Second)
+		manager.SetContinuityClockForTest(clock)
+		providerA := model + "-a"
+		providerB := model + "-b"
+		authA := &Auth{
+			ID:         model + "-auth-a",
+			Provider:   providerA,
+			Status:     StatusActive,
+			Attributes: map[string]string{"priority": "100"},
+			Metadata:   map[string]any{"disable_cooling": true},
+		}
+		authB := &Auth{ID: model + "-auth-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+		registerProviderRetryAuth(t, manager, authA, model)
+		registerProviderRetryAuth(t, manager, authB, model)
+		log := &providerRetryLog{}
+		var callsA int
+		manager.RegisterExecutor(&providerRetryScriptExecutor{
+			provider: providerA,
+			log:      log,
+			onCall: func(string, int) error {
+				callsA++
+				if callsA == 1 {
+					return &retryAfterStatusError{status: http.StatusBadGateway, message: "bad gateway", retryAfter: 2 * time.Second}
 				}
+				return nil
+			},
+		})
+		manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+		resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+		if err != nil {
+			t.Fatalf("Execute() error = %v calls %v", err, log.snapshot())
+		}
+		if string(resp.Payload) != authA.ID {
+			t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authA.ID, log.snapshot())
+		}
+		requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID})
+		requireNearWaits(t, clock.waits(), 2*time.Second)
+	})
+}
+
+func assertDisableCoolingSameCredentialWait(t *testing.T, authOverride, global bool) {
+	t.Helper()
+	setTransientCooldownSeconds(t, 0)
+	clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
+	model := strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
+	const retries = 2
+	manager := newProviderRetryManager(retries, 0, 0, 0)
+	if global {
+		manager.SetConfig(&internalconfig.Config{ProviderTransientRetries: retries, DisableCooling: true})
+	}
+	manager.SetMinRetryInterval(10 * time.Second)
+	manager.SetContinuityClockForTest(clock)
+	providerA := model + "-a"
+	providerB := model + "-b"
+	authA := &Auth{ID: model + "-auth-a", Provider: providerA, Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	if authOverride {
+		authA.Metadata = map[string]any{"disable_cooling": true}
+	}
+	authB := &Auth{ID: model + "-auth-b", Provider: providerB, Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	registerProviderRetryAuth(t, manager, authA, model)
+	registerProviderRetryAuth(t, manager, authB, model)
+	log := &providerRetryLog{}
+	var callsA int
+	manager.RegisterExecutor(&providerRetryScriptExecutor{
+		provider: providerA,
+		log:      log,
+		onCall: func(string, int) error {
+			callsA++
+			if callsA <= retries {
+				return &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
+			}
+			return nil
+		},
+	})
+	manager.RegisterExecutor(&providerRetryScriptExecutor{provider: providerB, log: log})
+	resp, err := manager.Execute(context.Background(), []string{providerA, providerB}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatalf("Execute() error = %v calls %v", err, log.snapshot())
+	}
+	if string(resp.Payload) != authA.ID {
+		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authA.ID, log.snapshot())
+	}
+	requireCallOrder(t, log.snapshot(), repeatIDs(authA.ID, retries+1))
+	if got := clock.waits(); len(got) != 0 {
+		t.Fatalf("waits = %v, want none", got)
+	}
+}
+
+func TestExecuteProviderRetry_SoleProviderKeepsSameCredentialWait(t *testing.T) {
+	pinQuotaCoolingEnabled(t)
+	setTransientCooldownSeconds(t, 0)
+	clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))}
+	model := "provider-retry-sole-provider"
+	manager := newProviderRetryManager(1, 0, 0, 0)
+	manager.SetMinRetryInterval(3 * time.Second)
+	manager.SetContinuityClockForTest(clock)
+	providerA := model + "-a"
+	authA := &Auth{ID: model + "-auth-a", Provider: providerA, Status: StatusActive}
+	registerProviderRetryAuth(t, manager, authA, model)
+	log := &providerRetryLog{}
+	var callsA int
+	manager.RegisterExecutor(&providerRetryScriptExecutor{
+		provider: providerA,
+		log:      log,
+		onCall: func(string, int) error {
+			callsA++
+			if callsA == 1 {
+				return &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
+			}
+			return nil
+		},
+	})
+	resp, err := manager.Execute(context.Background(), []string{providerA}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatalf("Execute() error = %v calls %v", err, log.snapshot())
+	}
+	if string(resp.Payload) != authA.ID {
+		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authA.ID, log.snapshot())
+	}
+	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID})
+	if got := clock.waits(); len(got) != 1 || got[0] != 3*time.Second {
+		t.Fatalf("waits = %v, want 3s same-credential cooldown", got)
+	}
+}
+
+func TestExecuteProviderRetry_SoleCredentialAcrossSweeps(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int
+		disabled bool
+		enforced bool
+		want     time.Duration
+	}{
+		{name: "finite", limit: 1, want: 3 * time.Second},
+		{name: "unlimited-disabled", limit: -1, disabled: true},
+		{name: "enforced-finite", limit: 1, enforced: true, want: 3 * time.Second},
+		{name: "enforced-unlimited-disabled", limit: -1, enforced: true, disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTransientCooldownSeconds(t, 0)
+			const provider = "sweep-wait"
+			model := provider + "-" + tc.name
+			manager := newProviderRetryManager(0, tc.limit, 0, time.Second)
+			if tc.enforced {
+				cfg := *manager.runtimeConfigSnapshot()
+				cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingEnforce
+				manager.SetConfig(&cfg)
+			}
+			manager.SetMinRetryInterval(3 * time.Second)
+			clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Now())}
+			manager.SetContinuityClockForTest(clock)
+			auth := &Auth{ID: model, Provider: provider, Status: StatusActive, Metadata: map[string]any{"disable_cooling": tc.disabled}}
+			registerProviderRetryAuth(t, manager, auth, model)
+			log := &providerRetryLog{}
+			manager.RegisterExecutor(&providerRetryBusinessExecutor{
+				providerRetryScriptExecutor{provider: provider, log: log, failRemaining: map[string]int{auth.ID: 1}},
+			})
+
+			ctx := WithRequestBudget(t.Context())
+			if _, err := manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if RequestBudgetEnforced(ctx) != tc.enforced {
+				t.Fatalf("request budget enforcement = %v, want %v", RequestBudgetEnforced(ctx), tc.enforced)
+			}
+			requireCallOrder(t, log.snapshot(), []string{auth.ID, auth.ID})
+			if tc.want > 0 {
+				requireNearWaits(t, clock.waits(), tc.want)
+			} else {
+				requireNearWaits(t, clock.waits())
 			}
 		})
 	}
+}
+
+func pinQuotaCoolingEnabled(t *testing.T) {
+	t.Helper()
+	previous := quotaCooldownDisabled.Load()
+	SetQuotaCooldownDisabled(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 }
 
 func TestExecuteProviderRetry_Transient503UsesSameCredentialWait(t *testing.T) {
@@ -363,9 +578,7 @@ func TestExecuteProviderRetry_Transient503UsesSameCredentialWait(t *testing.T) {
 		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authA.ID, log.snapshot())
 	}
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID})
-	if got := clock.waits(); len(got) != 1 || got[0] != 60*time.Second {
-		t.Fatalf("waits = %v, want 60s", got)
-	}
+	requireNearWaits(t, clock.waits(), 60*time.Second)
 }
 
 func TestRearmSameProviderCredentialCanceledContextDoesNotRearm(t *testing.T) {
@@ -427,9 +640,7 @@ func TestProviderRetryTraceDoesNotExhaustLongRetryAfter(t *testing.T) {
 		t.Fatalf("payload = %q, want %s; calls %v", resp.Payload, authB.ID, log.snapshot())
 	}
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authA.ID, authB.ID})
-	if waits := clock.waits(); len(waits) != 1 || waits[0] != 10*time.Second {
-		t.Fatalf("waits = %v, want 10s", waits)
-	}
+	requireNearWaits(t, clock.waits(), 10*time.Second)
 	trace, ok := manager.RoutingTrace(id)
 	if !ok {
 		t.Fatal("routing trace missing")
@@ -474,9 +685,7 @@ func TestExecuteProviderRetry_SameProviderSiblingRetriesSameCredential(t *testin
 	}
 	// 1+n=3 same-credential transient attempts, then the sibling key.
 	requireCallOrder(t, log.snapshot(), []string{high.ID, high.ID, high.ID, low.ID})
-	if waits := clock.waits(); len(waits) != 2 || waits[0] != 60*time.Second || waits[1] != 60*time.Second {
-		t.Fatalf("waits = %v, want two 60s same-credential waits", waits)
-	}
+	requireNearWaits(t, clock.waits(), 60*time.Second, 60*time.Second)
 }
 
 func TestExecuteProviderRetry_DifferentCredentialAfterExhaustDoesNotWait(t *testing.T) {
@@ -875,6 +1084,34 @@ func TestExecuteProviderRetry_TerminalCredentialIsNotReselected(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID, authB.ID, authB.ID})
+}
+
+func TestReopenTransientRetryCredentialPreservesConcurrentCooldown(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	const authID, model = "retry-concurrent-cooldown-auth", "retry-concurrent-cooldown-model"
+	registerProviderRetryAuth(t, manager, &Auth{ID: authID, Provider: "retry-concurrent-cooldown", Status: StatusActive}, model)
+	observed, ok := manager.GetByID(authID)
+	if !ok {
+		t.Fatal("registered auth was not found")
+	}
+	concurrent := observed.Clone()
+	concurrent.Status = StatusError
+	concurrent.StatusMessage = "transient upstream error"
+	concurrent.Unavailable = true
+	concurrent.NextRetryAfter = time.Now().Add(time.Hour)
+	if _, err := manager.Update(context.Background(), concurrent); err != nil {
+		t.Fatalf("update auth with concurrent cooldown: %v", err)
+	}
+	if manager.reopenTransientRetryCredential(authID, observed.RegistrationEpoch, observed.Generation, model) {
+		t.Fatal("reopened a credential after its shared generation changed")
+	}
+	current, ok := manager.GetByID(authID)
+	if !ok {
+		t.Fatal("auth disappeared after concurrent update")
+	}
+	if !current.Unavailable || !current.NextRetryAfter.After(time.Now()) {
+		t.Fatalf("concurrent cooldown was cleared: unavailable=%v retry_after=%v", current.Unavailable, current.NextRetryAfter)
+	}
 }
 
 type recordingContinuityClock struct {

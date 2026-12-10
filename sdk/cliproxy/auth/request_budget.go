@@ -450,6 +450,7 @@ type scheduledRetryOpportunity struct {
 	at                   time.Time
 	changed              <-chan struct{}
 	antigravityShortWait bool
+	sameCredentialWait   bool
 	persistentWait       bool
 	probePending         bool
 	capacityPending      bool
@@ -496,7 +497,7 @@ func (m *Manager) awaitScheduledRecovery(ctx context.Context, opportunity schedu
 	}
 	b.mu.Lock()
 	if b.waiting || (opportunity.antigravityShortWait && b.antigravityWaitUsed) ||
-		(!opportunity.persistentWait && (wait > singleLimit || wait > b.configuredWait-b.ActiveWait)) {
+		(!opportunity.persistentWait && !opportunity.sameCredentialWait && (wait > singleLimit || wait > b.configuredWait-b.ActiveWait)) {
 		b.mu.Unlock()
 		return false, nil
 	}
@@ -953,7 +954,18 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 			break
 		}
 		opportunity := m.scheduledOpportunity(ctx, providers, model, opts, nil, roundCause)
-		if m.requestRetryLimit() < 0 && opportunity.ready &&
+		var sameCredential *Auth
+		if providerTransientConsumesRetry(roundCause) && hasUpstreamExecutionAttempt(roundCause) {
+			sameCredential = m.soleTransientRetryCandidate(ctx, opts, providers, model, s.Round, defaultRetry, attempted)
+		}
+		if sameCredential != nil {
+			wait := m.sameCredentialWaitForError(ctx, sameCredential, roundCause)
+			opportunity = scheduledRetryOpportunity{
+				ready:              wait == 0,
+				at:                 m.getContinuityClock().Now().Add(wait),
+				sameCredentialWait: true,
+			}
+		} else if m.requestRetryLimit() < 0 && opportunity.ready &&
 			(m.HomeEnabled() || !m.scheduledOpportunity(ctx, providers, model, opts, attempted, nil).ready) {
 			// Unlimited means bounded recovery from actual transient failure.
 			// Do not turn disabled cooldown/no hint into an unbounded tight loop.
@@ -962,6 +974,12 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 		proceed, err := m.awaitScheduledRecovery(ctx, opportunity, maxWait)
 		if err != nil {
 			return zero, err
+		}
+		if proceed && sameCredential != nil {
+			proceed = m.reopenTransientRetryCredential(sameCredential.ID, sameCredential.RegistrationEpoch, sameCredential.Generation, m.selectionModelForAuth(sameCredential, model))
+			if proceed {
+				proceed = m.scheduledOpportunity(ctx, providers, model, opts, nil, nil).ready
+			}
 		}
 		if !proceed || !b.nextRound(s.Round) {
 			break

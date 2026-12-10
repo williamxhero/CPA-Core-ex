@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -574,6 +575,86 @@ func TestExecuteStreamDisableStreamReplaySkipsRecovery(t *testing.T) {
 	mu.Unlock()
 	if len(gotAttempts) != 1 || gotAttempts[0] != authA {
 		t.Fatalf("attempts = %v, want only %s", gotAttempts, authA)
+	}
+}
+
+// TestUnboundedStreamRecoveryStopsWhenRemainingAuthsUnselectable covers CPA#199:
+// request-retry=-1 must not spin stream recovery keepalives forever when the
+// failed auth is excluded and every other registered auth is unselectable
+// (disabled). That path never reaches the provider, so continuing would be the
+// forbidden dry-wait third state from CPA#120.
+func TestUnboundedStreamRecoveryStopsWhenRemainingAuthsUnselectable(t *testing.T) {
+	const (
+		model = "stream-zombie-recovery-model"
+		authA = "stream-zombie-recovery-a"
+		authB = "stream-zombie-recovery-b"
+	)
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetRetryConfig(-1, 0, 0)
+	manager.runtimeConfig.Store(&internalconfig.Config{Codex: internalconfig.CodexConfig{StreamBootstrapTimeout: "0"}})
+	if _, errRegister := manager.Register(context.Background(), &Auth{ID: authA, Provider: "codex", Status: StatusActive}); errRegister != nil {
+		t.Fatalf("Register(%s): %v", authA, errRegister)
+	}
+	if _, errRegister := manager.Register(context.Background(), &Auth{ID: authB, Provider: "codex", Status: StatusDisabled, Disabled: true}); errRegister != nil {
+		t.Fatalf("Register(%s): %v", authB, errRegister)
+	}
+	for _, id := range []string{authA, authB} {
+		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+
+	var mu sync.Mutex
+	var attempts []string
+	manager.RegisterExecutor(&customStreamMockExecutor{
+		identifier: "codex",
+		streamFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			mu.Lock()
+			attempts = append(attempts, auth.ID)
+			n := len(attempts)
+			mu.Unlock()
+			if auth.ID != authA || n > 8 {
+				return nil, &Error{HTTPStatus: http.StatusBadRequest, Message: "unexpected recovery send"}
+			}
+			chunks := make(chan cliproxyexecutor.StreamChunk, 3)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"zombie-attempt\"}}\n\n")}
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")}
+			chunks <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusBadGateway, Message: "upstream_unavailable", Retryable: true}}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	stream, errExecute := manager.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if errExecute != nil {
+		t.Fatalf("ExecuteStream(): %v", errExecute)
+	}
+	var streamErr error
+	for chunk := range stream.Chunks {
+		if chunk.Err != nil {
+			streamErr = chunk.Err
+		}
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatal("CPA#199: unbounded recovery dry-waited until test deadline instead of returning")
+	}
+	if streamErr == nil {
+		t.Fatal("expected terminal error after unselectable remaining auths")
+	}
+	mu.Lock()
+	gotAttempts := append([]string(nil), attempts...)
+	mu.Unlock()
+	if len(gotAttempts) == 0 {
+		t.Fatal("expected at least one upstream attempt before stop")
+	}
+	if len(gotAttempts) > 8 {
+		t.Fatalf("attempts = %v, want a short finite ladder before selection-stop", gotAttempts)
+	}
+	for _, id := range gotAttempts {
+		if id != authA {
+			t.Fatalf("attempted unselectable auth %q: %v", id, gotAttempts)
+		}
 	}
 }
 
