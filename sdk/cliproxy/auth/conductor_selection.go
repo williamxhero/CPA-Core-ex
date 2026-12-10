@@ -2063,21 +2063,17 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if !m.HomeEnabled() && transientUpstream && !hiddenRetry && sweepLimit >= 0 && attempt >= sweepLimit {
 		return 0, false
 	}
-	// Unlimited request-retry keeps recovering transient failures. The wait is
-	// the larger of Retry-After and min-retry-interval. With neither, a safety
-	// gap keeps the loop from spinning. A finite limit still obeys the round
-	// wait ceiling below.
+	// Unlimited request-retry keeps recovering transient failures. A positive
+	// Retry-After is the whole wait. Without one, min-retry-interval applies.
+	// With neither, a safety gap keeps the loop from spinning. A finite limit
+	// still obeys the round wait ceiling below.
 	if transientUpstream && !credentialSelection && sweepLimit < 0 {
-		retryAfter := time.Duration(0)
 		if hint := retryAfterFromError(err); hint != nil && *hint > 0 {
-			retryAfter = *hint
+			return *hint, true
 		}
 		floor := time.Duration(0)
 		if m != nil {
 			floor = m.minRetryIntervalSetting()
-		}
-		if retryAfter > floor {
-			return retryAfter, true
 		}
 		if floor > 0 {
 			return floor, true

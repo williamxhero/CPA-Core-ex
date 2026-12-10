@@ -15,7 +15,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// ApplyRetrySettings stores request-retry, the same-credential minimum wait,
+// ApplyRetrySettings stores request-retry, the same-credential cooldown,
 // and the per-round credential cap. The duration is also the ceiling for
 // positive waits between credential rounds.
 func (m *Manager) ApplyRetrySettings(retry int, minRetryInterval time.Duration, maxRetryCredentials int) {
@@ -26,8 +26,9 @@ func (m *Manager) ApplyRetrySettings(retry int, minRetryInterval time.Duration, 
 	m.SetMinRetryInterval(minRetryInterval)
 }
 
-// SetMinRetryInterval stores the same-credential wait floor. Values <= 0 add
-// no local wait; a positive Retry-After is still honored.
+// SetMinRetryInterval stores the same-credential cooldown used when the
+// upstream supplies no positive Retry-After and cooling is enabled.
+// Values <= 0 add no local wait.
 func (m *Manager) SetMinRetryInterval(minRetryInterval time.Duration) {
 	if m == nil {
 		return
