@@ -48,7 +48,7 @@ func warnIgnoredTransientErrorCooldown(root *yaml.Node) {
 	if yamlPath(root, "routing.cooldown.transient-error-cooldown-seconds") == nil && yamlPath(root, "transient-error-cooldown-seconds") == nil {
 		return
 	}
-	log.Warn("transient-error-cooldown-seconds is ignored; same-credential waits use max(Retry-After, min-retry-interval)")
+	log.Warn("transient-error-cooldown-seconds is ignored; same-credential waits use Retry-After when present, otherwise min-retry-interval unless cooling is disabled")
 }
 
 func adoptDeprecatedMaxRetryInterval(root *yaml.Node) {

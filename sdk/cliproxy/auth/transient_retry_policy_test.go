@@ -32,12 +32,8 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 			t.Fatalf("unhinted 502 wait = %v, retry = %t", wait, ok)
 		}
 		for _, hint := range []time.Duration{time.Second, 6 * time.Minute} {
-			want := 3 * time.Second
-			if hint > want {
-				want = hint
-			}
-			if wait, ok := retry(persistentRetryHint{cause, hint}); !ok || wait != want {
-				t.Fatalf("hint %v: wait = %v, retry = %t, want %v", hint, wait, ok, want)
+			if wait, ok := retry(persistentRetryHint{cause, hint}); !ok || wait != hint {
+				t.Fatalf("hint %v: wait = %v, retry = %t, want Retry-After %v", hint, wait, ok, hint)
 			}
 		}
 	})

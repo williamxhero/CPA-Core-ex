@@ -209,12 +209,12 @@ type resultPolicyHolder struct {
 
 // Manager orchestrates auth lifecycle, selection, execution, and persistence.
 type Manager struct {
-	routingTraces              routingTraceStore
-	schedulingInventory        atomic.Pointer[schedulingInventoryReader]
-	providerSchedulingUse      providerSchedulingUse
-	providerSchedulingWake     providerSchedulingWake
+	routingTraces             routingTraceStore
+	schedulingInventory       atomic.Pointer[schedulingInventoryReader]
+	providerSchedulingUse     providerSchedulingUse
+	providerSchedulingWake    providerSchedulingWake
 	lazyAntigravityCatalog    func(context.Context, string)
-	inFlightTracker            *inFlightTracker
+	inFlightTracker           *inFlightTracker
 	store                     Store
 	cooldownStore             CooldownStateStore
 	pendingCooldownStateStore CooldownStateStore
@@ -264,7 +264,9 @@ type Manager struct {
 	requestRetry        atomic.Int32
 	maxRetryCredentials atomic.Int32
 	maxRetryInterval    atomic.Int64
-	// minRetryInterval is the same-credential floor. It is not the round ceiling.
+	// minRetryInterval is the same-credential cooldown used when Retry-After is
+	// absent and cooling is enabled. It is not the round ceiling, and it does
+	// not raise a positive Retry-After.
 	minRetryInterval atomic.Int64
 	// streamFirstPayloadStall bounds waiting for the first real (non-PING)
 	// payload inside wrapStreamResult. Zero means the SPEC #192 default.
