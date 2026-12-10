@@ -279,11 +279,14 @@ routing:
     # so the cap does not guarantee a fixed number of actual retries per credential.
     max-retry-credentials: 0
 
-    # Minimum seconds before retrying the same credential after a transient
-    # failure. The wait is the larger of this value and a positive Retry-After
-    # (delay-seconds, or a future HTTP-date converted to remaining seconds).
-    # 0 adds no local wait; a positive Retry-After is still honored.
-    # Another credential or provider does not wait.
+    # Same-credential retry cooldown in seconds. The key stays min-retry-interval.
+    # After a transient failure on the same credential:
+    # - a positive Retry-After is the whole wait (delay-seconds, or a future
+    #   HTTP-date converted to remaining seconds);
+    # - with no Retry-After, effective disable-cooling waits 0;
+    # - with no Retry-After and cooling left on, wait this many seconds
+    #   (0 or less adds no local wait).
+    # Switching to a different provider does not use this wait.
     min-retry-interval: 0
 
     # Extra attempts on the same credential (API key / auth ID) after a
