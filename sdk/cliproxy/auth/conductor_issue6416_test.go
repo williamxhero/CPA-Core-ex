@@ -837,11 +837,14 @@ func TestManager_Issue6416_NonSecretUpdate_PreservesVersionAndAppliesCooldown(t 
 	close(allowExecToFail)
 	<-reqDone
 
-	// Because secret was not replaced, a plain 429 still cools the model.
-	// Quota-shaped bodies are terminal quota; this message is a transient rate limit.
+	// A non-secret update keeps the credential version. The plain 429 is a
+	// transient rate limit, not quota, and does not write a pool cooldown.
 	finalAuth, _ := m.GetByID(authID)
 	ms := finalAuth.ModelStates[model]
-	if ms == nil || !ms.Unavailable || ms.NextRetryAfter.IsZero() {
-		t.Fatalf("expected model cooldown when secrets were unchanged, got %+v", ms)
+	if ms == nil || ms.LastError == nil || ms.LastError.Code != transientRateLimitErrorCode {
+		t.Fatalf("expected the transient rate limit to be recorded, got %+v", ms)
+	}
+	if ms.Unavailable || !ms.NextRetryAfter.IsZero() || ms.Quota.Exceeded {
+		t.Fatalf("transient rate limit pool-cooled or marked quota: %+v", ms)
 	}
 }

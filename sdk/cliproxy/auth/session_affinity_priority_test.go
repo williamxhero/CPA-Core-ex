@@ -207,6 +207,10 @@ func TestManagerSessionAffinityRebindOnQuotaPreservesBindingAcrossTransientFailo
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
+			previousTransient := transientErrorCooldownSeconds.Load()
+			SetTransientErrorCooldownSeconds(60)
+			t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
+
 			ctx := context.Background()
 			provider := "affinity-rebind-quota-" + testCase.providerSuffix
 			model := "affinity-rebind-quota-model"
@@ -798,6 +802,10 @@ func TestManagerSessionAffinityRebindOnNeverRefusesFailoverAndPreservesBinding(t
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
+			previousTransient := transientErrorCooldownSeconds.Load()
+			SetTransientErrorCooldownSeconds(60)
+			t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
+
 			ctx := context.Background()
 			provider := "affinity-rebind-never-" + testCase.providerSuffix
 			model := "affinity-rebind-never-model"
@@ -920,6 +928,10 @@ func TestManagerSessionAffinityRebindOnNeverRefusesFailoverAndPreservesBinding(t
 }
 
 func TestManagerSessionAffinityRebindOnNeverLCPAndFallbackKeyPreserveBinding(t *testing.T) {
+	previousTransient := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(60)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
+
 	ctx := context.Background()
 	provider := "openai"
 	model := "gpt-5-never"
@@ -1195,8 +1207,8 @@ func TestManagerExecuteAndStreamRebindOnNeverEndToEnd(t *testing.T) {
 		t.Fatalf("calls after exhausted 502 retry rounds = (A=%d, B=%d), want (3, 0)", calls[authAID], calls[authBID])
 	}
 
-	// 8. When authA is in transient 502 cooldown exceeding maxWait, both initial and subsequent requests on session A return 503 session_auth_retry and never call authB.
-	SetTransientErrorCooldownSeconds(0)
+	// 8. When authA is in an explicit transient 502 cooldown exceeding maxWait, both initial and subsequent requests on session A return 503 session_auth_retry and never call authB.
+	SetTransientErrorCooldownSeconds(60)
 	manager.SetRetryConfig(2, 0, 0)
 	calls[authAID] = 0
 	calls[authBID] = 0

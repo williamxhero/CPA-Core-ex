@@ -39,12 +39,8 @@ func TestConfiguredTransientRetryIntervalAndSelectionCooldown(t *testing.T) {
 	})
 	t.Run("new request does not use removed transient cooldown", func(t *testing.T) {
 		m.MarkResult(ctx, Result{AuthID: id, Provider: provider, Model: model, Error: cause})
-		_, err := m.SelectAuth(ctx, provider, model, executor.Options{})
-		if err == nil {
-			t.Fatal("SelectAuth succeeded during cooldown")
-		}
-		if wait, ok := retry(err); ok {
-			t.Fatalf("selection failure waited %v after transient-error-cooldown-seconds was removed", wait)
+		if _, err := m.SelectAuth(ctx, provider, model, executor.Options{}); err != nil {
+			t.Fatalf("SelectAuth blocked after transient 502 with unset pool cooldown: %v", err)
 		}
 	})
 	t.Run("no eligible route stops", func(t *testing.T) {

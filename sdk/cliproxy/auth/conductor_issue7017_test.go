@@ -116,14 +116,13 @@ func TestIssue7017MarkResultTurnRateLimitCoolsModelWithoutQuota(t *testing.T) {
 	}
 }
 
-func TestIssue7017MarkResultTurnRateLimitNoHintUsesTransientCooldown(t *testing.T) {
+func TestIssue7017MarkResultTurnRateLimitNoHintDoesNotPoolCool(t *testing.T) {
 	withQuotaCooldownEnabled(t)
 
 	manager := NewManager(nil, nil, nil)
 	auth := &Auth{ID: "auth-turn-limit-nohint", Provider: "codex", Metadata: map[string]any{"type": "codex"}}
 	issue7017Register(t, manager, auth)
 
-	before := time.Now()
 	manager.MarkResult(context.Background(), Result{
 		AuthID:   auth.ID,
 		Provider: "codex",
@@ -145,8 +144,8 @@ func TestIssue7017MarkResultTurnRateLimitNoHintUsesTransientCooldown(t *testing.
 	if state.Quota.Exceeded || state.Quota.Reason == "quota" || state.Quota.BackoffLevel != 0 {
 		t.Fatalf("no-hint turn rate limit must not use quota backoff, got %+v", state.Quota)
 	}
-	if state.NextRetryAfter.Before(before.Add(30*time.Second)) || state.NextRetryAfter.After(before.Add(3*time.Minute)) {
-		t.Fatalf("NextRetryAfter = %v, want bounded transient cooldown near one minute", state.NextRetryAfter)
+	if state.Unavailable || !state.NextRetryAfter.IsZero() {
+		t.Fatalf("NextRetryAfter = %v unavailable=%v, want no default pool cooldown", state.NextRetryAfter, state.Unavailable)
 	}
 }
 

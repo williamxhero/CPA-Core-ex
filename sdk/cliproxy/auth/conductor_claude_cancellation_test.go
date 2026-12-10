@@ -280,7 +280,7 @@ func TestManagerClaudeStreamTailCancellationIsAvailabilityNeutral(t *testing.T) 
 	requireClaudeCancellationNeutral(t, manager, auth.ID, model)
 }
 
-func TestManagerClaudeUpstreamFailureStillCoolsCredential(t *testing.T) {
+func TestManagerClaudeUpstreamFailureDoesNotPoolCool(t *testing.T) {
 	executor := &claudeCancellationTestExecutor{
 		executeFn: func(context.Context, *Auth) (cliproxyexecutor.Response, error) {
 			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusInternalServerError, Message: "upstream failure"}
@@ -297,8 +297,14 @@ func TestManagerClaudeUpstreamFailureStillCoolsCredential(t *testing.T) {
 		t.Fatalf("GetByID(%q) did not return auth", auth.ID)
 	}
 	state := got.ModelStates[model]
-	if state == nil || !state.Unavailable || state.NextRetryAfter.IsZero() {
-		t.Fatalf("upstream failure did not cool model: %#v", state)
+	if state == nil {
+		t.Fatal("expected the upstream 500 to be recorded on the model")
+	}
+	if state.Unavailable || !state.NextRetryAfter.IsZero() {
+		t.Fatalf("upstream 500 pool-cooled the model: %#v", state)
+	}
+	if state.LastError == nil || state.LastError.HTTPStatus != http.StatusInternalServerError {
+		t.Fatalf("upstream 500 was not recorded: %#v", state.LastError)
 	}
 }
 

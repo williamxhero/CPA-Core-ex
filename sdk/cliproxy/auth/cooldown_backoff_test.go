@@ -158,7 +158,7 @@ func TestApplyAuthFailureStateQuotaBackoffOncePerWindow(t *testing.T) {
 func TestRecoverableUnknownFailuresHaveFiniteCooldown(t *testing.T) {
 	withQuotaCooldownEnabled(t)
 	previousTransient := transientErrorCooldownSeconds.Load()
-	SetTransientErrorCooldownSeconds(0)
+	SetTransientErrorCooldownSeconds(60)
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
 
 	testCases := []struct {
@@ -215,7 +215,7 @@ func TestRecoverableUnknownFailuresHaveFiniteCooldown(t *testing.T) {
 func TestSchedulerPromotesUnknownFailureAfterRetryDeadline(t *testing.T) {
 	withQuotaCooldownEnabled(t)
 	previousTransient := transientErrorCooldownSeconds.Load()
-	SetTransientErrorCooldownSeconds(0)
+	SetTransientErrorCooldownSeconds(60)
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
 
 	const (

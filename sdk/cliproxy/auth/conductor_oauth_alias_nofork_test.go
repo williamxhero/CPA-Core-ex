@@ -2006,6 +2006,10 @@ func TestManager_NoForkAlias_MarkResultTransientErrorsSyncSuspendRegistry(t *tes
 		t.Fatalf("expected count 1 for routeModel %q, got %d", routeModel, count)
 	}
 
+	previousTransient := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(60)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
+
 	// 1. MarkResult with 500 Internal Server Error
 	manager.MarkResult(context.Background(), Result{
 		AuthID:     auth.ID,

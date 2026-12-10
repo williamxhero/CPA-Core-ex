@@ -11,7 +11,12 @@ import (
 func TestManagerMarkResultUsesCredentialCoolingPrecedence(t *testing.T) {
 	previousGlobal := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
-	t.Cleanup(func() { quotaCooldownDisabled.Store(previousGlobal) })
+	previousTransient := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(60)
+	t.Cleanup(func() {
+		quotaCooldownDisabled.Store(previousGlobal)
+		transientErrorCooldownSeconds.Store(previousTransient)
+	})
 
 	disabled := true
 	enabled := false
