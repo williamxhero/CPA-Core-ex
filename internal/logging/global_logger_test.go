@@ -81,6 +81,53 @@ func TestLogFormatterPrintsMediaForwardingFields(t *testing.T) {
 	}
 }
 
+func TestLogFormatterPrintsStreamRecoveryDiagnostics(t *testing.T) {
+	entry := log.NewEntry(log.New())
+	entry.Time = time.Date(2026, 12, 10, 17, 23, 23, 0, time.Local)
+	entry.Level = log.InfoLevel
+	entry.Message = "stream recovery"
+	entry.Data["model"] = "gpt-6.2-sol"
+	entry.Data["event"] = "stream_recovery_stop"
+	entry.Data["stop_reason"] = "terminal_error"
+	entry.Data["attempt"] = 1
+	entry.Data["status"] = 502
+	entry.Data["recovery_mode"] = "buffered_same_provider"
+	entry.Data["midstream_recovery_mode"] = ""
+	entry.Data["buffer_mode"] = true
+	entry.Data["committed_output"] = false
+	entry.Data["delivered_output"] = false
+	entry.Data["pending_bytes"] = 238
+	entry.Data["replay_unsafe"] = true
+	entry.Data["budget_can_repeat"] = false
+	entry.Data["upstream_attempt_marked"] = true
+	entry.Data["scheduled_transient"] = true
+	entry.Data["midstream_allowed"] = false
+
+	formatted, errFormat := (&LogFormatter{}).Format(entry)
+	if errFormat != nil {
+		t.Fatalf("Format() error = %v", errFormat)
+	}
+
+	line := string(formatted)
+	for _, want := range []string{
+		"event=stream_recovery_stop",
+		"stop_reason=terminal_error",
+		"status=502",
+		"recovery_mode=buffered_same_provider",
+		"committed_output=false",
+		"delivered_output=false",
+		"replay_unsafe=true",
+		"budget_can_repeat=false",
+		"upstream_attempt_marked=true",
+		"scheduled_transient=true",
+		"midstream_allowed=false",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("formatted line %q missing %s", line, want)
+		}
+	}
+}
+
 func TestLogFormatterPrintsPluginFields(t *testing.T) {
 	entry := log.NewEntry(log.New())
 	entry.Time = time.Date(2026, 6, 25, 20, 10, 0, 0, time.Local)

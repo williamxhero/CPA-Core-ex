@@ -445,6 +445,14 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				"pending_bytes":           pendingBytes,
 				"stop_reason":             stopReason,
 			}
+			if event == "stream_recovery_stop" {
+				budget, _ := RequestBudgetSnapshotFromContext(ctx)
+				fields["replay_unsafe"] = budget.ReplayUnsafe
+				fields["budget_can_repeat"] = budgetCanRepeat(ctx)
+				fields["upstream_attempt_marked"] = hasUpstreamExecutionAttempt(err)
+				fields["scheduled_transient"] = scheduledUpstreamTransient(err)
+				fields["midstream_allowed"] = budgetAllowsMidstreamOriginalResend(ctx)
+			}
 			if trace := routingTraceFromContext(ctx); trace != nil {
 				delete(fields, "auth_id")
 				delete(fields, "provider")
@@ -459,6 +467,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				}
 				if err != nil {
 					fields["error"] = err.Error()
+					fields["status"] = statusCodeFromError(err)
 				}
 			}
 			entry.WithFields(fields).Info("stream recovery")

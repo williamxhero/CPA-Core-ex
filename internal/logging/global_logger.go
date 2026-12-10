@@ -89,6 +89,12 @@ var copilotPlanFieldOrder = []string{
 	"retry_reason", "http_status", "result_status", "fallback", "attempts", "elapsed_ms",
 }
 
+var streamRecoveryFieldOrder = []string{
+	"event", "stop_reason", "attempt", "status", "recovery_mode", "midstream_recovery_mode",
+	"buffer_mode", "committed_output", "delivered_output", "pending_bytes",
+	"replay_unsafe", "budget_can_repeat", "upstream_attempt_marked", "scheduled_transient", "midstream_allowed",
+}
+
 func formatLogFieldValue(key string, value any) string {
 	if _, quoted := quotedLogFields[key]; quoted {
 		if stringValue, ok := value.(string); ok {
@@ -132,6 +138,13 @@ func (m *LogFormatter) Format(entry *log.Entry) ([]byte, error) {
 		}
 		if pluginID, ok := entry.Data["plugin_id"]; ok && strings.TrimSpace(fmt.Sprint(pluginID)) != "" {
 			for _, k := range pluginPathFieldOrder {
+				if v, ok := entry.Data[k]; ok {
+					fields = append(fields, fmt.Sprintf("%s=%v", k, v))
+				}
+			}
+		}
+		if event, ok := entry.Data["event"].(string); ok && strings.HasPrefix(event, "stream_recovery") {
+			for _, k := range streamRecoveryFieldOrder {
 				if v, ok := entry.Data[k]; ok {
 					fields = append(fields, fmt.Sprintf("%s=%v", k, v))
 				}
