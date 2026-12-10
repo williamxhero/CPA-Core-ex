@@ -648,6 +648,8 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 			return node.Value == "10"
 		case "provider-transient-retries", "routing.retry.provider-transient-retries":
 			return node.Value == strconv.Itoa(DefaultProviderTransientRetries)
+		case "retry-after-switch-threshold", "routing.retry.retry-after-switch-threshold":
+			return node.Value == strconv.Itoa(DefaultRetryAfterSwitchThreshold)
 		case "claude.session-date-pin-days":
 			return node.Value == strconv.Itoa(DefaultClaudeSessionDatePinDays)
 		}

@@ -142,6 +142,11 @@ type Config struct {
 	// MaxProviderTransientRetries. A missing key uses
 	// DefaultProviderTransientRetries.
 	ProviderTransientRetries int `yaml:"provider-transient-retries" json:"provider-transient-retries"`
+	// RetryAfterSwitchThreshold is in seconds. A positive same-credential
+	// Retry-After above it skips the same-credential wait when another
+	// eligible credential remains. A non-positive value disables the switch.
+	// A missing key uses DefaultRetryAfterSwitchThreshold.
+	RetryAfterSwitchThreshold int `yaml:"retry-after-switch-threshold" json:"retry-after-switch-threshold"`
 
 	// QuotaExceeded defines the behavior when a quota is exceeded.
 	QuotaExceeded QuotaExceeded `yaml:"quota-exceeded" json:"quota-exceeded"`

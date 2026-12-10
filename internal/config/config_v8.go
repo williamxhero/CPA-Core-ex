@@ -85,6 +85,7 @@ func buildV8Paths() []configPath {
 		{"request-retry", "routing.retry.request-retry"}, {"max-retry-credentials", "routing.retry.max-retry-credentials"},
 		{"min-retry-interval", "routing.retry.min-retry-interval"},
 		{"provider-transient-retries", "routing.retry.provider-transient-retries"},
+		{"retry-after-switch-threshold", "routing.retry.retry-after-switch-threshold"},
 		{"disable-cooling", "routing.cooldown.disable-cooling"}, {"save-cooldown-status", "routing.cooldown.save-cooldown-status"},
 		{"proxy-url", "requests.proxy-url"}, {"tls-handshake-timeout-seconds", "requests.tls-handshake-timeout-seconds"}, {"passthrough-headers", "requests.passthrough-headers"},
 		{"nonstream-keepalive-interval", "requests.nonstream-keepalive-interval"}, {"streaming", "requests.streaming"}, {"payload", "requests.payload"},

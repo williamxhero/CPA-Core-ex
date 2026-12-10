@@ -3303,10 +3303,20 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 		return false
 	}
 	excludedAuthID = strings.TrimSpace(excludedAuthID)
-	opts = ensureRequestedModelMetadata(opts, model)
 	if m.HomeEnabled() {
-		return m.hasAlternativeHomeTargetForModel(ctx, model, opts, excludedAuthID)
+		return m.hasAlternativeHomeTargetForModel(ctx, model, ensureRequestedModelMetadata(opts, model), excludedAuthID)
 	}
+	return m.hasAlternativeTargetExcluding(ctx, providers, model, opts, map[string]struct{}{excludedAuthID: {}})
+}
+
+// hasAlternativeTargetExcluding reports whether an eligible credential outside
+// excluded can serve model across providers. Home mode is not consulted; the
+// caller's sweep owns that path.
+func (m *Manager) hasAlternativeTargetExcluding(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, excluded map[string]struct{}) bool {
+	if m == nil || m.HomeEnabled() {
+		return false
+	}
+	opts = ensureRequestedModelMetadata(opts, model)
 	normalized := m.normalizeProviders(providers)
 	providerSet := make(map[string]struct{}, len(normalized))
 	for _, provider := range normalized {
@@ -3334,7 +3344,10 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 			continue
 		}
 		candidateID := strings.TrimSpace(candidate.ID)
-		if candidateID == "" || candidateID == excludedAuthID {
+		if candidateID == "" {
+			continue
+		}
+		if _, skip := excluded[candidateID]; skip {
 			continue
 		}
 		if !eligibility.allows(candidate, model) {

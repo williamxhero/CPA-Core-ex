@@ -54,6 +54,11 @@ type providerRetryGate struct {
 	// the failure it is returning, so the outer sweep does not count it again.
 	streamReturnObserved bool
 	requestCtx           context.Context
+	// switchThreshold is retry-after-switch-threshold frozen at request start.
+	switchThreshold time.Duration
+	routeProviders  []string
+	routeModel      string
+	routeOpts       cliproxyexecutor.Options
 }
 
 type providerRetryGateKey struct{}
@@ -61,6 +66,7 @@ type providerRetryGateKey struct{}
 type frozenProviderRetries struct {
 	n                int
 	minRetryInterval time.Duration
+	switchThreshold  time.Duration
 }
 
 type frozenProviderRetriesKey struct{}
@@ -92,12 +98,13 @@ func (m *Manager) withFrozenProviderRetries(ctx context.Context) context.Context
 		return ctx
 	}
 	n := 0
-	var minWait time.Duration
+	var minWait, switchThreshold time.Duration
 	if m != nil {
 		n = m.ProviderTransientRetries()
 		minWait = m.minRetryIntervalSetting()
+		switchThreshold = m.RetryAfterSwitchThreshold()
 	}
-	return context.WithValue(ctx, frozenProviderRetriesKey{}, frozenProviderRetries{n: n, minRetryInterval: minWait})
+	return context.WithValue(ctx, frozenProviderRetriesKey{}, frozenProviderRetries{n: n, minRetryInterval: minWait, switchThreshold: switchThreshold})
 }
 
 func withProviderRetryGate(ctx context.Context, gate *providerRetryGate) context.Context {
@@ -135,6 +142,10 @@ func (g *providerRetryGate) suppressStay() {
 // calls on the credential. It is not retry_limit, which stops further sweeps.
 const providerSwitchRetriesExhausted = "provider_retries_exhausted"
 
+// providerSwitchRetryAfterOverThreshold means a Retry-After above
+// retry-after-switch-threshold moved the sweep to another credential.
+const providerSwitchRetryAfterOverThreshold = "retry_after_over_threshold"
+
 func (g *providerRetryGate) bindSweep(sweep int) {
 	if g == nil || g.sweep > 0 {
 		return
@@ -150,7 +161,19 @@ func (m *Manager) newProviderRetrySweep(ctx context.Context) *providerRetryGate 
 	frozen, _ := ctx.Value(frozenProviderRetriesKey{}).(frozenProviderRetries)
 	gate := newProviderRetryGate(frozen.n, frozen.minRetryInterval)
 	gate.requestCtx = ctx
+	gate.switchThreshold = frozen.switchThreshold
 	return gate
+}
+
+// bindRoute records what this sweep may select so a long Retry-After can be
+// checked against the remaining eligible credentials.
+func (g *providerRetryGate) bindRoute(providers []string, model string, opts cliproxyexecutor.Options) {
+	if g == nil {
+		return
+	}
+	g.routeProviders = providers
+	g.routeModel = model
+	g.routeOpts = opts
 }
 
 func (g *providerRetryGate) consumeStreamReturnObserved() bool {
@@ -375,6 +398,11 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 	}
 	authID := gate.lastFailedAuth()
 	auth, _ := m.GetByID(authID)
+	if m.retryAfterSwitchesCredential(ctx, gate, authID, tried, model) {
+		gate.switchReason = providerSwitchRetryAfterOverThreshold
+		gate.exhaust(authID)
+		return false, nil
+	}
 	if err := m.waitForSameCredentialRetry(ctx, gate.SameCredentialWait(m.cooldownDisabledForAuth(auth))); err != nil {
 		return false, err
 	}
@@ -386,6 +414,31 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 	}
 	gate.markRearmed(authID)
 	return true, nil
+}
+
+// retryAfterSwitchesCredential reports whether a positive Retry-After above
+// retry-after-switch-threshold should end the same-credential stay because
+// another eligible credential that this sweep has not tried can be sent now.
+// A sole remaining credential keeps waiting the Retry-After.
+func (m *Manager) retryAfterSwitchesCredential(ctx context.Context, gate *providerRetryGate, authID string, tried map[string]struct{}, model string) bool {
+	if gate == nil || gate.switchThreshold <= 0 || authID == "" {
+		return false
+	}
+	if hint := gate.retryAfter[authID]; hint <= gate.switchThreshold {
+		return false
+	}
+	if model == "" {
+		model = gate.routeModel
+	}
+	excluded := make(map[string]struct{}, len(tried)+len(gate.exhausted)+1)
+	for id := range tried {
+		excluded[id] = struct{}{}
+	}
+	for id := range gate.exhausted {
+		excluded[id] = struct{}{}
+	}
+	excluded[authID] = struct{}{}
+	return m.hasAlternativeTargetExcluding(ctx, gate.routeProviders, model, gate.routeOpts, excluded)
 }
 
 func (m *Manager) waitForSameCredentialRetry(ctx context.Context, wait time.Duration) error {

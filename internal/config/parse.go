@@ -45,7 +45,7 @@ type startupConfig struct {
 }
 
 func standbyConfig() *Config {
-	cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), RequestRetry: -1, ProviderTransientRetries: DefaultProviderTransientRetries}
+	cfg := &Config{CredentialInFlight: DefaultCredentialInFlightConfig(), RequestRetry: -1, ProviderTransientRetries: DefaultProviderTransientRetries, RetryAfterSwitchThreshold: DefaultRetryAfterSwitchThreshold}
 	cfg.NormalizePluginsConfig()
 	cfg.NormalizeClaudeConfig()
 	return cfg
@@ -74,6 +74,7 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	cfg.SaveCooldownStatus = false
 	cfg.RequestRetry = -1
 	cfg.ProviderTransientRetries = DefaultProviderTransientRetries
+	cfg.RetryAfterSwitchThreshold = DefaultRetryAfterSwitchThreshold
 	cfg.DisableImageGeneration = DisableImageGenerationOff
 	cfg.WebsocketAuth = true
 	cfg.Pprof.Enable = false

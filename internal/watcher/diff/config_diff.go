@@ -97,6 +97,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.ProviderTransientRetries != newCfg.ProviderTransientRetries {
 		changes = append(changes, fmt.Sprintf("provider-transient-retries: %d -> %d", oldCfg.ProviderTransientRetries, newCfg.ProviderTransientRetries))
 	}
+	if oldCfg.RetryAfterSwitchThreshold != newCfg.RetryAfterSwitchThreshold {
+		changes = append(changes, fmt.Sprintf("retry-after-switch-threshold: %d -> %d", oldCfg.RetryAfterSwitchThreshold, newCfg.RetryAfterSwitchThreshold))
+	}
 	if oldCfg.ProxyURL != newCfg.ProxyURL {
 		changes = append(changes, fmt.Sprintf("proxy-url: %s -> %s", formatProxyURL(oldCfg.ProxyURL), formatProxyURL(newCfg.ProxyURL)))
 	}

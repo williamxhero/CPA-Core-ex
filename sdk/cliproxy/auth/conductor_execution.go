@@ -1746,6 +1746,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	var routeReservation *routeReservation
 	gate := m.newProviderRetrySweep(ctx)
 	gate.bindSweep(retryRound + 1)
+	gate.bindRoute(providers, routeModel, opts)
 	recordProviderRetryGate(ctx, gate)
 	var retryModel string
 	defer func() { routeReservation.release() }()
@@ -2165,6 +2166,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	var routeReservation *routeReservation
 	gate := m.newProviderRetrySweep(ctx)
 	gate.bindSweep(retryRound + 1)
+	gate.bindRoute(providers, routeModel, opts)
 	recordProviderRetryGate(ctx, gate)
 	var retryModel string
 	defer func() { routeReservation.release() }()
@@ -2593,6 +2595,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		ctx = withProviderRetryGate(ctx, gate)
 	}
 	gate.bindSweep(retryRound + 1)
+	gate.bindRoute(providers, routeModel, opts)
 	recordProviderRetryGate(ctx, gate)
 	// Requests that cannot be replayed keep today's immediate provider switch.
 	// Model name and provider do not suppress the shared stay.

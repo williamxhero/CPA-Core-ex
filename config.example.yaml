@@ -297,6 +297,12 @@ routing:
     # times in a scan. Allowed: 0 through 20.
     provider-transient-retries: 6
 
+    # Seconds. When a transient failure carries a positive Retry-After above
+    # this value and another eligible credential can be sent now, skip the
+    # same-credential wait and switch immediately. A sole remaining credential
+    # still waits the Retry-After. 0 or less disables the switch. Default 30.
+    retry-after-switch-threshold: 30
+
   cooldown:
     # When true, disable auth/model cooldown scheduling globally (prevents blackout windows after failure states).
     # A credential/provider disable-cooling value, when present, overrides this global value.

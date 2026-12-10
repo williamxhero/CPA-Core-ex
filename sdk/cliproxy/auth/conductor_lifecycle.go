@@ -84,6 +84,19 @@ func (m *Manager) ProviderTransientRetries() int {
 	return cfg.ProviderTransientRetries
 }
 
+// RetryAfterSwitchThreshold returns retry-after-switch-threshold from the
+// latest applied config snapshot. Zero or less disables the switch.
+func (m *Manager) RetryAfterSwitchThreshold() time.Duration {
+	if m == nil {
+		return 0
+	}
+	cfg := m.runtimeConfigSnapshot()
+	if cfg == nil {
+		return 0
+	}
+	return time.Duration(cfg.RetryAfterSwitchThreshold) * time.Second
+}
+
 // SetUpstreamErrorRetryLimit is deprecated. upstream-error-retry-limit was
 // removed. This writes request-retry, the only outer sweep limit, and keeps
 // the other retry settings. -1 is unlimited additional sweeps.

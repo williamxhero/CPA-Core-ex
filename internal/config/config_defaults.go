@@ -14,4 +14,6 @@ const (
 	DefaultProviderTransientRetries = 6
 	// MaxProviderTransientRetries is the largest accepted provider-transient-retries value.
 	MaxProviderTransientRetries = 20
+	// DefaultRetryAfterSwitchThreshold is used when retry-after-switch-threshold is absent.
+	DefaultRetryAfterSwitchThreshold = 30
 )
