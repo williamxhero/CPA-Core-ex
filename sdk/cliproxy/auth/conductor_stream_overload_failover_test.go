@@ -228,10 +228,11 @@ func TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget(t *testing.T) {
 	if attempts == 0 {
 		t.Fatal("expected at least one attempt")
 	}
-	// A no-wait retry round may consume the remaining two credentials after the
-	// first four-credential sweep, but it must not exceed the available set.
-	if attempts < 4 || attempts > 6 {
-		t.Fatalf("attempts = %d, want between 4 and 6", attempts)
+	// Unset transient cooldown leaves every credential selectable, so the
+	// request keeps sending: four credentials on the first sweep plus five
+	// request-retry sweeps. It must stop at that budget instead of waiting.
+	if attempts != 24 {
+		t.Fatalf("attempts = %d, want 24 real sends across the request-retry budget", attempts)
 	}
 	t.Logf("total upstream attempts across retry sweeps: %d in %s", attempts, elapsed)
 }

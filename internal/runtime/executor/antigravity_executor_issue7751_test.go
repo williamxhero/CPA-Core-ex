@@ -156,7 +156,7 @@ func TestAntigravityPrepareRequestAuth_Discovery429PreservesRetryDelayAndUnwrap_
 
 func TestAntigravityPrepareRequestAuth_EmptyProjectIDFromDiscoveryCoolsAndRotates_Issue7751(t *testing.T) {
 	cliproxyauth.SetQuotaCooldownDisabled(false)
-	cliproxyauth.SetTransientErrorCooldownSeconds(0)
+	cliproxyauth.SetTransientErrorCooldownSeconds(60)
 	t.Cleanup(func() {
 		cliproxyauth.SetQuotaCooldownDisabled(false)
 		cliproxyauth.SetTransientErrorCooldownSeconds(0)

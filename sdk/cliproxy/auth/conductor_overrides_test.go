@@ -1007,7 +1007,7 @@ func TestManager_MarkResult_RespectsAuthDisableCoolingOverride(t *testing.T) {
 	}
 }
 
-func TestManager_MarkResult_TransientErrorCooldownDefault(t *testing.T) {
+func TestManager_MarkResult_TransientErrorCooldownUnsetDoesNotPoolCool(t *testing.T) {
 	prevQuota := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
 	prevTransient := transientErrorCooldownSeconds.Load()
@@ -1022,6 +1022,7 @@ func TestManager_MarkResult_TransientErrorCooldownDefault(t *testing.T) {
 	auth := &Auth{
 		ID:       "auth-transient-default",
 		Provider: "claude",
+		Status:   StatusActive,
 	}
 	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
 		t.Fatalf("register auth: %v", errRegister)
@@ -1033,23 +1034,25 @@ func TestManager_MarkResult_TransientErrorCooldownDefault(t *testing.T) {
 		Provider: auth.Provider,
 		Model:    model,
 		Success:  false,
-		Error:    &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"},
+		Error:    &Error{HTTPStatus: http.StatusInternalServerError, Message: "upstream internal failure"},
 	})
 
 	updated, ok := m.GetByID(auth.ID)
 	if !ok || updated == nil {
 		t.Fatalf("expected auth to be present")
 	}
+	if updated.Unavailable || !updated.NextRetryAfter.IsZero() {
+		t.Fatalf("expected auth to stay selectable, unavailable=%v next=%v", updated.Unavailable, updated.NextRetryAfter)
+	}
 	state := updated.ModelStates[model]
 	if state == nil {
 		t.Fatalf("expected model state to be present")
 	}
-	if state.NextRetryAfter.IsZero() {
-		t.Fatal("expected transient error cooldown to keep the legacy default")
+	if state.Unavailable || !state.NextRetryAfter.IsZero() {
+		t.Fatalf("expected unset transient cooldown to leave the model selectable, unavailable=%v next=%v", state.Unavailable, state.NextRetryAfter)
 	}
-	diff := time.Until(state.NextRetryAfter)
-	if diff < 55*time.Second || diff > 65*time.Second {
-		t.Fatalf("expected transient error cooldown to be ~60 seconds, got %v", diff)
+	if state.Quota.Exceeded {
+		t.Fatal("expected transient 500 not to mark quota exhausted")
 	}
 }
 
@@ -1891,15 +1894,17 @@ func TestManager_AnthropicCreditBalanceTooLowRotatesCredentialAndRebindsSession(
 
 func TestManager_DeepSeekCredentialFailuresRotateCredential(t *testing.T) {
 	tests := []struct {
-		name      string
-		status    int
-		message   string
-		wantQuota bool
+		name         string
+		status       int
+		message      string
+		wantQuota    bool
+		wantCooldown bool
 	}{
 		{
-			name:    "authentication failure",
-			status:  http.StatusUnauthorized,
-			message: `{"error":{"code":"invalid_request_error","message":"Authentication Fails, Your api key: ****heck is invalid","param":null,"type":"authentication_error"}}`,
+			name:         "authentication failure",
+			status:       http.StatusUnauthorized,
+			message:      `{"error":{"code":"invalid_request_error","message":"Authentication Fails, Your api key: ****heck is invalid","param":null,"type":"authentication_error"}}`,
+			wantCooldown: true,
 		},
 		{
 			name:      "rate limit with generic request error code",
@@ -1966,22 +1971,28 @@ func TestManager_DeepSeekCredentialFailuresRotateCredential(t *testing.T) {
 				t.Fatal("expected failed auth to remain registered")
 			}
 			state := updatedFailed.ModelStates[model]
-			if state == nil || !state.Unavailable || state.NextRetryAfter.IsZero() {
-				t.Fatalf("failed auth model state = %#v, want active cooldown", state)
+			if state == nil {
+				t.Fatal("expected the failing model state to be recorded")
+			}
+			gotCooldown := state.Unavailable || !state.NextRetryAfter.IsZero()
+			if gotCooldown != tc.wantCooldown {
+				t.Fatalf("failed auth model cooldown = %t, want %t; state=%#v", gotCooldown, tc.wantCooldown, state)
 			}
 			if tc.wantQuota && (!state.Quota.Exceeded || state.Quota.Reason != "quota") {
 				t.Fatalf("failed auth quota state = %#v, want exceeded quota", state.Quota)
+			}
+			if !tc.wantQuota && state.Quota.Exceeded {
+				t.Fatalf("failed auth quota state = %#v, want quota left intact", state.Quota)
 			}
 		})
 	}
 }
 
-// TestManager_UnknownUpstreamErrorRotatesAndPenalizesModelOnly pins the upstream
+// TestManager_UnknownUpstreamErrorRotatesWithoutPoolCooldown pins the upstream
 // 500 "status":"UNKNOWN" contract. It is an upstream internal failure, not a
 // request fault, so the request must fall through to the next credential. The
-// cooldown that follows must land on the (credential, model) pair only: sibling
-// models on the same credential stay selectable.
-func TestManager_UnknownUpstreamErrorRotatesAndPenalizesModelOnly(t *testing.T) {
+// failure must not write a pool cooldown, and sibling models stay selectable.
+func TestManager_UnknownUpstreamErrorRotatesWithoutPoolCooldown(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	m.SetRetryConfig(3, 30*time.Second, 0)
 
@@ -2034,18 +2045,18 @@ func TestManager_UnknownUpstreamErrorRotatesAndPenalizesModelOnly(t *testing.T) 
 	}
 	state := updatedBad.ModelStates[model]
 	if state == nil {
-		t.Fatal("expected the failing (credential, model) pair to be penalized")
+		t.Fatal("expected the failing (credential, model) pair to record the upstream error")
 	}
-	if state.NextRetryAfter.IsZero() {
-		t.Fatal("expected a cooldown on the failing (credential, model) pair")
+	if state.Unavailable || !state.NextRetryAfter.IsZero() || state.Quota.Exceeded {
+		t.Fatalf("upstream 500 pool-cooled or exhausted the model: %#v", state)
 	}
 
 	now := time.Now()
-	if blocked, _, _ := isAuthBlockedForModel(updatedBad, model, now); !blocked {
-		t.Fatal("expected the failing model to be blocked on that credential")
+	if blocked, reason, _ := isAuthBlockedForModel(updatedBad, model, now); blocked {
+		t.Fatalf("failing model was blocked after a transient 500 (reason=%v)", reason)
 	}
 	if blocked, reason, _ := isAuthBlockedForModel(updatedBad, siblingModel, now); blocked {
-		t.Fatalf("sibling model was blocked on the same credential (reason=%v); the penalty must stay scoped to (credential, model)", reason)
+		t.Fatalf("sibling model was blocked on the same credential (reason=%v)", reason)
 	}
 }
 

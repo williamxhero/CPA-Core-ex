@@ -244,6 +244,10 @@ func TestFileCooldownStateStore_ConcurrentSave(t *testing.T) {
 }
 
 func TestManager_MarkResult_PersistsCooldownOnlyWhenStateChanges(t *testing.T) {
+	previousTransient := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(60)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
+
 	store := &recordingCooldownStateStore{}
 	manager := NewManager(nil, nil, nil)
 	manager.SetCooldownStateStore(store)

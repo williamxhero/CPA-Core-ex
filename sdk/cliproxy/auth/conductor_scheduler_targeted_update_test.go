@@ -12,6 +12,10 @@ import (
 )
 
 func TestManager_MarkResult_TargetedModelShardUpdate(t *testing.T) {
+	previousTransient := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(60)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
+
 	manager := NewManager(nil, &RoundRobinSelector{}, nil)
 	reg := registry.GetGlobalRegistry()
 	authID := "auth-targeted-test"
@@ -306,6 +310,10 @@ func TestScheduler_MarkResult_OutOfOrderCrossModelUpdates(t *testing.T) {
 }
 
 func TestScheduler_MarkResult_EmptyModelShardUpdated(t *testing.T) {
+	previousTransient := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(60)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(previousTransient) })
+
 	manager := NewManager(nil, &RoundRobinSelector{}, nil)
 	reg := registry.GetGlobalRegistry()
 	authID := "auth-empty-shard-test"
