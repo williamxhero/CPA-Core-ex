@@ -28,6 +28,9 @@ type MidstreamForwardedAccumulator struct {
 	incompleteTool  bool
 	toolOutstanding int
 	chatToolOpen    map[int]bool
+	chatReasoning   bool
+	chatOtherOutput bool
+	chatLength      bool
 }
 
 func (a *MidstreamForwardedAccumulator) Observe(payload []byte) {
@@ -69,6 +72,13 @@ func (a *MidstreamForwardedAccumulator) observeJSON(data []byte) {
 
 	if choices := root.Get("choices"); choices.IsArray() {
 		a.observeChatChoices(choices)
+		if a.chatLength {
+			// Some providers report hidden reasoning only in the final usage.
+			reasoning := root.Get("usage.completion_tokens_details.reasoning_tokens").Int()
+			if reasoning > 0 && reasoning == root.Get("usage.completion_tokens").Int() {
+				a.chatReasoning = true
+			}
+		}
 		return
 	}
 
@@ -110,14 +120,35 @@ func (a *MidstreamForwardedAccumulator) observeJSON(data []byte) {
 }
 
 func (a *MidstreamForwardedAccumulator) observeChatChoices(choices ojson.Result) {
-	for _, item := range choices.Array() {
+	items := choices.Array()
+	if len(items) > 1 {
+		a.chatOtherOutput = true
+	}
+	for _, item := range items {
 		if !item.IsObject() {
 			continue
 		}
 		if delta := item.Get("delta"); delta.IsObject() {
-			if content, ok := ojsonString(delta.Get("content")); ok && content != "" {
-				a.plainText.WriteString(content)
-			}
+			// Only a role and reasoning may precede a reasoning-only retry.
+			// Be conservative about unknown deltas (images, audio, tools, etc.).
+			delta.ForEach(func(key, value ojson.Result) bool {
+				if value.Type == ojson.Null || (value.Type == ojson.String && value.Str == "") {
+					return true
+				}
+				switch key.Str {
+				case "role":
+				case "reasoning_content", "reasoning":
+					a.chatReasoning = true
+				case "content":
+					a.chatOtherOutput = true
+					if text, ok := ojsonString(value); ok {
+						a.plainText.WriteString(text)
+					}
+				default:
+					a.chatOtherOutput = true
+				}
+				return true
+			})
 			if toolCalls := delta.Get("tool_calls"); toolCalls.IsArray() {
 				if a.chatToolOpen == nil {
 					a.chatToolOpen = make(map[int]bool)
@@ -137,6 +168,8 @@ func (a *MidstreamForwardedAccumulator) observeChatChoices(choices ojson.Result)
 		}
 		if fr, ok := ojsonString(item.Get("finish_reason")); ok {
 			switch strings.ToLower(strings.TrimSpace(fr)) {
+			case "length":
+				a.chatLength = len(items) == 1
 			case "tool_calls", "function_call":
 				for idx := range a.chatToolOpen {
 					delete(a.chatToolOpen, idx)

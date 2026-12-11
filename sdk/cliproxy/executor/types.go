@@ -292,6 +292,9 @@ type Response struct {
 	Headers http.Header
 }
 
+// RetryHeartbeat is a complete SSE comment, never a JSON data payload.
+const RetryHeartbeat = ": cpa-retry\n\n"
+
 // StreamChunk represents a single streaming payload unit emitted by provider executors.
 type StreamChunk struct {
 	// Payload is the raw provider chunk payload.

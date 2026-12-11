@@ -25,6 +25,7 @@ import (
 	responsesconverter "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/openai/responses"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 // OpenAIAPIHandler contains the handlers for OpenAI API endpoints.
@@ -610,7 +611,7 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 				h.LoggingAPIResponseError(c, termErr)
 			}
 			initialHasFinishReason := termErr != nil || chunkHasFinishReason(chunk)
-			_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", string(chunk))
+			writeChatStreamChunk(c, chunk)
 			flusher.Flush()
 			if termErr != nil {
 				cliCancel(termErr.Error)
@@ -878,6 +879,15 @@ func chunkHasFinishReason(chunk []byte) bool {
 	return false
 }
 
+// Only the exact, internally generated retry comment bypasses data framing.
+func writeChatStreamChunk(c *gin.Context, chunk []byte) {
+	if string(chunk) == executor.RetryHeartbeat {
+		_, _ = c.Writer.Write(chunk)
+		return
+	}
+	_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", chunk)
+}
+
 func (h *OpenAIAPIHandler) handleStreamResult(c *gin.Context, flusher http.Flusher, cancel func(error), data <-chan []byte, errs <-chan *interfaces.ErrorMessage, initialHasFinishReason bool) {
 	sawFinishReason := initialHasFinishReason
 	loggedTerminalErr := false
@@ -894,7 +904,7 @@ func (h *OpenAIAPIHandler) handleStreamResult(c *gin.Context, flusher http.Flush
 			} else if !sawFinishReason && chunkHasFinishReason(chunk) {
 				sawFinishReason = true
 			}
-			_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", string(chunk))
+			writeChatStreamChunk(c, chunk)
 		},
 		ChunkError: func() *interfaces.ErrorMessage {
 			if terminalChunkErr != nil && !loggedTerminalErr {

@@ -279,6 +279,20 @@ func (m *Manager) BindPluginInferenceBudget(ctx context.Context, pluginID string
 	return bindBusinessInferenceBudget(ctx, nil, "plugin:"+pluginID, req, opts)
 }
 
+func (b *requestBudget) persistentLimitReachedLocked() bool {
+	return b.persistentRetry && b.persistentLimit >= 0 && b.Attempts > b.persistentLimit
+}
+
+func persistentLimitReached(ctx context.Context) bool {
+	b := requestBudgetFromContext(ctx)
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.persistentLimitReachedLocked()
+}
+
 func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity string, req executor.Request, opts executor.Options) context.Context {
 	b := requestBudgetFromContext(ctx)
 	unsafe := replayUnsafeRequest(req, opts)
@@ -292,7 +306,7 @@ func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity 
 			return context.DeadlineExceeded
 		}
 		if b.enforced {
-			if b.persistentRetry && b.persistentLimit >= 0 && b.Attempts > b.persistentLimit {
+			if b.persistentLimitReachedLocked() {
 				return errBudgetCredentialLimit
 			}
 			if auth == nil {
@@ -307,7 +321,9 @@ func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity 
 			if b.ReplayUnsafe && b.Attempts > 0 {
 				return errBudgetReplayUnsafe
 			}
-			if b.OutputCommitted && !budgetAllowsMidstreamOriginalResend(sendCtx) {
+			// b.mu is already held. Reading a budget snapshot here would re-lock it.
+			state := streamReplayStateFromContext(sendCtx)
+			if b.OutputCommitted && !b.midstreamOriginalResendPending && !state.midstreamOriginalResendRepeatAllowed() {
 				return errBudgetReplayUnsafe
 			}
 			if pending := scheduledAlternateRoundFromContext(sendCtx); pending != nil {

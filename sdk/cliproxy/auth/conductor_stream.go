@@ -607,8 +607,21 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if applyRewrite {
 				payload = rewriteForceMappedStreamChunk(rewriter, payload)
 			}
-			if len(payload) > 0 {
-				midstreamAcc.Observe(payload)
+			if midstreamAcc.chatLength && !sawCompleted {
+				// Suppress trailing usage from a failed reasoning-only attempt.
+				return true
+			}
+			midstreamAcc.Observe(payload)
+			if incompleteChunk && midstreamAcc.chatLength && !sawCompleted {
+				// A length finish is a valid client terminal unless this attempt
+				// produced only reasoning and the request is safe to resend.
+				if midstreamAcc.chatReasoning && !midstreamAcc.chatOtherOutput && replay != nil &&
+					!persistentLimitReached(ctx) &&
+					midstreamRecoveryAllowed(ctx, cliproxyexecutor.Request{}, opts, MidstreamRecoveryNone) {
+					return true
+				}
+				// Keep sawIncomplete for verification and quota probe accounting.
+				sawCompleted = true
 			}
 			if textContinueStripper != nil && len(payload) > 0 {
 				payload = textContinueStripper.StripPayload(payload)
@@ -713,7 +726,10 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				if cancelUpstream != nil {
 					cancelUpstream()
 				}
-				discardStreamChunks(source)
+				discardStreamChunksForReservation(reservation, source)
+				// A live retry must not wait on the failed attempt's own slot.
+				// release waits for the producer to exit and is idempotent.
+				reservation.release()
 				if recoveryClass == MidstreamRecoveryTextContinue && !deliveredAny && len(pending) > 0 {
 					if !flushPending() {
 						failed = true
@@ -776,7 +792,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						stageExhausted = m.streamReplayStageExhausted(exhaustionProviders, stageModel, replayState.excludedAuthIDs())
 					}
 					excludedAuthIDs = replayState.excludedAuthIDs()
-					holdUntilComplete = activeReplay != nil && m.requestRetryLimit() < 0 && replayState.holdUntilComplete()
+					holdUntilComplete = !RequestBudgetEnforced(ctx) && activeReplay != nil && m.requestRetryLimit() < 0 && replayState.holdUntilComplete()
 				}
 				retryCtx := withStreamReplayExcludedAuthIDs(ctx, excludedAuthIDs)
 				if replayState != nil {
@@ -786,8 +802,8 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					// CPA#198: while live SSE is already open, emit a comment
 					// keepalive before each blocking replay so clients do not
 					// idle-timeout while CPA still has budget to send.
-					if !holdUntilComplete {
-						_ = send(cliproxyexecutor.StreamChunk{Payload: []byte(": cpa-retry\n\n")})
+					if !holdUntilComplete && !send(cliproxyexecutor.StreamChunk{Payload: []byte(cliproxyexecutor.RetryHeartbeat)}) {
+						return nil, false
 					}
 					recordMidstreamRecoveryForReplay(retryCtx)
 					logRecovery("stream_recovery_retry", "replay", err)
@@ -806,7 +822,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						if replayState != nil && replayState.midstreamRecoveryClass() == MidstreamRecoveryTextContinue {
 							textContinueStripper = newMidstreamTextContinueStripper(replayState.midstreamRecoverySnapshot())
 						}
-						holdUntilComplete = activeReplay != nil && m.requestRetryLimit() < 0 && replayState != nil && replayState.holdUntilComplete()
+						holdUntilComplete = !RequestBudgetEnforced(ctx) && activeReplay != nil && m.requestRetryLimit() < 0 && replayState != nil && replayState.holdUntilComplete()
 						resetBootstrapTimer()
 						return retryResult.Chunks, true
 					}
@@ -820,7 +836,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 						}
 						err = retryErr
 					}
-					if replayState == nil {
+					// The enforced scheduler owns waiting, rotation and every retry
+					// round. Re-entering it after a final decision can spin on heartbeats.
+					if RequestBudgetEnforced(ctx) || replayState == nil {
 						break
 					}
 					limit := m.requestRetryLimit()
@@ -923,7 +941,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				// SPEC #192: under enforce, a clean close without response.completed
 				// is incomplete even when no incomplete flag was observed (near-empty).
 				if (holdUntilComplete || RequestBudgetEnforced(ctx) || sawIncomplete) && !sawCompleted && !failed {
-					retry, okRetry := processError(&Error{Code: "incomplete_stream", Message: "upstream stream closed before response.completed", Retryable: true}, source)
+					retry, okRetry := processError(incompleteStreamError(midstreamAcc.chatLength), source)
 					if okRetry {
 						return retry, true, false
 					}
@@ -1093,7 +1111,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				}
 				if !ok {
 					if (holdUntilComplete || RequestBudgetEnforced(ctx) || sawIncomplete) && !sawCompleted && !failed {
-						retry, okRetry := processError(&Error{Code: "incomplete_stream", Message: "upstream stream closed before response.completed", Retryable: true}, current)
+						retry, okRetry := processError(incompleteStreamError(midstreamAcc.chatLength), current)
 						if okRetry {
 							current = retry
 							applyRewrite = false
@@ -1165,6 +1183,16 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}
+}
+
+func incompleteStreamError(reasoningOnlyLength bool) *Error {
+	err := &Error{Code: "incomplete_stream", Message: "upstream stream closed before response.completed", Retryable: true}
+	if reasoningOnlyLength {
+		// Treat a discarded reasoning-only finish as a transient gateway
+		// failure at the same-credential gate, including with cooling enabled.
+		err.HTTPStatus = http.StatusBadGateway
+	}
+	return err
 }
 
 func shouldDeferUnbufferedBootstrapFlush(replay streamReplayCoordinator, m *Manager) bool {
