@@ -137,6 +137,10 @@ func (c *Catalog) RecheckCodexQuota(index string, start time.Time, obs resource.
 			}
 		}
 	}
+	// A selected Pro account can report just one weekly window with the other
+	// slots explicitly absent. Accept that verified inventory for recovery
+	// only. The clearance check still requires the original window and duration.
+	singleWeeklyComplete := obs.Complete || (obs.PlanType == "pro" && obs.WindowInventoryComplete)
 	var recovered []resource.QuotaGateEvidence
 	for _, g := range c.state.Gates.Gates {
 		if !IsCoreQuotaGateOwner(g.Owner) || (g.Model != resource.CodexSparkModel && g.Model != "") ||
@@ -147,7 +151,7 @@ func (c *Catalog) RecheckCodexQuota(index string, start time.Time, obs resource.
 		// certified rotation. Historical operation receipts remain unchanged.
 		facts, intake := QuotaGateDetails(g.Owner, g.EvidenceID)
 		if facts == nil || start.UnixNano() <= intake || obs.ObservedAtMS <= facts.ObservedAtMS ||
-			!canClearCodexQuotaWindow(g.Model, *facts, obs.Windows, time.Now(), obs.Complete) {
+			!canClearCodexQuotaWindow(g.Model, *facts, obs.Windows, now, singleWeeklyComplete) {
 			continue
 		}
 		w := resource.QuotaGateEvidence{Window: facts.Window, WindowSeconds: facts.WindowSeconds, ObservedAtMS: obs.ObservedAtMS}

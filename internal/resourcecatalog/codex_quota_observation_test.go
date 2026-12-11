@@ -71,3 +71,53 @@ func TestQuotaReadPausesCurrentCredentialWithoutPolicyAndRecovers(t *testing.T) 
 		t.Fatalf("fresh recovery failed: %v", err)
 	}
 }
+
+func TestCodexProWeeklyQuotaRecoveryRequiresAuthoritativeInventory(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name, plan, window, status string
+		inventoryComplete          bool
+		duration                   int64
+		recover                    bool
+	}{
+		{"verified_pro_weekly", "pro", "primary", "allowed", true, 604800, true},
+		{"inventory_unverified", "pro", "primary", "allowed", false, 604800, false},
+		{"unverified_plan", "plus", "primary", "allowed", true, 604800, false},
+		{"wrong_window", "pro", "secondary", "allowed", true, 604800, false},
+		{"wrong_duration", "pro", "primary", "allowed", true, 18000, false},
+		{"still_limited", "pro", "primary", "rate-limited", true, 604800, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, _, snapshot := publicationFixture(t)
+			var b resource.Binding
+			for _, r := range snapshot.Resources {
+				if r.Kind == "credential" && r.ParentID == "" {
+					b = resource.Binding{Scope: snapshot.Version, Targets: []resource.Target{r.Target}}
+					break
+				}
+			}
+			version := strings.Repeat("a", 64)
+			handled, err := c.ObserveCodexQuotaRejection(b, "synthetic", version, now, resource.CodexQuotaRejection{
+				Window: "primary", WindowSeconds: 604800,
+				ObservedAtMS: now.Add(-48 * time.Hour).UnixMilli(),
+				ResetAtMS:    now.Add(-time.Hour).UnixMilli(),
+			})
+			if err != nil || !handled || c.AdmitInference(&b, "gpt-6.2-sol") == nil {
+				t.Fatalf("setup did not publish the quota pause: handled=%v err=%v", handled, err)
+			}
+			obs := resource.QuotaObservation{
+				Binding: b, SourceVersion: version, ProtocolVersion: 1, Protocol: "codex-oauth-wham",
+				AccountProvenance: "selected_oauth_account", TimestampProvenance: "upstream_http_date", QueryStatus: "success",
+				ObservedAtMS: now.UnixMilli(), PlanType: tc.plan, WindowInventoryComplete: tc.inventoryComplete,
+				Windows: []resource.QuotaWindow{{
+					Name: tc.window, LimitWindowSeconds: tc.duration, SourceStatus: tc.status,
+					ResetAt: now.Add(144 * time.Hour).Format(time.RFC3339), CodexUsage: resource.CodexWindowUsageBelowLimit,
+				}},
+			}
+			cleared, err := c.RecheckCodexQuota("synthetic", time.Now(), obs)
+			if err != nil || (len(cleared) == 1) != tc.recover || (c.AdmitInference(&b, "gpt-6.2-sol") == nil) != tc.recover {
+				t.Fatalf("recovery: cleared=%v err=%v, want admission %v", cleared, err, tc.recover)
+			}
+		})
+	}
+}
