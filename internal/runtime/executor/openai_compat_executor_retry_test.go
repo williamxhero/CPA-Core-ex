@@ -93,6 +93,21 @@ func TestOpenAICompatRetryAfter(t *testing.T) {
 			headers: http.Header{"Retry-After": {"-5"}},
 		},
 		{
+			name:    "retry-after in exponent form is discarded",
+			status:  http.StatusServiceUnavailable,
+			headers: http.Header{"Retry-After": {"1e2"}},
+		},
+		{
+			name:    "retry-after outside duration range is discarded",
+			status:  http.StatusServiceUnavailable,
+			headers: http.Header{"Retry-After": {"9223372037"}},
+		},
+		{
+			name:    "duplicate retry-after fields are discarded",
+			status:  http.StatusServiceUnavailable,
+			headers: http.Header{"Retry-After": {"5", "20"}},
+		},
+		{
 			name:   "transient status does not invent the TPM fallback",
 			status: http.StatusServiceUnavailable,
 			body:   `{"error":{"code":"ModelAccountTpmRateLimitExceeded","message":"TPM limit exceeded"}}`,

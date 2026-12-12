@@ -177,18 +177,31 @@ func codexTerminalFailureErr(eventData []byte) (statusErr, []byte, bool) {
 }
 
 func codexTerminalFailureErrWithCooling(eventData []byte, modelLevelCooling bool) (statusErr, []byte, bool) {
-	if streamErr, body, ok := codexTerminalStreamErrWithCooling(eventData, modelLevelCooling); ok {
-		return streamErr, body, true
-	}
+	return codexTerminalFailureErrFromTransport(eventData, nil, modelLevelCooling, true)
+}
+
+// Pass transport metadata explicitly. SSE events may contain a diagnostic
+// headers object, but the retry header belongs to the HTTP response.
+func codexTerminalFailureErrWithHeaders(eventData []byte, headers http.Header, modelLevelCooling bool) (statusErr, []byte, bool) {
+	return codexTerminalFailureErrFromTransport(eventData, headers, modelLevelCooling, false)
+}
+
+func codexTerminalFailureErrFromTransport(eventData []byte, headers http.Header, modelLevelCooling, websocket bool) (statusErr, []byte, bool) {
 	body, ok := codexTerminalFailureBody(eventData)
 	if !ok {
 		return statusErr{}, nil, false
 	}
-	headers := parseCodexWebsocketErrorHeaders(eventData)
-	return newCodexStatusErrWithHeadersAndCooling(codexTerminalFailureStatus(body), headers, body, modelLevelCooling), body, true
+	if websocket {
+		headers = parseCodexWebsocketErrorHeaders(eventData)
+	}
+	status := codexTerminalFailureStatus(body)
+	if codexTerminalStreamErrShouldHandle(body) {
+		status = http.StatusBadRequest
+	}
+	return newCodexStatusErrWithHeadersAndCooling(status, headers, body, modelLevelCooling), body, true
 }
 
-func codexPilotFailureFacts(ctx context.Context, err statusErr, headers, eventHeaders http.Header, body, wire []byte, httpStatus int) statusErr {
+func codexPilotFailureFacts(ctx context.Context, err statusErr, headers http.Header, body, wire []byte, httpStatus int) statusErr {
 	if !cliproxyauth.PersistentRetryPilot(ctx) {
 		return err
 	}
@@ -235,7 +248,7 @@ func codexPilotFailureFacts(ctx context.Context, err statusErr, headers, eventHe
 	default:
 		err.pilotCodexFailure = cliproxyauth.PilotCodexRecoverable
 		err.transientRateLimit = err.code == http.StatusTooManyRequests
-		err.retryAfter = codexPilotRetryAfter(ctx, headers, eventHeaders)
+		err.retryAfter = parseRetryAfterHeader(headers, cliproxyauth.RequestBudgetNow(ctx))
 	}
 	return err
 }
@@ -252,15 +265,6 @@ func codexPilotResponseStatus(body []byte) int {
 		}
 	}
 	return 0
-}
-
-func codexPilotRetryAfter(ctx context.Context, headers, eventHeaders http.Header) *time.Duration {
-	now := cliproxyauth.RequestBudgetNow(ctx)
-	wait := max(helps.ParseStrictRetryAfter(headers, now).Sub(now), helps.ParseStrictRetryAfter(eventHeaders, now).Sub(now))
-	if wait <= 0 {
-		return nil
-	}
-	return &wait
 }
 
 // laterRetryAfter keeps the later delay, so a header hint can extend but never

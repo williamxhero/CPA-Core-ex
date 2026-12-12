@@ -550,6 +550,26 @@ func TestExecuteStreamOverload502CarriesEarliestPoolRecovery(t *testing.T) {
 	}
 }
 
+func TestMidStreamOverloadIgnoresBodyRetryAfter(t *testing.T) {
+	now := time.Now()
+	a := &Auth{ID: "body-hint-a", Provider: "codex", Status: StatusActive}
+	b := &Auth{ID: "body-hint-b", Provider: "codex", Status: StatusActive}
+	m := newIssue7521Manager(t, &FillFirstSelector{}, &customStreamMockExecutor{identifier: "codex"}, a, b)
+	peerCooldown := 40 * time.Second
+	m.MarkResult(t.Context(), Result{
+		AuthID: b.ID, Provider: "codex", Model: issue7521PoolModel, RetryAfter: &peerCooldown,
+		Error: &Error{HTTPStatus: http.StatusBadGateway, Message: "temporarily unavailable"},
+	})
+	body := &Error{
+		HTTPStatus: http.StatusBadGateway,
+		Message:    `{"error":{"code":"server_is_overloaded","headers":{"retry-after":"4"}}}`,
+	}
+	got := m.annotateMidStreamOverloadRetryAfterAt(t.Context(), []string{"codex"}, issue7521PoolModel, cliproxyexecutor.Options{}, a.ID, body, now)
+	if HasTrustedRetryDeadline(got) || SafeResponseHeaders(got).Get("Retry-After") != "" {
+		t.Fatalf("body-only value became trusted: %v", SafeResponseHeaders(got))
+	}
+}
+
 func TestExecuteStreamMidStreamOverload502ReconcilesPoolRetryAfter(t *testing.T) {
 	longHint := 361 * time.Second
 	shortCooldown := 25 * time.Second

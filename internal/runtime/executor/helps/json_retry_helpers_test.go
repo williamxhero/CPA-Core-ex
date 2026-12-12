@@ -1,7 +1,6 @@
 package helps
 
 import (
-	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -204,11 +203,11 @@ func TestParseGoogleRetryAfter_PrecedenceAndHeaders(t *testing.T) {
 			want:    nil,
 		},
 		{
-			name:    "huge Retry-After seconds clamps to MaxInt64",
+			name:    "unrepresentable Retry-After seconds is ignored",
 			status:  http.StatusTooManyRequests,
 			headers: http.Header{"Retry-After": []string{"18446744074"}},
 			body:    `{"error":{"code":429}}`,
-			want:    wantDuration(time.Duration(math.MaxInt64)),
+			want:    nil,
 		},
 	}
 
@@ -277,10 +276,10 @@ func TestParseRetryDelayWithHeaders_FallbackAndPrecedence(t *testing.T) {
 			want:    45 * time.Second,
 		},
 		{
-			name:    "huge Retry-After seconds clamps to MaxInt64",
+			name:    "unrepresentable Retry-After seconds is ignored",
 			headers: http.Header{"Retry-After": []string{"18446744074"}},
 			body:    `{"error":{"code":429}}`,
-			want:    time.Duration(math.MaxInt64),
+			wantErr: true,
 		},
 		{
 			name:    "zero Retry-After preserved for Antigravity when body has no delay",

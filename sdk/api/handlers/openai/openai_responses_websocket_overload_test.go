@@ -46,6 +46,13 @@ func (e issue8663StatusError) StatusCode() int {
 	return e.status
 }
 
+type issue8663TransportError struct {
+	issue8663StatusError
+	headers http.Header
+}
+
+func (e issue8663TransportError) Headers() http.Header { return e.headers.Clone() }
+
 func extractRetryAfterHeader(payload []byte) string {
 	if v := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "headers.Retry-After").String()); v != "" {
 		return v
@@ -172,8 +179,8 @@ func TestResponsesWebsocketOverloadDisconnectChannelExposesPayloadAndCloseFrame(
 	if got := ojson.GetBytesNoCopy(payload, "error.code").String(); got != "server_is_overloaded" {
 		t.Fatalf("payload error.code = %q, want server_is_overloaded; payload=%s", got, payload)
 	}
-	if got := extractRetryAfterHeader(payload); got != "347" {
-		t.Fatalf("payload Retry-After header = %q, want 347; payload=%s", got, payload)
+	if got := extractRetryAfterHeader(payload); got != "" {
+		t.Fatalf("body-only Retry-After leaked into the error frame: %q; payload=%s", got, payload)
 	}
 
 	_, extra, errCloseFrame := conn.ReadMessage()
@@ -326,9 +333,15 @@ func TestResponsesWebsocketUpstream502OverloadExposesErrorRetryAfterAndCloseFram
 				t.Fatalf("errFrame error.type = %q, want service_unavailable_error; frame=%s", got, errFrame)
 			}
 			retryAfterStr := extractRetryAfterHeader(errFrame)
-			retryAfterSec, errConv := strconv.Atoi(retryAfterStr)
-			if errConv != nil || retryAfterSec < 340 || retryAfterSec > 347 {
-				t.Fatalf("errFrame Retry-After = %q, want ~347; frame=%s", retryAfterStr, errFrame)
+			if tc.mode == "http_502_body_only" {
+				if retryAfterStr != "" {
+					t.Fatalf("body-only Retry-After leaked into the error frame: %q; frame=%s", retryAfterStr, errFrame)
+				}
+			} else {
+				retryAfterSec, errConv := strconv.Atoi(retryAfterStr)
+				if errConv != nil || retryAfterSec < 340 || retryAfterSec > 347 {
+					t.Fatalf("errFrame Retry-After = %q, want ~347; frame=%s", retryAfterStr, errFrame)
+				}
 			}
 
 			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -645,26 +658,30 @@ func TestResponsesWebsocketPinnedSingleCredentialContinuationOverload(t *testing
 	}
 }
 
-func TestBuildResponsesWebsocketErrorPayloadBodyHeadersOnlyPromoteRetryAfter(t *testing.T) {
-	bodyWithSensitiveHeaders := `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"},"headers":{"retry-after":"347","retry-after-ms":"347000","set-cookie":"session=secret","x-internal-host":"node-7"}}`
-	payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
-		StatusCode: http.StatusBadGateway,
-		Error:      issue8663StatusError{status: http.StatusBadGateway, msg: bodyWithSensitiveHeaders},
-	})
-	if errBuild != nil {
-		t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
-	}
-	if got := extractRetryAfterHeader(payload); got != "347" {
-		t.Fatalf("Retry-After = %q, want 347; payload=%s", got, payload)
-	}
-	if got := ojson.GetBytesNoCopy(payload, "headers.retry-after-ms").String(); got != "347000" {
-		t.Fatalf("retry-after-ms = %q, want 347000; payload=%s", got, payload)
-	}
-	if ojson.GetBytesNoCopy(payload, "headers.set-cookie").Exists() || ojson.GetBytesNoCopy(payload, "headers.Set-Cookie").Exists() {
-		t.Fatalf("Set-Cookie header leaked from error body into websocket headers: %s", payload)
-	}
-	if ojson.GetBytesNoCopy(payload, "headers.x-internal-host").Exists() || ojson.GetBytesNoCopy(payload, "headers.X-Internal-Host").Exists() {
-		t.Fatalf("x-internal-host header leaked from error body into websocket headers: %s", payload)
+func TestBuildResponsesWebsocketErrorPayloadUsesTransportRetryAfter(t *testing.T) {
+	body := `{"error":{"message":"Overloaded.","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"Retry-After":"365","retry-after-ms":"365000"}},"headers":{"retry-after":"347","retry-after-ms":"347000","set-cookie":"session=secret"}}`
+	for _, tc := range []struct{ value, want string }{{"", ""}, {"42", "42"}, {"1e2", ""}} {
+		t.Run("transport_hint="+tc.value, func(t *testing.T) {
+			msg := &interfaces.ErrorMessage{
+				StatusCode: http.StatusBadGateway,
+				Error:      issue8663StatusError{status: http.StatusBadGateway, msg: body},
+			}
+			if tc.value != "" {
+				msg.Addon = http.Header{"Retry-After": {tc.value}}
+			}
+			payload, err := buildResponsesWebsocketErrorPayload(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := extractRetryAfterHeader(payload); got != tc.want {
+				t.Fatalf("Retry-After = %q, want %q; payload=%s", got, tc.want, payload)
+			}
+			for _, path := range []string{"headers.retry-after-ms", "headers.set-cookie", "error.headers.Retry-After", "error.headers.retry-after-ms"} {
+				if ojson.GetBytesNoCopy(payload, path).Exists() {
+					t.Fatalf("body field %s leaked to websocket metadata: %s", path, payload)
+				}
+			}
+		})
 	}
 }
 
@@ -840,8 +857,8 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
 		t.Fatalf("errFrame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
 	}
-	if got := extractRetryAfterHeader(errFrame); got != "347" {
-		t.Fatalf("errFrame Retry-After = %q, want 347; frame=%s", got, errFrame)
+	if got := extractRetryAfterHeader(errFrame); got != "" {
+		t.Fatalf("body-only Retry-After leaked into the error frame: %q; frame=%s", got, errFrame)
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -995,8 +1012,8 @@ func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
 				if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
 					t.Fatalf("error frame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
 				}
-				if got := extractRetryAfterHeader(errFrame); got != "347" {
-					t.Fatalf("error frame Retry-After = %q, want 347; frame=%s", got, errFrame)
+				if got := extractRetryAfterHeader(errFrame); got != "" {
+					t.Fatalf("body-only Retry-After leaked into the error frame: %q; frame=%s", got, errFrame)
 				}
 			}
 
@@ -1858,9 +1875,9 @@ func TestResponsesWebsocketDisconnectReconcilesRetryAfterUsingResolvedModelRoute
 	}
 
 	// Trigger disconnectCh directly while stream stays open so disconnectCh owns closure.
-	exec.TriggerDisconnect(sessionID, issue8663StatusError{
-		status: http.StatusBadGateway,
-		msg:    issue8663OverloadBody,
+	exec.TriggerDisconnect(sessionID, issue8663TransportError{
+		issue8663StatusError: issue8663StatusError{status: http.StatusBadGateway, msg: issue8663OverloadBody},
+		headers:              http.Header{"Retry-After": {"347"}},
 	})
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))

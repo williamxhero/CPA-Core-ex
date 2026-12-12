@@ -122,7 +122,7 @@ func (r *routeReservation) notePersistentFailure(ctx context.Context, err error)
 	base, tier := state.cadence.Delay(state.step)
 	state.tier = tier
 	wait, source := pilotJitter(base, state.cadence.JitterPercent), "local_backoff"
-	if hint := trustedRetryAfterHint(err); hint != nil && *hint > 0 {
+	if hint := retryAfterFromErrorAt(err, now); hint != nil && *hint > 0 {
 		wait, source = *hint, "retry_after"
 	}
 	r.pacingDelay, r.pacingSource = wait, source

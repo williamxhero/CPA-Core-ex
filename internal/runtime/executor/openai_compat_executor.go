@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -19,6 +18,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -1411,7 +1411,7 @@ type statusErr struct {
 	tosPoolPaused                bool
 	tosAppealURL                 string
 	tosAppealURLText             string
-	streamDeliveredOutput         bool
+	streamDeliveredOutput        bool
 	persistentQuotaGate          bool
 	unconfirmedCodexQuota        bool
 	pilotCodexFailure            cliproxyauth.PilotCodexFailure
@@ -1436,7 +1436,7 @@ func (e statusErr) IsUnauthorizedRefreshAttempted() bool { return e.unauthorized
 func (e statusErr) IsAlternateTokenUnauthorized() bool   { return e.alternateTokenUnauthorized }
 func (e statusErr) IsUnclassifiedUnauthorized() bool     { return e.unclassifiedUnauthorized }
 func (e statusErr) IsTerminalUnauthorized() bool         { return e.terminalUnauthorized }
-func (e statusErr) PilotUpstreamCode() string             { return e.pilotUpstreamCode }
+func (e statusErr) PilotUpstreamCode() string            { return e.pilotUpstreamCode }
 
 func (e statusErr) PilotCodexFailure() cliproxyauth.PilotCodexFailure {
 	return e.pilotCodexFailure
@@ -1547,39 +1547,23 @@ func newOpenAICompatStatusError(status int, headers http.Header, body []byte) st
 // date) stays distinguishable from an absent hint; missing or malformed
 // values yield nil and let body-derived hints apply.
 func parseRetryAfterHeader(headers http.Header, now time.Time) *time.Duration {
-	if headers == nil {
+	deadline := clienterror.RetryAfterDeadline(headers, now)
+	if deadline.IsZero() {
 		return nil
 	}
-	raw := strings.TrimSpace(headers.Get("Retry-After"))
-	if raw == "" {
-		return nil
-	}
-	if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && seconds >= 0 {
-		if seconds > int64(math.MaxInt64)/int64(time.Second) {
-			// Out of representable range: clamp to the largest duration so
-			// far-future deadlines only ever over-report recovery.
-			delay := time.Duration(math.MaxInt64)
-			return &delay
-		}
-		delay := time.Duration(seconds) * time.Second
-		return &delay
-	}
-	if deadline, errParse := http.ParseTime(raw); errParse == nil {
-		delay := deadline.Sub(now)
-		if delay < 0 {
-			delay = 0
-		}
-		return &delay
-	}
-	return nil
+	delay := max(0, deadline.Sub(now))
+	return &delay
 }
 
 func openAICompatRetryAfter(status int, headers http.Header, body []byte, now time.Time) *time.Duration {
-	if status != http.StatusTooManyRequests {
+	if !helps.RetryAfterHeaderApplies(status) {
 		return nil
 	}
 	if retryAfter := parseRetryAfterHeader(headers, now); retryAfter != nil {
 		return retryAfter
+	}
+	if status != http.StatusTooManyRequests {
+		return nil
 	}
 
 	code := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.code").String()))

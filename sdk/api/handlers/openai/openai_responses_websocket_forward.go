@@ -937,14 +937,14 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		return nil, errSet
 	}
 
+	isRetryAfterHeader := func(name string) bool {
+		return strings.EqualFold(name, "Retry-After") || strings.EqualFold(name, "Retry-After-Ms")
+	}
 	if errMsg != nil {
 		headersDoc := ojson.NewDoc([]byte(`{}`))
 		hasHeaders := false
 		seenHeaders := make(map[string]struct{})
 		trustedDeadline := coreauth.HasTrustedRetryDeadline(errMsg.Error)
-		isRetryAfterHeader := func(canonical string) bool {
-			return canonical == "Retry-After" || canonical == "Retry-After-Ms"
-		}
 		addHeader := func(key, value string, skipTrustedRetryAfter bool) error {
 			key = strings.TrimSpace(key)
 			value = strings.TrimSpace(value)
@@ -974,44 +974,13 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 				return nil, errSet
 			}
 		}
+		addonRetryAfter := clienterror.RetryAfterDeadline(errMsg.Addon, time.Now())
 		for key, values := range errMsg.Addon {
-			if len(values) == 0 {
+			if len(values) == 0 || (strings.EqualFold(key, "Retry-After") && addonRetryAfter.IsZero()) {
 				continue
 			}
 			if errSet := addHeader(key, values[0], true); errSet != nil {
 				return nil, errSet
-			}
-		}
-		if len(body) > 0 && json.Valid(body) {
-			var errHeader error
-			for _, path := range []string{"headers", "error.headers", "response.error.headers"} {
-				headersNode := ojson.GetBytesNoCopy(body, path)
-				if !headersNode.Exists() || !headersNode.IsObject() {
-					continue
-				}
-				headersNode.ForEach(func(key, value ojson.Result) bool {
-					name := strings.TrimSpace(key.String())
-					if !isRetryAfterHeader(http.CanonicalHeaderKey(name)) {
-						return true
-					}
-					var val string
-					switch value.Type {
-					case ojson.String:
-						val = value.String()
-					case ojson.Number, ojson.True, ojson.False:
-						val = value.Raw
-					default:
-						return true
-					}
-					if errSet := addHeader(name, val, true); errSet != nil {
-						errHeader = errSet
-						return false
-					}
-					return true
-				})
-				if errHeader != nil {
-					return nil, errHeader
-				}
 			}
 		}
 		if hasHeaders {
@@ -1026,6 +995,18 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		if errObjBytes, ok := extractResponsesWebsocketErrorObject(body); ok {
 			if errSet := payloadDoc.SetRawBytes("error", errObjBytes); errSet != nil {
 				return nil, errSet
+			}
+			// Only adapter or scheduler metadata supplies retry headers. Keep
+			// similarly named diagnostic fields out of the client error frame.
+			var errHeader error
+			ojson.GetBytesNoCopy(errObjBytes, "headers").ForEach(func(key, _ ojson.Result) bool {
+				if isRetryAfterHeader(key.String()) {
+					errHeader = payloadDoc.Delete("error.headers." + key.String())
+				}
+				return errHeader == nil
+			})
+			if errHeader != nil {
+				return nil, errHeader
 			}
 			if errNorm := normalizeResponsesWebsocketErrorCodeDoc(payloadDoc, errObjBytes); errNorm != nil {
 				return nil, errNorm

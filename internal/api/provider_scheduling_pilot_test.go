@@ -301,6 +301,55 @@ func TestProviderSchedulingPersistentPilotIgnoresPostConnectBootstrapTimer(t *te
 	}
 }
 
+func TestProviderSchedulingPersistentPilotCodexOverloadRetryTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		code     string
+		httpHint string
+		wantWait time.Duration
+	}{
+		{name: "502 event hint uses local interval", status: 502, code: "server_is_overloaded", wantWait: 3 * time.Second},
+		{name: "503 event hint uses local interval", status: 503, code: "server_is_overloaded", wantWait: 3 * time.Second},
+		{name: "503 HTTP hint wins", status: 503, code: "server_is_overloaded", httpHint: "42", wantWait: 42 * time.Second},
+		{name: "other 502 HTTP hint wins", status: 502, code: "upstream_unavailable", httpHint: "42", wantWait: 42 * time.Second},
+		{name: "429 HTTP hint wins", status: 429, code: "rate_limit_exceeded", httpHint: "42", wantWait: 42 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newProviderBudgetClock(time.Now(), true)
+			var attempts atomic.Int32
+			f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, func(w http.ResponseWriter, _ *http.Request) {
+				if attempts.Add(1) == 1 {
+					if tc.httpHint != "" {
+						w.Header().Set("Retry-After", tc.httpHint)
+					}
+					persistentPilotStart(w, "resp-overloaded")
+					fmt.Fprintf(w, `data: {"type":"error","status":%d,"error":{"code":%q,"message":"Overloaded","headers":{"retry-after":"366","retry-after-ms":"366000"}}}`+"\n\n", tc.status, tc.code)
+					return
+				}
+				persistentPilotStart(w, "resp-recovered")
+				persistentPilotSucceed(w, "overload recovered")
+			})
+			useUniformProviderRetry(t, f, 1, 3, 0, -1)
+			w := callPersistentPilot(t.Context(), f, "/v1/chat/completions", persistentPilotChat)
+			trace := readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID"))
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "overload recovered") ||
+				attempts.Load() != 2 || ojson.Get(trace, "send_count").Int() != 2 {
+				t.Fatalf("status=%d attempts=%d body=%s trace=%s", w.Code, attempts.Load(), w.Body, trace)
+			}
+			var waited time.Duration
+			for len(clock.waits) > 0 {
+				waited += <-clock.waits
+			}
+			// The 429's shared credential cooldown can include wall-clock time
+			// elapsed between the fake clock initialization and the first send.
+			if waited < tc.wantWait || waited > tc.wantWait+time.Second {
+				t.Fatalf("waited=%v, want near %v", waited, tc.wantWait)
+			}
+		})
+	}
+}
+
 func TestProviderSchedulingPersistentPilotDeadlineBeforeRecovery(t *testing.T) {
 	clock := newProviderBudgetClock(time.Now(), false)
 	var attempts atomic.Int32

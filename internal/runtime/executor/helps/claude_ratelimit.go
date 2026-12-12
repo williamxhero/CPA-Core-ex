@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -146,12 +147,8 @@ func ParseClaudeRateLimitResetForError(headers http.Header, body []byte, now tim
 	if headers == nil || !claudeBodyIsExplicitPerMinuteRateLimit(body) || claudeHeadersHaveQuotaStatus(headers) {
 		return ParseClaudeRateLimitReset(headers, now)
 	}
-	rawRetryAfter, ok := singleHeaderValueCaseInsensitive(headers, "Retry-After")
-	if !ok {
-		return ParseClaudeRateLimitReset(headers, now)
-	}
-	retryAt, okRetry := parseRetryAfterHeader(rawRetryAfter, now)
-	if !okRetry || !retryAt.After(now) || retryAt.Sub(now) > maxClaudeRateLimitWindow {
+	retryAt := clienterror.RetryAfterDeadline(headers, now)
+	if !retryAt.After(now) || retryAt.Sub(now) > maxClaudeRateLimitWindow {
 		return ParseClaudeRateLimitReset(headers, now)
 	}
 	// Only the unclassified unified reset can stretch the cooldown here: every
@@ -205,25 +202,6 @@ func claudeHeadersHaveQuotaStatus(headers http.Header) bool {
 	return false
 }
 
-// singleHeaderValueCaseInsensitive returns the sole value of target. A repeated value
-// or a differently cased alias key is ambiguous even when the values agree, because a
-// canonical lookup could then consume a different value than the one validated.
-func singleHeaderValueCaseInsensitive(headers http.Header, target string) (string, bool) {
-	value := ""
-	found := false
-	for key, values := range headers {
-		if !strings.EqualFold(key, target) {
-			continue
-		}
-		if found || len(values) != 1 {
-			return "", false
-		}
-		found = true
-		value = values[0]
-	}
-	return value, found
-}
-
 // ParseClaudeRateLimitReset inspects Anthropic response headers for shared and Fable-specific
 // unified rate-limit and standard Retry-After reset information, returning the conservative cooldown
 // duration including a bounded non-negative random grace period.
@@ -261,13 +239,9 @@ func parseClaudeRateLimitResetWithFuzz(headers http.Header, now time.Time, minFu
 
 	// 1. Retry-After header (skipped for an overage/Fable-only rejection, which does not describe the credential)
 	if !overageOnlyRejection {
-		if rawRetryAfter := getHeaderCaseInsensitive(headers, "Retry-After"); rawRetryAfter != "" {
-			if !containsString(rejectedWindows, "retry-after") {
-				rejectedWindows = append(rejectedWindows, "retry-after")
-			}
-			if t, ok := parseRetryAfterHeader(rawRetryAfter, now); ok && t.After(now) {
-				candidateDeadlines = append(candidateDeadlines, t)
-			}
+		if deadline := clienterror.RetryAfterDeadline(headers, now); deadline.After(now) {
+			rejectedWindows = append(rejectedWindows, "retry-after")
+			candidateDeadlines = append(candidateDeadlines, deadline)
 		}
 	}
 
@@ -443,24 +417,6 @@ func parseUnixOrTimestamp(raw string) (time.Time, bool) {
 		return t, true
 	}
 	if t, err := http.ParseTime(raw); err == nil {
-		return t, true
-	}
-	return time.Time{}, false
-}
-
-func parseRetryAfterHeader(raw string, now time.Time) (time.Time, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return time.Time{}, false
-	}
-	if sec, err := strconv.ParseFloat(raw, 64); err == nil && sec > 0 {
-		d := time.Duration(sec * float64(time.Second))
-		return now.Add(d), true
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		return t, true
-	}
-	if t, err := time.Parse(time.RFC3339, raw); err == nil {
 		return t, true
 	}
 	return time.Time{}, false

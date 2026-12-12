@@ -4,12 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
-	"github.com/MoeForge/moego/ojson"
 )
 
 // ErrorCodeRequestScoped identifies failures tied to the current request rather
@@ -580,129 +578,8 @@ func (e *poolRetryAfterError) Headers() http.Header {
 	return nil
 }
 
-func parseRetryAfterHeaderValue(key, raw string, now time.Time) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	canonical := http.CanonicalHeaderKey(strings.TrimSpace(key))
-	if canonical == "Retry-After-Ms" {
-		if ms, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && ms > 0 {
-			return time.Duration(ms) * time.Millisecond
-		}
-		if msFloat, errParse := strconv.ParseFloat(raw, 64); errParse == nil && msFloat > 0 {
-			return time.Duration(msFloat * float64(time.Millisecond))
-		}
-		return 0
-	}
-	if canonical != "Retry-After" {
-		return 0
-	}
-	if secs, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if secsFloat, errParse := strconv.ParseFloat(raw, 64); errParse == nil && secsFloat > 0 {
-		return time.Duration(secsFloat * float64(time.Second))
-	}
-	if when, errParse := http.ParseTime(raw); errParse == nil && when.After(now) {
-		return when.Sub(now)
-	}
-	return 0
-}
-
-func extractEmbeddedRetryAfterDuration(body string, now time.Time) (time.Duration, bool) {
-	body = strings.TrimSpace(body)
-	if body == "" || !ojson.Valid(body) {
-		return 0, false
-	}
-	var found bool
-	var parsed time.Duration
-	for _, path := range []string{"headers", "error.headers", "response.error.headers"} {
-		headersNode := ojson.Get(body, path)
-		if !headersNode.Exists() || !headersNode.IsObject() {
-			continue
-		}
-		headersNode.ForEach(func(key, value ojson.Result) bool {
-			canonical := http.CanonicalHeaderKey(strings.TrimSpace(key.String()))
-			if canonical != "Retry-After" && canonical != "Retry-After-Ms" {
-				return true
-			}
-			var val string
-			switch value.Type {
-			case ojson.String:
-				val = strings.TrimSpace(value.String())
-			case ojson.Number:
-				val = strings.TrimSpace(value.Raw)
-			default:
-				return true
-			}
-			if val == "" {
-				return true
-			}
-			found = true
-			if d := parseRetryAfterHeaderValue(canonical, val, now); d > 0 && (parsed == 0 || d < parsed) {
-				parsed = d
-			}
-			return true
-		})
-	}
-	return parsed, found
-}
-
-func errorHasRetryAfterSignal(err error) bool {
-	if err == nil {
-		return false
-	}
-	if HasTrustedRetryDeadline(err) {
-		return true
-	}
-	if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
-		return true
-	}
-	var headerCarrier interface{ Headers() http.Header }
-	if errors.As(err, &headerCarrier) && headerCarrier != nil {
-		if hdr := headerCarrier.Headers(); hdr != nil {
-			if strings.TrimSpace(hdr.Get("Retry-After")) != "" || strings.TrimSpace(hdr.Get("Retry-After-Ms")) != "" {
-				return true
-			}
-		}
-	}
-	body := strings.TrimSpace(err.Error())
-	var responseBody interface{ ResponseBody() []byte }
-	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
-		body = strings.TrimSpace(string(responseBody.ResponseBody()))
-	}
-	_, found := extractEmbeddedRetryAfterDuration(body, time.Now())
-	return found
-}
-
-func errorRetryAfterHintDuration(err error, now time.Time) time.Duration {
-	if err == nil {
-		return 0
-	}
-	if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
-		return *retryAfter
-	}
-	var headerCarrier interface{ Headers() http.Header }
-	if errors.As(err, &headerCarrier) && headerCarrier != nil {
-		if hdr := headerCarrier.Headers(); hdr != nil {
-			if d := parseRetryAfterHeaderValue("Retry-After", hdr.Get("Retry-After"), now); d > 0 {
-				return d
-			}
-			if d := parseRetryAfterHeaderValue("Retry-After-Ms", hdr.Get("Retry-After-Ms"), now); d > 0 {
-				return d
-			}
-		}
-	}
-	body := strings.TrimSpace(err.Error())
-	var responseBody interface{ ResponseBody() []byte }
-	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
-		body = strings.TrimSpace(string(responseBody.ResponseBody()))
-	}
-	if d, _ := extractEmbeddedRetryAfterDuration(body, now); d > 0 {
-		return d
-	}
-	return 0
+func errorHasRetryAfterSignal(err error, hint *time.Duration) bool {
+	return HasTrustedRetryDeadline(err) || (hint != nil && *hint > 0)
 }
 
 // trustedRetryAfterError annotates a terminal upstream rejection whose
@@ -716,25 +593,6 @@ type trustedRetryAfterError struct {
 	// recorded, so a terminal error revisited after waiting reports only
 	// the remaining time and never re-advertises the full duration.
 	deadline time.Time
-}
-
-func trustedRetryAfterHint(err error) *time.Duration {
-	if trusted := trustedRetryAfterFromError(err); trusted != nil {
-		return trusted
-	}
-	type retryAfterProvider interface {
-		RetryAfter() *time.Duration
-	}
-	var rap retryAfterProvider
-	if !errors.As(err, &rap) || rap == nil {
-		return nil
-	}
-	retryAfter := rap.RetryAfter()
-	if retryAfter == nil {
-		return nil
-	}
-	value := *retryAfter
-	return &value
 }
 
 func withTrustedRetryAfter(err error, retryAfter *time.Duration) error {
@@ -783,7 +641,7 @@ func annotateTrustedRetryAfterByHint(err error) error {
 	if err == nil {
 		return err
 	}
-	return withTrustedRetryAfter(err, trustedRetryAfterHint(err))
+	return withTrustedRetryAfter(err, retryAfterFromError(err))
 }
 
 func (e *trustedRetryAfterError) Error() string {

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -484,6 +485,13 @@ func executionErrorMessage(err error) *interfaces.ErrorMessage {
 	if errors.As(err, &he) && he != nil {
 		if hdr := he.Headers(); hdr != nil {
 			addon = hdr.Clone()
+			if clienterror.RetryAfterDeadline(addon, time.Now()).IsZero() {
+				for name := range addon {
+					if strings.EqualFold(name, "Retry-After") {
+						delete(addon, name)
+					}
+				}
+			}
 		}
 	}
 	var terminated *coreexecutor.RequestTerminatedError

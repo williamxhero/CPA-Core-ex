@@ -360,23 +360,37 @@ func TestIssue7600CodexWebsocketsExecuteStreamPreservesOverloadRetryAfter(t *tes
 	}
 }
 
-func TestIssue7600CodexSSEBootstrapConflictingHeadersPreservesTopLevelRetryAfter(t *testing.T) {
-	conflicting := `{"type":"error","headers":{"retry-after":"326"},"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"1"}},"sequence_number":3}`
-	server := codexSSEServer(codexCreatedEvent, codexInProgressEvent, conflicting)
-	defer server.Close()
-
-	req, opts := codexTestRequest()
-	result, err := NewCodexExecutor(codexBufferingConfig(true)).ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
-	if err == nil {
-		t.Fatal("expected ExecuteStream to fail the attempt during SSE bootstrap buffering")
+func TestIssue7600CodexSSEBootstrapUsesOnlyHTTPRetryAfter(t *testing.T) {
+	for _, retry := range []string{"", "42"} {
+		t.Run("http_hint="+retry, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if retry != "" {
+					w.Header().Set("Retry-After", retry)
+				}
+				for _, event := range []string{codexCreatedEvent, codexInProgressEvent, issue7600CapturedOverload326} {
+					_, _ = w.Write([]byte("data: " + event + "\n\n"))
+				}
+			}))
+			defer server.Close()
+			req, opts := codexTestRequest()
+			result, err := NewCodexExecutor(codexBufferingConfig(true)).ExecuteStream(t.Context(), codexTestAuth(server.URL), req, opts)
+			if err == nil || result != nil {
+				t.Fatalf("expected a bootstrap failure, got result=%v error=%v", result, err)
+			}
+			if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
+				t.Fatalf("StatusCode() = %d, want 503", got)
+			}
+			if retry != "" {
+				assertIssue7600RetryAfter(t, err, 42*time.Second)
+			} else {
+				var timed interface{ RetryAfter() *time.Duration }
+				if errors.As(err, &timed) && timed.RetryAfter() != nil {
+					t.Fatalf("body-only hint yielded a retry delay: %v", *timed.RetryAfter())
+				}
+			}
+		})
 	}
-	if result != nil {
-		t.Fatal("expected nil result so buffered frames do not leak")
-	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("StatusCode() = %d, want 503", got)
-	}
-	assertIssue7600RetryAfter(t, err, 326*time.Second)
 }
 
 func TestIssue7600ManagerAppliesNestedOverloadCooldownInsteadOf60sFallback(t *testing.T) {

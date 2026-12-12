@@ -11,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
@@ -116,17 +117,7 @@ func ParseAntigravityRecovery(headers http.Header, body []byte, now time.Time) (
 
 // ParseStrictRetryAfter accepts a single unsigned delta or HTTP date.
 func ParseStrictRetryAfter(headers http.Header, now time.Time) time.Time {
-	values := headers.Values("Retry-After")
-	if len(values) != 1 {
-		return time.Time{}
-	}
-	raw := strings.TrimSpace(values[0])
-	if decimalRetryDigits(raw) {
-		n, err := strconv.ParseUint(raw, 10, 64)
-		if err == nil && n <= uint64(math.MaxInt64/int64(time.Second)) {
-			return now.Add(time.Duration(n) * time.Second)
-		}
-	} else if date, err := http.ParseTime(raw); err == nil && !date.Before(now) {
+	if date := clienterror.RetryAfterDeadline(headers, now); !date.Before(now) {
 		return date
 	}
 	return time.Time{}
@@ -584,26 +575,13 @@ func parseRetryAfterHeaderDuration(headers http.Header, now time.Time, allowZero
 			}
 		}
 	}
-	raw := getHeaderValueCaseInsensitive(headers, "Retry-After")
-	if raw == "" {
+	deadline := clienterror.RetryAfterDeadline(headers, now)
+	if deadline.IsZero() {
 		return nil
 	}
-	if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil {
-		if seconds < 0 || (!allowZeroSeconds && seconds == 0) {
-			return nil
-		}
-		if seconds > int64(math.MaxInt64)/int64(time.Second) {
-			delay := time.Duration(math.MaxInt64)
-			return &delay
-		}
-		delay := time.Duration(seconds) * time.Second
+	delay := deadline.Sub(now)
+	if delay > 0 || (delay == 0 && allowZeroSeconds && decimalRetryDigits(getHeaderValueCaseInsensitive(headers, "Retry-After"))) {
 		return &delay
-	}
-	if deadline, errParse := http.ParseTime(raw); errParse == nil {
-		delay := deadline.Sub(now)
-		if delay > 0 {
-			return &delay
-		}
 	}
 	return nil
 }

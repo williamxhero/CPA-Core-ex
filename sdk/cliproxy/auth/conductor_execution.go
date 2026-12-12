@@ -1598,7 +1598,7 @@ func syncPreferredUpstreamError(upstreamErr *error, errExec error) {
 	var bootstrap *streamBootstrapError
 	if errors.As(*upstreamErr, &bootstrap) && bootstrap != nil {
 		if upstreamErrorMatchesBootstrap(errExec, bootstrap) {
-			if hint := trustedRetryAfterHint(errExec); hint != nil && *hint > 0 {
+			if hint := retryAfterFromError(errExec); hint != nil && *hint > 0 {
 				bootstrap.cause = withTrustedRetryAfter(bootstrap.cause, hint)
 			}
 			if IsRequestScopedContinueError(errExec) {

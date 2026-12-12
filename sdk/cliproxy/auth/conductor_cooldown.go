@@ -4199,6 +4199,10 @@ func sanitizeRenewalError(auth *Auth, err error) *Error {
 }
 
 func retryAfterFromError(err error) *time.Duration {
+	return retryAfterFromErrorAt(err, time.Now())
+}
+
+func retryAfterFromErrorAt(err error, now time.Time) *time.Duration {
 	if err == nil {
 		return nil
 	}
@@ -4222,6 +4226,15 @@ func retryAfterFromError(err error) *time.Duration {
 	}
 	var rap retryAfterProvider
 	if !errors.As(err, &rap) || rap == nil {
+		// Header carriers expose transport metadata. Error JSON is diagnostic
+		// unless its provider adapter has already returned a typed retry delay.
+		var he interface{ Headers() http.Header }
+		if errors.As(err, &he) && he != nil {
+			if deadline := clienterror.RetryAfterDeadline(he.Headers(), now); !deadline.IsZero() {
+				delay := max(0, deadline.Sub(now))
+				return &delay
+			}
+		}
 		return nil
 	}
 	// An expired trusted wrapper reports a negative remaining time; natural
@@ -4230,7 +4243,7 @@ func retryAfterFromError(err error) *time.Duration {
 	switch rap.(type) {
 	case *poolCooldownTerminalError, *trustedRetryAfterError:
 		if inner := errors.Unwrap(err); inner != nil {
-			return retryAfterFromError(inner)
+			return retryAfterFromErrorAt(inner, now)
 		}
 		return nil
 	}

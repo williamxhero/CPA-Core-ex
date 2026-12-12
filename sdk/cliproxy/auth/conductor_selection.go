@@ -3920,7 +3920,7 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 		if errors.As(lastErr, &existing) && existing != nil {
 			return lastErr
 		}
-		if !errorHasRetryAfterSignal(lastErr) {
+		if !errorHasRetryAfterSignal(lastErr, retryAfterFromErrorAt(lastErr, now)) {
 			return lastErr
 		}
 		snap := m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, now, attempted, false)
@@ -4201,7 +4201,8 @@ func (m *Manager) annotateMidStreamOverloadRetryAfterAt(ctx context.Context, pro
 	if errors.As(err, &existing) && existing != nil {
 		return err
 	}
-	if !errorHasRetryAfterSignal(err) {
+	hint := retryAfterFromErrorAt(err, now)
+	if !errorHasRetryAfterSignal(err, hint) {
 		return err
 	}
 	var excluded map[string]struct{}
@@ -4214,8 +4215,8 @@ func (m *Manager) annotateMidStreamOverloadRetryAfterAt(ctx context.Context, pro
 	}
 	if snap.otherCandidates > 0 && !snap.earliest.IsZero() && snap.earliest.After(now) {
 		deadline := snap.earliest
-		if hint := errorRetryAfterHintDuration(err, now); hint > 0 {
-			if failedDeadline := now.Add(hint); failedDeadline.Before(deadline) {
+		if hint != nil && *hint > 0 {
+			if failedDeadline := now.Add(*hint); failedDeadline.Before(deadline) {
 				deadline = failedDeadline
 			}
 		}

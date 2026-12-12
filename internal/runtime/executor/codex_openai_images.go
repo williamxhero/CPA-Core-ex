@@ -160,7 +160,7 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 		}
 		eventData := bytes.TrimSpace(line[len(dataTag):])
 		reporter.ObserveResponseModel(eventData)
-		if errEvent, _, ok := codexTerminalFailureErrWithCooling(eventData, e.modelLevelCooling()); ok {
+		if errEvent, _, ok := codexTerminalFailureErrWithHeaders(eventData, httpResp.Header, e.modelLevelCooling()); ok {
 			err = errEvent
 			return resp, err
 		}
@@ -297,7 +297,7 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 			}
 			eventData := bytes.TrimSpace(line[len(dataTag):])
 			reporter.ObserveResponseModel(eventData)
-			if errEvent, _, ok := codexTerminalFailureErrWithCooling(eventData, e.modelLevelCooling()); ok {
+			if errEvent, _, ok := codexTerminalFailureErrWithHeaders(eventData, httpResp.Header, e.modelLevelCooling()); ok {
 				helps.RecordAPIResponseError(ctx, e.cfg, errEvent)
 				reporter.PublishFailure(ctx, errEvent)
 				sendError(errEvent)
