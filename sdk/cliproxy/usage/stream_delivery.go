@@ -46,6 +46,23 @@ func StreamDeliveryTracked(ctx context.Context) bool {
 	return ok
 }
 
+// StreamDeliveryOutcome reports an acknowledged result without waiting for the consumer.
+func StreamDeliveryOutcome(ctx context.Context) (error, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	delivery, ok := ctx.Value(streamDeliveryKey{}).(*streamDelivery)
+	if !ok {
+		return nil, false
+	}
+	select {
+	case <-delivery.done:
+		return delivery.err, true
+	default:
+		return nil, false
+	}
+}
+
 // WaitStreamDelivery waits for the consumer, not the upstream reader, to finish.
 // Producers must close their output channel before waiting to avoid deadlocks.
 func WaitStreamDelivery(ctx context.Context) (error, bool) {

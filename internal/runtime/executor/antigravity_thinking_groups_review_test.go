@@ -248,6 +248,8 @@ func TestAntigravityThinkingGroupsReviewGenericFeedbackDelayedStreamUsage(t *tes
 }
 
 func runAntigravityThinkingGroupsReviewGenericFeedback(t *testing.T, mode string, delayStreamUsage bool) {
+	cliproxyauth.SetTransientErrorCooldownSeconds(30)
+	t.Cleanup(func() { cliproxyauth.SetTransientErrorCooldownSeconds(0) })
 	t.Helper()
 	cfg := &config.Config{}
 	manager := cliproxyauth.NewManager(nil, nil, nil)
@@ -376,7 +378,7 @@ func runAntigravityThinkingGroupsReviewGenericFeedback(t *testing.T, mode string
 	if mode == "no-groups" {
 		return
 	}
-	manager.MarkResult(t.Context(), cliproxyauth.Result{AuthID: auth.ID, Provider: "antigravity", Model: low, CredentialVersion: auth.CredentialVersion, Success: true})
+	manager.MarkResult(t.Context(), cliproxyauth.Result{AuthID: auth.ID, Provider: "antigravity", Model: low, CredentialVersion: auth.CredentialVersion, ExecutionSeq: manager.NextExecutionSeq(), Success: true})
 	current, _ = manager.GetByID(auth.ID)
 	if lowState := current.ModelStates[low]; lowState == nil || lowState.Unavailable {
 		t.Fatalf("test failed to clear low before success: %+v", lowState)
@@ -408,16 +410,16 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 		credits, wantRetry, stream       bool
 		targetStatus                     cliproxyauth.Status
 	}{
-		{name: "direct-low", model: low, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
-		{name: "switched-low", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
-		{name: "switched-low-stream", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, stream: true, wantRetry: true},
-		{name: "switched-long-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
+		{name: "direct-low", model: low, failure: quotaError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
+		{name: "switched-low", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
+		{name: "switched-low-stream", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, stream: true, wantRetry: true},
+		{name: "switched-long-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true},
 		{name: "switched-short-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
 		{name: "switched-short-generic-resource-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted"}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
 		{name: "switched-long-capacity-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true},
 		{name: "credits-disabled", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests},
 		{name: "switched-capacity-503", model: high, failure: capacityError, failureStatus: http.StatusServiceUnavailable, credits: true, wantRetry: true},
-		{name: "non-quota-cooldown", model: high, failure: nonCapacityError, failureStatus: http.StatusServiceUnavailable, credits: true},
+		{name: "non-quota-cooldown", model: high, failure: nonCapacityError, failureStatus: http.StatusServiceUnavailable, retryAfter: "15", credits: true},
 		{name: "target-disabled", model: high, failureStatus: http.StatusServiceUnavailable, credits: true, targetStatus: cliproxyauth.StatusDisabled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

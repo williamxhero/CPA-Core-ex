@@ -53,25 +53,23 @@ func rejectInvalidProviderTransientRetries(root *yaml.Node) error {
 	return providerTransientRetriesError()
 }
 
-// normalizedInvalidProviderTransientRetriesRoot rewrites one invalid effective
-// value to the default and returns that document root. A nil root means the
-// original bytes should be decoded unchanged. The caller must not write the
-// rewritten tree back to disk.
-func normalizedInvalidProviderTransientRetriesRoot(data []byte) *yaml.Node {
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil || len(doc.Content) == 0 {
-		return nil
-	}
-	root := doc.Content[0]
+type startupRetryConfigMode uint8
+
+const (
+	normalizeInvalidRetryConfig startupRetryConfigMode = iota
+	normalizeInvalidRetryConfigQuietly
+	rejectInvalidRetryConfig
+)
+
+// normalizeInvalidProviderTransientRetries changes the decode copy only.
+func normalizeInvalidProviderTransientRetries(root *yaml.Node, warn bool) {
 	node := providerTransientRetriesNode(root)
-	if node == nil || validProviderTransientRetriesNode(node) {
-		return nil
+	if warn {
+		raw := ""
+		if concrete := concreteYAMLNode(node); concrete != nil && concrete.Kind == yaml.ScalarNode {
+			raw = concrete.Value
+		}
+		log.WithField("value", raw).Warnf("provider-transient-retries is invalid; using %d", DefaultProviderTransientRetries)
 	}
-	raw := ""
-	if concrete := concreteYAMLNode(node); concrete != nil && concrete.Kind == yaml.ScalarNode {
-		raw = concrete.Value
-	}
-	log.WithField("value", raw).Warnf("provider-transient-retries is invalid; using %d", DefaultProviderTransientRetries)
 	*node = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(DefaultProviderTransientRetries)}
-	return root
 }

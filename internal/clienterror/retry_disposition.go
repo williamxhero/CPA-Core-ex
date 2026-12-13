@@ -34,6 +34,12 @@ func ClassifyRetryDisposition(status int, err error) RetryDisposition {
 	if isTypedTerminalFailure(err) {
 		return RetryDispositionTerminal
 	}
+	if quota, ok := errors.AsType[interface {
+		error
+		IsQuotaExhausted() bool
+	}](err); ok && quota.IsQuotaExhausted() {
+		return RetryDispositionTerminal
+	}
 	if status == 0 && err != nil {
 		status = HTTPStatusFromError(err)
 	}

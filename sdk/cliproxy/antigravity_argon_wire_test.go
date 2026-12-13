@@ -91,8 +91,9 @@ func TestAntigravityArgonEffortOnWire(t *testing.T) {
 			}
 			select {
 			case got := <-captured:
-				if got != [2]string{tc.wantID, tc.effort} {
-					t.Fatalf("wire (model,level) = %v, want %s %s", got, tc.wantID, tc.effort)
+				wantLevel := strings.ToUpper(tc.effort)
+				if got != [2]string{tc.wantID, wantLevel} {
+					t.Fatalf("wire (model,level) = %v, want %s %s", got, tc.wantID, wantLevel)
 				}
 			default:
 				t.Fatal("no upstream request")

@@ -227,7 +227,7 @@ func TestProviderSchedulingHTTPReservesLastSlotBeforeDispatch(t *testing.T) {
 		}
 		schedulingReply(w, key)
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	defer releases.Do(func() { close(release) })
 	held := make(chan error, 1)
@@ -250,9 +250,9 @@ func TestProviderSchedulingHTTPReservesLastSlotBeforeDispatch(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first request did not reach A")
 	}
-	competition, stop := context.WithTimeout(ctx, time.Second)
-	defer stop()
-	f.assertReply(t, competition, "open", 200, `"content":"C"`)
+	// A remains blocked until C returns, so the response proves the routes can
+	// execute independently without relying on a short wall-clock threshold.
+	f.assertReply(t, ctx, "open", 200, `"content":"C"`)
 	releases.Do(func() { close(release) })
 	if err := <-held; err != nil {
 		t.Fatal(err)

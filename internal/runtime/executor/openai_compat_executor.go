@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialassociation"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -106,7 +107,7 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		return resp, statusErr{code: http.StatusNotFound, msg: "OpenAI-compatible providers do not support Decisions"}
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
+	if endpointPath := openAICompatImageEndpointPathForRequest(req, opts); endpointPath != "" {
 		return e.executeImages(ctx, auth, req, opts, endpointPath)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
@@ -145,6 +146,10 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("openai")
 	endpoint := "/chat/completions"
+	if opts.Alt != "responses/compact" && resolveOpenAICompatModelModeForConfig(baseModel, compat) == openAICompatModelModeResponses {
+		to = sdktranslator.FromString("openai-response")
+		endpoint = "/responses"
+	}
 	if opts.Alt == "responses/compact" {
 		to = sdktranslator.FromString("openai-response")
 		endpoint = "/responses/compact"
@@ -184,7 +189,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		_ = doc.Delete("stream")
 		sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDoc(ctx, "openai compat executor", doc, true, resolveResponsesSignatureTargetModel(baseModel, req, opts), baseURL)
 	}
-	url := strings.TrimSuffix(baseURL, "/") + endpoint
+	url := helps.AppendInferencePath(baseURL, endpoint)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	translated = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
@@ -291,7 +296,7 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 	}
 	reporter.SetTranslatedReasoningEffort(payload, "openai")
 
-	url := strings.TrimSuffix(baseURL, "/") + endpointPath
+	url := helps.AppendInferencePath(baseURL, endpointPath)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return resp, err
@@ -364,7 +369,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		return nil, statusErr{code: http.StatusBadRequest, msg: "Decisions does not support streaming"}
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
+	if endpointPath := openAICompatImageEndpointPathForRequest(req, opts); endpointPath != "" {
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
@@ -396,6 +401,11 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	from := opts.SourceFormat
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("openai")
+	endpoint := "/chat/completions"
+	if opts.Alt != "responses/compact" && resolveOpenAICompatModelModeForConfig(baseModel, compat) == openAICompatModelModeResponses {
+		to = sdktranslator.FromString("openai-response")
+		endpoint = "/responses"
+	}
 	originalPayloadSource := req.Payload
 	if len(opts.OriginalRequest) > 0 {
 		originalPayloadSource = opts.OriginalRequest
@@ -430,9 +440,11 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 
 	// Request usage data in the final streaming chunk so that token statistics
 	// are captured even when the upstream is an OpenAI-compatible provider.
-	helps.SetBoolIfDifferentDoc(doc, "stream_options.include_usage", true)
+	if endpoint == "/chat/completions" {
+		helps.SetBoolIfDifferentDoc(doc, "stream_options.include_usage", true)
+	}
 
-	url := strings.TrimSuffix(baseURL, "/") + "/chat/completions"
+	url := helps.AppendInferencePath(baseURL, endpoint)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	translated = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
@@ -508,6 +520,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		var streamUsage helps.StreamUsageBuffer
 		var seenDone bool
 		var terminalDelivered bool
+		var emittedClientPayload bool
 		var sawFinishReason bool
 		var streamFailed bool
 		var streamAborted bool
@@ -594,6 +607,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			for i := range chunks {
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
+					emittedClientPayload = emittedClientPayload || len(chunks[i]) > 0
 					if openAICompatChunkIsTerminal(responseFormat, chunks[i]) {
 						terminalDelivered = true
 					}
@@ -687,7 +701,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			// Without a translator-confirmed terminal state, a clean Responses or Claude EOF
 			// without [DONE] remains a failed stream instead of completing it.
 			if responseFormat == sdktranslator.FormatOpenAIResponse || (responseFormat == sdktranslator.FormatClaude && !sawFinishReason) {
-				streamErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before [DONE]", streamTruncated: true}
+				streamErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before [DONE]", streamTruncated: true, streamDeliveredOutput: emittedClientPayload}
 				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 				if !helps.RecordApplyPatchStreamFailureWithUsage(ctx, param, reporter, &streamUsage, streamErr) {
 					if !streamUsage.PublishFailure(ctx, reporter, streamErr) {
@@ -746,7 +760,7 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 	}
 	reporter.SetTranslatedReasoningEffort(payload, "openai")
 
-	url := strings.TrimSuffix(baseURL, "/") + endpointPath
+	url := helps.AppendInferencePath(baseURL, endpointPath)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
@@ -1072,9 +1086,6 @@ func openAICompatRequestedImageCount(payload []byte, contentType string) int64 {
 }
 
 func openAICompatImageEndpointPath(opts cliproxyexecutor.Options) string {
-	if opts.SourceFormat.String() != openAICompatImageHandlerType {
-		return ""
-	}
 	path := helps.PayloadRequestPath(opts)
 	if strings.HasSuffix(path, "/images/edits") {
 		return openAICompatImagesEditsPath
@@ -1082,7 +1093,41 @@ func openAICompatImageEndpointPath(opts cliproxyexecutor.Options) string {
 	if strings.HasSuffix(path, "/images/generations") {
 		return openAICompatImagesGenerationsPath
 	}
+	// Request-path metadata is authoritative after an interceptor or capability
+	// router has selected the image protocol. Keep this path available even when
+	// the original source format was OpenAI Chat or Responses.
+	if !strings.EqualFold(strings.TrimSpace(opts.SourceFormat.String()), openAICompatImageHandlerType) {
+		return ""
+	}
 	return openAICompatDefaultImageEndpoint
+}
+
+// openAICompatImageEndpointPathForRequest recognizes the native image model
+// even when a client sends it through the chat endpoint. This keeps the
+// capability routing local to the OpenAI-compatible executor while allowing
+// image fields to be handled by the image payload sanitizer below.
+func openAICompatImageEndpointPathForRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	if endpoint := openAICompatImageEndpointPath(opts); endpoint != "" {
+		return endpoint
+	}
+	if strings.EqualFold(strings.TrimSpace(thinking.ParseSuffix(req.Model).ModelName), "gpt-image-2.6") {
+		return openAICompatDefaultImageEndpoint
+	}
+	return ""
+}
+
+var openAICompatImageTextFields = [...]string{
+	"reasoning", "reasoning_effort", "tools", "tool_choice", "parallel_tool_calls",
+	"messages", "input", "instructions", "max_tokens", "max_completion_tokens",
+}
+
+func stripOpenAICompatImageTextFieldsDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	for _, field := range openAICompatImageTextFields {
+		_ = doc.Delete(field)
+	}
 }
 
 func prepareOpenAICompatImagesPayload(payload []byte, model string, contentType string, stream bool) ([]byte, string, error) {
@@ -1090,6 +1135,28 @@ func prepareOpenAICompatImagesPayload(payload []byte, model string, contentType 
 	contentType = strings.TrimSpace(contentType)
 	if json.Valid(payload) {
 		doc := ojson.NewDoc(payload)
+		// Chat-shaped image requests still need a prompt after the text fields
+		// are removed. Preserve the latest user text as the image prompt.
+		if !doc.Get("prompt").Exists() {
+			for _, message := range doc.Get("messages").Array() {
+				if message.Get("role").String() != "user" {
+					continue
+				}
+				content := message.Get("content")
+				if content.Type == ojson.String {
+					_ = doc.Set("prompt", content.String())
+				}
+				if len(content.Array()) > 0 {
+					if text := content.Get("0.text"); text.Exists() {
+						_ = doc.Set("prompt", text.String())
+					}
+				}
+			}
+		}
+		// Image upstreams must receive image semantics only. In particular, a
+		// text-model interceptor must not leak reasoning or function tools into
+		// an image generation/edit request.
+		stripOpenAICompatImageTextFieldsDoc(doc)
 		if model != "" {
 			helps.SetStringIfDifferentDoc(doc, "model", model)
 		}
@@ -1145,7 +1212,7 @@ func rewriteOpenAICompatImagesMultipartPayload(payload []byte, model string, bou
 		}
 	}
 	for key, values := range form.Value {
-		if key == "model" || key == "stream" {
+		if key == "model" || key == "stream" || isOpenAICompatImageTextField(key) {
 			continue
 		}
 		for _, value := range values {
@@ -1188,6 +1255,16 @@ func rewriteOpenAICompatImagesMultipartPayload(payload []byte, model string, bou
 		return nil, "", fmt.Errorf("close multipart writer failed: %w", errClose)
 	}
 	return body.Bytes(), writer.FormDataContentType(), nil
+}
+
+func isOpenAICompatImageTextField(key string) bool {
+	key = strings.ToLower(strings.TrimSpace(key))
+	for _, field := range openAICompatImageTextFields {
+		if key == field {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *OpenAICompatExecutor) applyPromptCacheKey(ctx context.Context, auth *cliproxyauth.Auth, from sdktranslator.Format, baseModel string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, translated []byte) ([]byte, error) {
@@ -1351,6 +1428,9 @@ func openAICompatErrorEvent(eventName string) bool {
 }
 
 func openAICompatChunkHasFinishReason(payload []byte) bool {
+	if ojson.GetBytesNoCopy(payload, "type").String() == "response.completed" {
+		return true
+	}
 	for _, choice := range ojson.GetBytesNoCopy(payload, "choices").Array() {
 		if reason := choice.Get("finish_reason"); reason.Exists() && reason.Type != ojson.Null && strings.TrimSpace(reason.String()) != "" {
 			return true
@@ -1388,7 +1468,7 @@ func openAICompatStreamDataError(payload []byte, eventName string) (statusErr, b
 	if status < http.StatusBadRequest || status > 599 {
 		status = http.StatusBadGateway
 	}
-	return statusErr{code: status, msg: string(payload)}, true
+	return newOpenAICompatStatusError(status, nil, payload), true
 }
 
 type statusErr struct {
@@ -1452,6 +1532,8 @@ func (e statusErr) LogDiagnostic() string { return e.diagnostic }
 // IsStreamTruncated marks a locally synthesized failure for an accepted
 // upstream stream that ended without its terminal frame.
 func (e statusErr) IsStreamTruncated() bool { return e.streamTruncated }
+
+func (e statusErr) StreamDeliveredOutput() bool { return e.streamDeliveredOutput }
 
 // IsTransientRateLimit marks a transient per-model capacity/admission 429
 // that must not be recorded as credential quota exhaustion.
@@ -1531,9 +1613,10 @@ const openAICompatTPMFallbackRetryAfter = time.Minute
 
 func newOpenAICompatStatusError(status int, headers http.Header, body []byte) statusErr {
 	return statusErr{
-		code:       status,
-		msg:        string(body),
-		retryAfter: openAICompatRetryAfter(status, headers, body, time.Now()),
+		credentialScoped: clienterror.Classify(status, string(body)) == clienterror.FailureQuotaExhausted,
+		code:             status,
+		msg:              string(body),
+		retryAfter:       openAICompatRetryAfter(status, headers, body, time.Now()),
 	}
 }
 
@@ -1578,3 +1661,13 @@ func openAICompatRetryAfter(status int, headers http.Header, body []byte, now ti
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *OpenAICompatExecutor) SupportsApplyPatch() bool { return e != nil }
+
+// CredentialAssociation resolves this executor's effective credential, never a
+// generic attribute approximation or a probe against the upstream deployment.
+func (e *OpenAICompatExecutor) CredentialAssociation(a *cliproxyauth.Auth, q credentialassociation.Request) (bool, string) {
+	if e == nil || e.cfg != nil && e.cfg.Home.Enabled || !helps.AssociationCandidateAllowed(a) {
+		return false, "association_unsupported"
+	}
+	base, key := e.resolveCredentials(a)
+	return helps.MatchCredentialAssociation(key, helps.AppendInferencePath(base, "/chat/completions"), "/v1/chat/completions", q)
+}

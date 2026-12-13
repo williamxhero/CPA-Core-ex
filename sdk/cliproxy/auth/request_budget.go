@@ -58,7 +58,7 @@ type requestBudget struct {
 	enforced                       bool
 	persistentRetry                bool
 	persistentLimit                int
-	pilotExplicitLimit             bool
+	pilotTransientSweep            int
 	waiting                        bool
 	deadline                       time.Time
 	configuredWait                 time.Duration
@@ -162,7 +162,7 @@ func (m *Manager) setupRequestBudget(ctx context.Context, req executor.Request, 
 		_, b.maxCredentials, _ = m.retrySettings()
 		b.configuredWait = m.runtimeConfigSnapshot().ProviderSchedulingWait()
 		b.now = m.getContinuityClock().Now
-		b.persistentLimit, b.persistentRetry, b.pilotExplicitLimit = m.persistentRetryLimit(ctx, req, opts)
+		b.persistentLimit, b.persistentRetry = m.persistentRetryLimit(ctx, req, opts)
 		if b.persistentRetry {
 			recordRoutingRetryPolicy(b.trace.Load(), string(opts.SourceFormat), b.persistentLimit, m.runtimeConfigSnapshot())
 		}
@@ -279,20 +279,6 @@ func (m *Manager) BindPluginInferenceBudget(ctx context.Context, pluginID string
 	return bindBusinessInferenceBudget(ctx, nil, "plugin:"+pluginID, req, opts)
 }
 
-func (b *requestBudget) persistentLimitReachedLocked() bool {
-	return b.persistentRetry && b.persistentLimit >= 0 && b.Attempts > b.persistentLimit
-}
-
-func persistentLimitReached(ctx context.Context) bool {
-	b := requestBudgetFromContext(ctx)
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.persistentLimitReachedLocked()
-}
-
 func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity string, req executor.Request, opts executor.Options) context.Context {
 	b := requestBudgetFromContext(ctx)
 	unsafe := replayUnsafeRequest(req, opts)
@@ -306,9 +292,6 @@ func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity 
 			return context.DeadlineExceeded
 		}
 		if b.enforced {
-			if b.persistentLimitReachedLocked() {
-				return errBudgetCredentialLimit
-			}
 			if auth == nil {
 				// An unbound plugin cannot prove it is a different upstream
 				// platform after the protected Antigravity rejection.
@@ -353,7 +336,8 @@ func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity 
 			b.credentials[auth.ID] = struct{}{}
 		}
 		b.routes[routeIdentity] = struct{}{}
-		b.ReplayUnsafe = b.ReplayUnsafe || unsafe
+		unsafeDispatch, _ := sendCtx.Value(unsafePilotDispatchKey{}).(bool)
+		b.ReplayUnsafe = b.ReplayUnsafe || unsafe || unsafeDispatch
 		updateRoutingAccounting(b.trace.Load(), b.RequestBudgetSnapshot)
 		return nil
 	})
@@ -689,7 +673,10 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 		room := maxCredentials == 0 || b.routeCount() < maxCredentials
 		var pickWake <-chan struct{}
 		var pickErr error
-		if room && (first || m.scheduledOpportunity(ctx, providers, model, opts, attempted, nil).ready) {
+		// A stream can hand back a failed send after its credential filled the
+		// round. The same-credential gate still owns that retry and its delay.
+		sameCredentialRetry := first && prior != nil && providerRetryGateFromContext(ctx).wantsRearm()
+		if sameCredentialRetry || (room && (first || m.scheduledOpportunity(ctx, providers, model, opts, attempted, nil).ready)) {
 			if b.persistentRetry {
 				pickWake = m.providerSchedulingWake.watch()
 			}
@@ -830,33 +817,23 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 		// Use the ledger's paced Codex failure as evidence even when the last
 		// error is another route's rejection. Other providers' trace categories
 		// do not authorize Codex recovery.
-		pacedPilotFailure := current.UpstreamCategory == string(upstreamCategoryTransient) || current.UpstreamCategory == string(upstreamCategoryTransientRateLimit)
+		b.mu.Lock()
+		pacedPilotFailure := b.pilotTransientSweep == s.Round+1
+		b.mu.Unlock()
 		if b.persistentRetry && (persistentTransient(roundCause) || pilotCodexFailure(roundCause) != "" || pacedPilotFailure) {
 			fact := pilotCodexFailure(roundCause)
 			recoverable := persistentTransient(roundCause) || pacedPilotFailure
-			if b.persistentLimit >= 0 && current.Attempts > b.persistentLimit {
-				if recoverable {
-					b.setRetryStop(retryStopRetryLimit)
-				} else if fact != "" {
-					b.setRetryStop(retryStopReason(fact))
-				} else {
-					b.setRetryStop(retryStopNonTransientFailure)
-				}
-				break
+			canAdvance := persistentRoundPending || (recoverable && (defaultRetry < 0 || s.Round < defaultRetry))
+			nextRound := s.Round + 1
+			if persistentRoundPending {
+				nextRound = s.Round
 			}
-			var nextExcluded map[string]struct{}
-			if b.pilotExplicitLimit {
-				nextRound := s.Round + 1
-				if persistentRoundPending {
-					nextRound = s.Round
-				}
-				nextExcluded = m.roundExclusions(nextRound, roundLimit)
-			}
+			nextExcluded := m.roundExclusions(nextRound, roundLimit)
 			alternateExcluded := maps.Clone(attempted)
 			maps.Copy(alternateExcluded, nextExcluded)
 			// A full per-round route cap must not make a previously tried
 			// route beat an available untried route. Charge the new round at send.
-			if !room && m.scheduledOpportunity(ctx, providers, model, opts, alternateExcluded, nil).ready {
+			if !room && canAdvance && m.scheduledOpportunity(ctx, providers, model, opts, alternateExcluded, nil).ready {
 				alternate := &scheduledAlternateRound{from: s.Round, excluded: attempted}
 				alternateCtx := context.WithValue(ctxRound, scheduledAlternateRoundKey{}, alternate)
 				alternateWake := m.providerSchedulingWake.watch()
@@ -883,6 +860,14 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 					b.setRetryStop(retryStopLocalDispatch)
 					break
 				}
+			}
+			if recoverable && !canAdvance {
+				b.setRetryStop(retryStopRetryLimit)
+				break
+			}
+			if !room && !canAdvance {
+				b.setRetryStop(retryStopReason(fact))
+				break
 			}
 			// A route-local rejection does not authorize reusing that route in
 			// this request. An eligible untried route can still recover by event.
@@ -926,9 +911,11 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 			if !recoverable {
 				// In a route-local stop, the cap-full alternate above must
 				// advance the round at the next real send, not clear exclusions.
-				if room {
-					first = true
+				if !room {
+					b.setRetryStop(retryStopReason(fact))
+					break
 				}
+				first = true
 				continue
 			}
 			if persistentRoundPending {

@@ -17,7 +17,7 @@ func TestAntigravityHTTPStatusErrForwardsPositiveTransientRetryAfter(t *testing.
 			StatusCode: http.StatusServiceUnavailable,
 			Header:     http.Header{"Retry-After": {"2"}},
 		}, []byte(`{"error":{"code":503,"message":"unavailable"}}`))
-		requireRetryAfter(t, err, nil)
+		requireRetryAfter(t, err, &two)
 	})
 
 	t.Run("503 header wins over retryinfo", func(t *testing.T) {
@@ -25,15 +25,16 @@ func TestAntigravityHTTPStatusErrForwardsPositiveTransientRetryAfter(t *testing.
 			StatusCode: http.StatusServiceUnavailable,
 			Header:     http.Header{"Retry-After": {"2"}},
 		}, retryInfo)
-		requireRetryAfter(t, err, nil)
+		requireRetryAfter(t, err, &two)
 	})
 
 	t.Run("503 retryinfo without header", func(t *testing.T) {
+		five := 5 * time.Second
 		err := antigravityHTTPStatusErr(context.Background(), &http.Response{
 			StatusCode: http.StatusServiceUnavailable,
 			Header:     http.Header{},
 		}, retryInfo)
-		requireRetryAfter(t, err, nil)
+		requireRetryAfter(t, err, &five)
 	})
 
 	t.Run("502 without header", func(t *testing.T) {

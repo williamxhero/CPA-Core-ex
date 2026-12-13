@@ -327,10 +327,10 @@ func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool, schedu
 	}
 	routing := ""
 	if scheduling != "" {
-		routing = fmt.Sprintf("routing: {provider-scheduling: {mode: %s}}\n", scheduling)
+		routing = fmt.Sprintf("routing: {retry: {provider-transient-retries: 0}, provider-scheduling: {mode: %s}}\n", scheduling)
 		if scheduling == "off" {
 			// Funding belongs to enforced scheduling, not the legacy picker.
-			routing = "routing: {provider-scheduling: {mode: off, allowed-funding: [subscription]}}\n"
+			routing = "routing: {retry: {provider-transient-retries: 0}, provider-scheduling: {mode: off, allowed-funding: [subscription]}}\n"
 		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(fmt.Sprintf("server: {port: 0}\nmanagement: {secret-key: test-password}\noauth: {auth-dir: %q}\nresource-catalog: {enabled: true}\n%s", filepath.ToSlash(authDir), routing)), 0600); err != nil {

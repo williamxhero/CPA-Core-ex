@@ -357,6 +357,7 @@ func (m *Manager) pickScheduledRoute(ctx context.Context, providers []string, mo
 		u.mu.Lock()
 		hardBinding := scheduledHardAffinity(selector, model, opts)
 		if persistent {
+			alreadyWaited := providerRetryGateFromContext(ctx).pinnedAuth()
 			u.pruneStalePersistentBackoffLocked(scheduledLiveRoutes(candidates), now)
 			for i := range candidates {
 				c := &candidates[i]
@@ -369,7 +370,7 @@ func (m *Manager) pickScheduledRoute(ctx context.Context, providers []string, mo
 				switch state := u.backoff[c.routeID]; {
 				case state.probe != nil:
 					c.reasons = append(c.reasons, "probe_in_flight")
-				case state.at.After(now):
+				case state.at.After(now) && (state.source != "local_backoff" || c.auth.ID != alreadyWaited):
 					c.blockedUntil = state.at
 					c.reasons = append(c.reasons, "cooldown")
 				case state.slotLimit() > 0 && u.pilotInUse[c.routeID] >= state.slotLimit():

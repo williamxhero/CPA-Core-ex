@@ -1469,16 +1469,23 @@ func parseAntigravityTOSViolationForStatus(statusCode int, body []byte) *antigra
 
 // antigravityHTTPStatusErr is called only with a real inference HTTP response.
 func antigravityHTTPStatusErr(ctx context.Context, resp *http.Response, body []byte) error {
+	if exhausted := antigravityHTTPResourceExhausted(ctx, resp, body); exhausted != nil {
+		return exhausted
+	}
+	return newAntigravityStatusErrWithHeaders(resp.StatusCode, resp.Header, body)
+}
+
+func antigravityHTTPResourceExhausted(ctx context.Context, resp *http.Response, body []byte) *cliproxyexecutor.AntigravityResourceExhausted {
 	if resp.StatusCode != http.StatusTooManyRequests || !cliproxyauth.RequestBudgetEnforced(ctx) || !ojson.ValidBytes(body) {
-		return newAntigravityStatusErrWithHeaders(resp.StatusCode, resp.Header, body)
+		return nil
 	}
 	status := ojson.GetBytesNoCopy(body, "error.status")
 	if status.Type != ojson.String || !strings.EqualFold(strings.TrimSpace(status.String()), "RESOURCE_EXHAUSTED") {
-		return newAntigravityStatusErrWithHeaders(resp.StatusCode, resp.Header, body)
+		return nil
 	}
 	switch reason := strings.ToUpper(decideAntigravity429(body).reason); reason {
 	case "QUOTA_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE", "RATE_LIMIT_EXCEEDED":
-		return newAntigravityStatusErrWithHeaders(resp.StatusCode, resp.Header, body)
+		return nil
 	}
 	now := cliproxyauth.RequestBudgetNow(ctx)
 	retryAt, source := helps.ParseAntigravityRecovery(resp.Header, body, now)
@@ -1493,8 +1500,8 @@ func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
 }
 
 // newAntigravityStatusErrWithHeaders builds the scheduling view of an Antigravity error.
-// HTTP 429 still reads body RetryInfo first. Other transient statuses forward a
-// positive Retry-After header and do not adopt RetryInfo.
+// HTTP 429 reads provider RetryInfo first. For other transient statuses, a
+// positive HTTP Retry-After takes precedence over provider-specific hints.
 func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, body []byte) statusErr {
 	err := statusErr{code: statusCode, msg: logging.RedactCredentialSecrets(string(body))}
 	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
@@ -1504,7 +1511,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 		}
 	})
 	now := time.Now()
-	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
+	if statusCode == http.StatusTooManyRequests {
 		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
 			err.retryAfter = ceilingDelay
 		}
@@ -1513,9 +1520,15 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 				err.retryAfter = retryAfter
 			}
 		}
-	} else if statusCode == http.StatusInternalServerError || statusCode == http.StatusBadGateway {
-		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
-			err.retryAfter = ceilingDelay
+	} else if statusCode == http.StatusInternalServerError || statusCode == http.StatusBadGateway || statusCode == http.StatusServiceUnavailable {
+		err.retryAfter = helps.ParsePositiveRetryAfterHeader(headers, now)
+		if err.retryAfter == nil {
+			err.retryAfter = antigravityCeilingRetryAfter(nil, body, now)
+			if err.retryAfter == nil && statusCode == http.StatusServiceUnavailable {
+				if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(nil, body, now); parseErr == nil && retryAfter != nil && *retryAfter > 0 {
+					err.retryAfter = retryAfter
+				}
+			}
 		}
 	} else if statusCode == http.StatusUnauthorized {
 		err.credentialScoped = true

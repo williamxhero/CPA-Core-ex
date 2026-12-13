@@ -32,7 +32,7 @@ func TestIssue7741WrapStreamResultClosesOnCancellationDuringUpstreamStall(t *tes
 	)
 
 	go func() {
-		remaining <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created"}`)}
+		remaining <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.output_text.delta","delta":"hello"}`)}
 	}()
 
 	select {

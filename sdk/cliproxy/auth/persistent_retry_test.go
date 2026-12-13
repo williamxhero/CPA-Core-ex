@@ -53,7 +53,7 @@ func TestPersistentRetryReservationReleasedBeforeRecheck(t *testing.T) {
 			registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: persistentRetryPilotModel}})
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
 			b := requestBudgetFromContext(ctx)
-			b.persistentRetry, b.persistentLimit, b.Attempts, b.UpstreamCategory = true, -1, 1, string(upstreamCategoryTransient)
+			b.persistentRetry, b.Attempts = true, 1
 			providers := []string{"codex"}
 			req := executor.Request{Model: persistentRetryPilotModel}
 			opts := executor.Options{Metadata: map[string]any{}}
@@ -61,7 +61,7 @@ func TestPersistentRetryReservationReleasedBeforeRecheck(t *testing.T) {
 			result, err := runScheduledExecution(m, ctx, providers, req, opts, nil, func(ctx context.Context, opts executor.Options, _, _ int, _ *int) (string, error) {
 				calls++
 				if calls == 1 {
-					return "", markUpstreamExecutionAttemptWithProvider(persistentTestFailure(), "codex")
+					return "", markUpstreamExecutionAttemptWithProvider(&Error{Code: "empty_stream", HTTPStatus: http.StatusBadGateway, Retryable: true}, "codex")
 				}
 				if !temporary {
 					return "", newNoAvailableRouteError(req.Model)

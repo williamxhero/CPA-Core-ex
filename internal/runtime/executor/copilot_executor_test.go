@@ -34,14 +34,20 @@ func TestCopilotResponsesRoutesArePrivate(t *testing.T) {
 			input = `{"model":"claude-opus-5","contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
 		}
 		req := cliproxyexecutor.Request{Model: model, Payload: []byte(input)}
+		publicRequest := tr.HasRequestTransformer(source, tr.FormatOpenAIResponse)
+		publicStream := tr.HasStreamResponseTransformer(source, tr.FormatOpenAIResponse)
+		publicNonStream := tr.HasNonStreamResponseTransformer(source, tr.FormatOpenAIResponse)
+		publicBody := bytes.Clone(tr.TranslateRequest(source, tr.FormatOpenAIResponse, model, req.Payload, false))
 		p, err := e.prepare(context.Background(), auth, req, cliproxyexecutor.Options{SourceFormat: source}, false, false)
 		if err != nil || !ojson.GetBytesNoCopy(p.body, "input.0").Exists() {
 			t.Fatalf("Copilot %s to Responses did not translate: %v", source, err)
 		}
-		if tr.HasRequestTransformer(source, tr.FormatOpenAIResponse) || tr.HasStreamResponseTransformer(source, tr.FormatOpenAIResponse) || tr.HasNonStreamResponseTransformer(source, tr.FormatOpenAIResponse) {
-			t.Fatalf("private %s route was advertised globally", source)
+		if tr.HasRequestTransformer(source, tr.FormatOpenAIResponse) != publicRequest ||
+			tr.HasStreamResponseTransformer(source, tr.FormatOpenAIResponse) != publicStream ||
+			tr.HasNonStreamResponseTransformer(source, tr.FormatOpenAIResponse) != publicNonStream {
+			t.Fatalf("Copilot changed the globally advertised %s route", source)
 		}
-		if got := tr.TranslateRequest(source, tr.FormatOpenAIResponse, model, req.Payload, false); string(got) != input {
+		if got := tr.TranslateRequest(source, tr.FormatOpenAIResponse, model, req.Payload, false); !bytes.Equal(got, publicBody) {
 			t.Fatalf("default %s fallback changed: %s", source, got)
 		}
 	}

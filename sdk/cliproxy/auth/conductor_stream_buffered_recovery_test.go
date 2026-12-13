@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -172,202 +173,49 @@ func TestExecuteStreamBufferedRecoveryCrossProviderFallback(t *testing.T) {
 	}
 }
 
-func TestExecuteStreamBufferLimitStaysUnbufferedAcrossFailover(t *testing.T) {
-	const (
-		model = "stream-buffer-limit-sticky-model"
-		authA = "stream-buffer-limit-sticky-a"
-		authB = "stream-buffer-limit-sticky-b"
-	)
+func TestExecuteStreamBufferLimitReleasesSameAttempt(t *testing.T) {
+	const model = "stream-buffer-limit-model"
+	const authID = "stream-buffer-limit-auth"
 	manager := NewManager(nil, &FillFirstSelector{}, nil)
-	manager.SetRetryConfig(0, 0, 0)
 	manager.SetUpstreamErrorRetryLimit(-1)
-	for _, id := range []string{authA, authB} {
-		if _, errRegister := manager.Register(context.Background(), &Auth{ID: id, Provider: "codex", Status: StatusActive}); errRegister != nil {
-			t.Fatalf("Register(%s): %v", id, errRegister)
-		}
-		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
-		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
-	}
+	registerProviderRetryAuth(t, manager, &Auth{ID: authID, Provider: "codex", Status: StatusActive}, model)
 
-	var mu sync.Mutex
-	var attempts []string
-	oversized := strings.Repeat("x", (1<<20)/3)
+	var sends int
+	var frames []string
+	for i := 0; i < 4; i++ {
+		delta := strconv.Itoa(i) + strings.Repeat("x", defaultStreamRecoveryBufferLimit/3)
+		frames = append(frames, `data: {"type":"response.output_text.delta","delta":"`+delta+`"}`+"\n\n")
+	}
+	frames = append(frames, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
 	manager.RegisterExecutor(&customStreamMockExecutor{
 		identifier: "codex",
-		streamFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-			mu.Lock()
-			attempts = append(attempts, auth.ID)
-			n := len(attempts)
-			mu.Unlock()
-			chunks := make(chan cliproxyexecutor.StreamChunk, 8)
-			switch {
-			case n == 1 && auth.ID == authA:
-				// Hold-until-complete accumulates past 1MiB → buffer_limit.
-				for i := 0; i < 4; i++ {
-					chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.output_text.delta","delta":"` + oversized + `"}\n\n`)}
-				}
-				go func() {
-					<-ctx.Done()
-					close(chunks)
-				}()
-			default:
-				// Failover auth recovers. Sticky forceUnbuffered keeps this
-				// attempt from holding again (covered with ladder unit test).
-				_ = n
-				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"after-limit\"}}\n\n")}
-				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"sticky-unbuffered\"}\n\n")}
-				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")}
-				close(chunks)
+		streamFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			sends++
+			chunks := make(chan cliproxyexecutor.StreamChunk, len(frames))
+			for _, frame := range frames {
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(frame)}
 			}
+			close(chunks)
 			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
 		},
 	})
 
-	stream, errExecute := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
-	if errExecute != nil {
-		t.Fatalf("ExecuteStream(): %v", errExecute)
-	}
-	var payload strings.Builder
-	var streamErr error
-	for chunk := range stream.Chunks {
-		payload.Write(chunk.Payload)
-		if chunk.Err != nil {
-			streamErr = chunk.Err
-		}
-	}
-	if streamErr != nil {
-		t.Fatalf("sticky unbuffered recovery leaked terminal error: %v", streamErr)
-	}
-	got := payload.String()
-	if !strings.Contains(got, "sticky-unbuffered") {
-		t.Fatalf("expected recovered unbuffered payload, got %q", got)
-	}
-	mu.Lock()
-	gotAttempts := append([]string(nil), attempts...)
-	mu.Unlock()
-	if len(gotAttempts) < 2 {
-		t.Fatalf("attempts = %v, want same-auth unbuffered retry after buffer limit", gotAttempts)
-	}
-	if gotAttempts[0] != authA || gotAttempts[1] != authA {
-		t.Fatalf("attempts = %v, want %s then same-auth unbuffered retry (must not cool/hop away)", gotAttempts, authA)
-	}
-	// Issue #48: hold overflow is an internal recovery signal. Recording it as an
-	// upstream fault would cool the healthy auth and force a hop onto gated peers.
-	authState, okAuth := manager.GetByID(authA)
-	if !okAuth || authState == nil {
-		t.Fatal("authA missing after recovery")
-	}
-	if authState.Unavailable || !authState.NextRetryAfter.IsZero() {
-		t.Fatalf("buffer_limit cooled authA: unavailable=%v next_retry=%v", authState.Unavailable, authState.NextRetryAfter)
-	}
-}
-
-func TestExecuteStreamBufferLimitThenGatedAdmissionFailsClosed(t *testing.T) {
-	const (
-		model = "stream-buffer-limit-gated-model"
-		authA = "stream-buffer-limit-gated-a"
-		authB = "stream-buffer-limit-gated-b"
-	)
-	manager := NewManager(nil, &FillFirstSelector{}, nil)
-	manager.SetRetryConfig(0, 0, 0)
-	manager.SetUpstreamErrorRetryLimit(-1)
-	for _, id := range []string{authA, authB} {
-		if _, errRegister := manager.Register(context.Background(), &Auth{ID: id, Provider: "codex", Status: StatusActive}); errRegister != nil {
-			t.Fatalf("Register(%s): %v", id, errRegister)
-		}
-		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
-		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
-	}
-
-	var mu sync.Mutex
-	var attempts []string
-	oversized := strings.Repeat("x", (1<<20)/3)
-	manager.RegisterExecutor(&customStreamMockExecutor{
-		identifier: "codex",
-		streamFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-			mu.Lock()
-			attempts = append(attempts, auth.ID)
-			n := len(attempts)
-			mu.Unlock()
-			if opts.Metadata == nil {
-				opts.Metadata = map[string]any{}
-			}
-			opts.Metadata[cliproxyexecutor.SelectedAuthMetadataKey] = auth.ID
-			if auth.ID == authB {
-				return nil, &cliproxyexecutor.InferenceAdmissionError{}
-			}
-			chunks := make(chan cliproxyexecutor.StreamChunk, 8)
-			switch {
-			case n == 1 && auth.ID == authA:
-				for i := 0; i < 4; i++ {
-					chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.output_text.delta","delta":"` + oversized + `"}\n\n`)}
-				}
-				go func() {
-					<-ctx.Done()
-					close(chunks)
-				}()
-				return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
-			case auth.ID == authA:
-				// Same-auth unbuffered retry after buffer_limit; fail so recovery
-				// can move to the gated credential and then fail closed.
-				chunks <- cliproxyexecutor.StreamChunk{Err: errors.New("stream disconnected before completion: stream closed before response.completed")}
-				close(chunks)
-				return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
-			default:
-				t.Errorf("unexpected auth %s attempt %d", auth.ID, n)
-				close(chunks)
-				return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
-			}
-		},
-	})
-
 	meta := map[string]any{}
-	stream, errExecute := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{
-		Stream:   true,
-		Metadata: meta,
-	})
-	if errExecute != nil {
-		// Fail-closed may surface before a stream handle is returned.
-		if !cliproxyexecutor.IsInferenceAdmissionError(errExecute) &&
-			!strings.Contains(strings.ToLower(errExecute.Error()), "admission") &&
-			!strings.Contains(strings.ToLower(errExecute.Error()), "auth") {
-			t.Fatalf("ExecuteStream(): %v", errExecute)
-		}
-	} else {
-		var streamErr error
-		for chunk := range stream.Chunks {
-			if chunk.Err != nil {
-				streamErr = chunk.Err
-			}
-		}
-		if streamErr == nil {
-			t.Fatal("expected terminal failure after buffer limit + gated admission")
-		}
-		if !strings.Contains(strings.ToLower(streamErr.Error()), "admission") &&
-			!strings.Contains(strings.ToLower(streamErr.Error()), "auth") &&
-			!strings.Contains(strings.ToLower(streamErr.Error()), "stream_recovery_buffer_limit") &&
-			!strings.Contains(strings.ToLower(streamErr.Error()), "stream disconnected") {
-			t.Fatalf("terminal error = %v, want admission/auth/buffer-limit failure", streamErr)
-		}
+	stream, err := manager.ExecuteStream(t.Context(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true, Metadata: meta})
+	if err != nil {
+		t.Fatalf("ExecuteStream: %v", err)
 	}
-	mu.Lock()
-	gotAttempts := append([]string(nil), attempts...)
-	mu.Unlock()
-	authACount := 0
-	for _, id := range gotAttempts {
-		if id == authA {
-			authACount++
-		}
-	}
-	if authACount < 2 {
-		t.Fatalf("authA attempts = %d in %v, want buffered then unbuffered same-auth retry", authACount, gotAttempts)
-	}
-	if len(gotAttempts) < 3 || gotAttempts[0] != authA {
-		t.Fatalf("attempts = %v, want authA (buffered), authA (unbuffered), then gated failover", gotAttempts)
+	payload, streamErr := drainProviderRetryStream(t, stream)
+	if streamErr != nil || sends != 1 || payload != strings.Join(frames, "") {
+		t.Fatalf("sends=%d payload bytes=%d stream error=%v", sends, len(payload), streamErr)
 	}
 	state := streamReplayStateFromMetadata(meta)
 	if state == nil || !state.forceUnbuffered.Load() {
-		t.Fatal("metadata must retain sticky forceUnbuffered after buffer limit")
+		t.Fatal("buffer release must retain unbuffered mode for this request")
+	}
+	credential, _ := manager.GetByID(authID)
+	if credential == nil || credential.Unavailable || !credential.NextRetryAfter.IsZero() {
+		t.Fatalf("buffer release affected credential availability: %+v", credential)
 	}
 }
 
@@ -387,6 +235,7 @@ func TestExecuteStreamReusesStickyStateAcrossBootstrapRetry(t *testing.T) {
 
 	var mu sync.Mutex
 	var attempts []string
+	finishSecond := make(chan struct{})
 	oversized := strings.Repeat("x", (1<<20)/3)
 	manager.RegisterExecutor(&customStreamMockExecutor{
 		identifier: "codex",
@@ -398,29 +247,23 @@ func TestExecuteStreamReusesStickyStateAcrossBootstrapRetry(t *testing.T) {
 			chunks := make(chan cliproxyexecutor.StreamChunk, 8)
 			switch {
 			case n == 1:
-				// First top-level call: overflow the hold buffer.
+				// First call releases its hold buffer and keeps the original stream.
 				for i := 0; i < 4; i++ {
 					chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.output_text.delta","delta":"` + oversized + `"}\n\n`)}
 				}
-				go func() {
-					<-ctx.Done()
-					close(chunks)
-				}()
-			case n == 2:
-				// Same-call unbuffered recovery after buffer_limit.
-				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"first-ok\"}}\n\n")}
 				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"first-ok\"}\n\n")}
 				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")}
 				close(chunks)
 			default:
-				// Second top-level ExecuteStream (HTTP bootstrap retry) must start
-				// unbuffered via Metadata. Oversized deltas would re-trigger
-				// buffer_limit if hold-until-complete were wrongly restored.
-				for i := 0; i < 4; i++ {
-					chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.output_text.delta","delta":"` + oversized + `"}\n\n`)}
-				}
-				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")}
-				close(chunks)
+				chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"second-ok\"}\n\n")}
+				go func() {
+					defer close(chunks)
+					select {
+					case <-ctx.Done():
+					case <-finishSecond:
+						chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")}
+					}
+				}()
 			}
 			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
 		},
@@ -452,13 +295,24 @@ func TestExecuteStreamReusesStickyStateAcrossBootstrapRetry(t *testing.T) {
 		t.Fatal("first ExecuteStream must persist forceUnbuffered on Metadata")
 	}
 
-	stream, errExecute = manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, errExecute = manager.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{
 		Stream:   true,
 		Metadata: meta,
 	})
 	if errExecute != nil {
 		t.Fatalf("bootstrap ExecuteStream(): %v", errExecute)
 	}
+	select {
+	case chunk, ok := <-stream.Chunks:
+		if !ok || chunk.Err != nil || !strings.Contains(string(chunk.Payload), "second-ok") {
+			t.Fatalf("second call did not release its delta before completion: %+v", chunk)
+		}
+	case <-ctx.Done():
+		t.Fatal("second call entered hold-until-complete again")
+	}
+	close(finishSecond)
 	var secondErr error
 	for chunk := range stream.Chunks {
 		if chunk.Err != nil {
@@ -471,8 +325,8 @@ func TestExecuteStreamReusesStickyStateAcrossBootstrapRetry(t *testing.T) {
 	mu.Lock()
 	gotAttempts := append([]string(nil), attempts...)
 	mu.Unlock()
-	if len(gotAttempts) < 3 {
-		t.Fatalf("attempts = %v, want first overflow, same-call recovery, then bootstrap reuse", gotAttempts)
+	if len(gotAttempts) != 2 {
+		t.Fatalf("attempts = %v, want one send per call", gotAttempts)
 	}
 }
 

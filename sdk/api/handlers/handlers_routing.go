@@ -117,11 +117,14 @@ func (h *BaseAPIHandler) decisionsModelProviders(model, forcedProvider string) (
 	if h.AuthManager.HomeEnabled() {
 		return []string{"home"}, nil
 	}
-	if provider := strings.ToLower(strings.TrimSpace(forcedProvider)); provider != "" {
-		// Auth selection checks Decisions support within the forced provider.
-		return []string{provider}, nil
-	}
-	if providers := h.AuthManager.DecisionsProvidersForModel(model); len(providers) != 0 {
+	providers := h.AuthManager.DecisionsProvidersForModel(model)
+	if forced := strings.ToLower(strings.TrimSpace(forcedProvider)); forced != "" {
+		for _, provider := range providers {
+			if provider == forced {
+				return []string{forced}, nil
+			}
+		}
+	} else if len(providers) != 0 {
 		return providers, nil
 	}
 	return nil, &interfaces.ErrorMessage{StatusCode: http.StatusNotFound, Error: errors.New("no account supports /v1/decisions for the requested model")}

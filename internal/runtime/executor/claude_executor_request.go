@@ -1079,7 +1079,12 @@ func (claudeEntitlementError) IsCredentialScoped() bool {
 type claudeRateLimitError struct {
 	statusErr
 	credentialScoped bool
+	quotaExhausted   bool
 	headers          http.Header
+}
+
+func (e *claudeRateLimitError) IsQuotaExhausted() bool {
+	return e != nil && e.quotaExhausted
 }
 
 // Headers returns a copy of the upstream anthropic-ratelimit-* response headers
@@ -1145,10 +1150,12 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 	}
 	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
 	if statusCode == http.StatusTooManyRequests {
-		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
+		sharedQuota := helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers)
+		if !modelLevelCooling && sharedQuota {
 			return &claudeRateLimitError{
 				statusErr:        err,
 				credentialScoped: true,
+				quotaExhausted:   true,
 				headers:          extractClaudeRateLimitHeaders(headers),
 			}
 		}
@@ -1159,6 +1166,7 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 		return &claudeRateLimitError{
 			statusErr:        err,
 			credentialScoped: false,
+			quotaExhausted:   sharedQuota || helps.ClaudeHeadersIndicateModelQuotaRejection(headers),
 			headers:          extractClaudeRateLimitHeaders(headers),
 		}
 	}

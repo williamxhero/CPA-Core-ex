@@ -68,7 +68,9 @@ func TestExecuteStreamQuotaFailurePreservesCooldownAndScope(t *testing.T) {
 					},
 				})
 				before := time.Now()
-				result, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+				result, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{
+					Stream: true, Metadata: map[string]any{"stream_replay_side_effects_committed": true},
+				})
 				if errStream != nil {
 					t.Fatalf("ExecuteStream() error = %v", errStream)
 				}

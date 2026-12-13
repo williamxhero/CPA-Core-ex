@@ -66,14 +66,24 @@ func (m *Manager) snapshotPluginScheduler() (PluginScheduler, bool) {
 	m.mu.RLock()
 	scheduler := m.pluginScheduler
 	m.mu.RUnlock()
+	if _, hostOwnsPriority := scheduler.(pluginSchedulerPriorityPool); hostOwnsPriority {
+		// The host narrows the pool for each plugin. Keep all tiers available to
+		// a later plugin in the chain or a replacement after live reload.
+		return scheduler, true
+	}
 	return scheduler, pluginSchedulerWantsAcrossPriorities(scheduler)
 }
 
 // PluginSchedulerWantsAcrossPriorities reports whether the configured plugin scheduler
 // opted into receiving candidates across all priority tiers.
 func (m *Manager) PluginSchedulerWantsAcrossPriorities() bool {
-	_, wants := m.snapshotPluginScheduler()
-	return wants
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	scheduler := m.pluginScheduler
+	m.mu.RUnlock()
+	return pluginSchedulerWantsAcrossPriorities(scheduler)
 }
 
 func isBuiltInSelector(selector Selector) bool {
@@ -97,9 +107,16 @@ func (m *Manager) withRequestCandidateEpochs(ctx context.Context, providers []st
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	reg := registry.GetGlobalRegistry()
 	epochs := make(map[string]uint64)
+	lazyCatalog := m.lazyAntigravityCatalogEnabled()
 	m.mu.RLock()
 	for _, auth := range m.auths {
-		if m.mixedCandidateEligibleLocked(auth, providerSet, eligibility, reg, model) {
+		catalogModel := model
+		if lazyCatalog && executorKeyFromAuth(auth) == "antigravity" {
+			// Existing accounts may discover this model while the request is active.
+			// Selection still verifies the published model and original epoch.
+			catalogModel = ""
+		}
+		if m.mixedCandidateEligibleLocked(auth, providerSet, eligibility, reg, catalogModel) {
 			epochs[auth.ID] = auth.RegistrationEpoch
 		}
 	}

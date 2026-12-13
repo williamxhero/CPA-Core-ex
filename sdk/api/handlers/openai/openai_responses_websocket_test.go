@@ -1096,10 +1096,14 @@ func (e *websocketPinnedFailoverExecutor) ExecuteStream(_ context.Context, auth 
 	e.mu.Unlock()
 
 	if authID == "auth-a" && call == 2 {
+		message := fmt.Sprintf(`{"error":{"message":"credential failed","status":%d}}`, e.failStatus)
+		if e.failStatus == http.StatusTooManyRequests {
+			message = `{"error":{"code":"insufficient_quota","message":"quota exhausted","status":429}}`
+		}
 		chunks := make(chan coreexecutor.StreamChunk, 1)
 		chunks <- coreexecutor.StreamChunk{Err: websocketPinnedFailoverStatusError{
 			status: e.failStatus,
-			msg:    fmt.Sprintf(`{"error":{"message":"credential failed","status":%d}}`, e.failStatus),
+			msg:    message,
 		}}
 		close(chunks)
 		return &coreexecutor.StreamResult{Chunks: chunks}, nil
@@ -2757,7 +2761,7 @@ func TestShouldExposeResponsesUpstreamError(t *testing.T) {
 		{status: http.StatusUnprocessableEntity, want: true},
 		{status: http.StatusUnauthorized},
 		{status: http.StatusRequestTimeout},
-		{status: http.StatusTooManyRequests},
+		{status: http.StatusTooManyRequests, want: true},
 		{status: http.StatusInternalServerError},
 	}
 

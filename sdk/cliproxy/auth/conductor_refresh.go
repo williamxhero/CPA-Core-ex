@@ -1708,6 +1708,9 @@ func (m *Manager) RefreshExpiredAntigravityForDiscovery(ctx context.Context, a *
 	if a == nil || !strings.EqualFold(a.Provider, "antigravity") || m.antigravityRefreshPolicy(a).mode != "lazy" {
 		return nil, errors.New("not a lazy Antigravity credential")
 	}
+	if errCtx := ctx.Err(); errCtx != nil {
+		return nil, errCtx
+	}
 	ctx = context.WithValue(ctx, lazyCatalogRefreshKey{}, true)
 	return m.refreshAuthForRequestAtEpoch(ctx, a.ID, "", a.RegistrationEpoch)
 }
@@ -2462,6 +2465,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			m.mu.Unlock()
 			return err
 		}
+		current.ConsecutiveRenewalFailures++
 		terminalRefresh := isTerminalRefreshError(current, err)
 		uncertainRefresh := isUncertainRefreshError(err)
 		sanitizedRefreshErr := sanitizeRenewalError(current, err)

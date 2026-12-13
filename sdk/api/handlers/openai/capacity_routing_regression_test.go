@@ -546,10 +546,10 @@ func TestCapacityRoutingCommittedResponseDoesNotReplay(t *testing.T) {
 	}
 }
 
-func TestCapacityRoutingBootstrapBudgetDoesNotReplay(t *testing.T) {
+func TestCapacityRoutingLongPreambleExhaustedCredentialBudget(t *testing.T) {
 	for _, transport := range []string{"sse", "ws"} {
 		t.Run(transport, func(t *testing.T) {
-			f := newCapacityRouteFixture(t, transport, 3, func(key string) (int, []string) {
+			f := newCapacityRouteFixture(t, transport, 1, func(key string) (int, []string) {
 				if key != "a" {
 					return 200, capacityRouteSuccess()
 				}
@@ -560,8 +560,11 @@ func TestCapacityRoutingBootstrapBudgetDoesNotReplay(t *testing.T) {
 				return 200, append(events, capacityRouteError)
 			})
 			_, body := f.request(transport)
-			if !strings.Contains(body, "budget-committed") || !strings.Contains(body, "server_is_overloaded") || strings.Contains(body, "success-marker") {
-				t.Fatalf("budget terminal missing or replayed: %s", body)
+			if !strings.Contains(body, "server_is_overloaded") || strings.Contains(body, "success-marker") {
+				t.Fatalf("explicit terminal missing or replayed: %s", body)
+			}
+			if transport == "sse" && strings.Contains(body, "budget-committed") {
+				t.Fatalf("HTTP delivered startup metadata from the failed attempt: %s", body)
 			}
 			f.assertAttempts("a")
 		})

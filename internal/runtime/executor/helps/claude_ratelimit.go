@@ -51,6 +51,16 @@ func isClaudeWindowAllowed(status string) bool {
 	return status == "allowed" || status == "allowed_warning"
 }
 
+// ClaudeHeadersIndicateModelQuotaRejection detects a rejected overage window
+// whose shared subscription windows are still usable.
+func ClaudeHeadersIndicateModelQuotaRejection(headers http.Header) bool {
+	status := func(window string) string {
+		return strings.ToLower(strings.TrimSpace(getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-"+window+"Status")))
+	}
+	unified := status("")
+	return unified == "rejected" && isOverageOrFableOnlyRejection(headers, unified, status("5h-"), status("7d-"), status("7d_oi-"))
+}
+
 func isOverageOrFableOnlyRejection(headers http.Header, unifiedStatus, status5h, status7d, status7dOI string) bool {
 	if status5h == "rejected" || status7d == "rejected" {
 		return false

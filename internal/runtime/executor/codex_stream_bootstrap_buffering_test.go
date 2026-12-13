@@ -47,12 +47,12 @@ func codexTestAuth(baseURL string) *cliproxyauth.Auth {
 
 func codexTestRequest() (cliproxyexecutor.Request, cliproxyexecutor.Options) {
 	return cliproxyexecutor.Request{
-			Model:   "gpt-5.6-terra",
-			Payload: []byte(`{"model":"gpt-5.6-terra","input":"hello"}`),
-		}, cliproxyexecutor.Options{
-			SourceFormat: sdktranslator.FromString("openai-response"),
-			Stream:       true,
-		}
+		Model:   "gpt-5.6-terra",
+		Payload: []byte(`{"model":"gpt-5.6-terra","input":"hello"}`),
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("openai-response"),
+		Stream:       true,
+	}
 }
 
 // codexSSEServer streams the supplied event payloads as an HTTP 200 SSE response.
@@ -93,11 +93,11 @@ func codexWebsocketServer(t *testing.T, frames ...string) *httptest.Server {
 
 func codexWebsocketRequest() (cliproxyexecutor.Request, cliproxyexecutor.Options) {
 	return cliproxyexecutor.Request{
-			Model:   "gpt-5.6-terra",
-			Payload: []byte(`{"model":"gpt-5.6-terra","input":[{"type":"message","role":"user","content":"hello"}]}`),
-		}, cliproxyexecutor.Options{
-			SourceFormat: sdktranslator.FromString("openai-response"),
-		}
+		Model:   "gpt-5.6-terra",
+		Payload: []byte(`{"model":"gpt-5.6-terra","input":[{"type":"message","role":"user","content":"hello"}]}`),
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("openai-response"),
+	}
 }
 
 // drainChunks collects every payload and the first error from a stream result.
@@ -1965,7 +1965,7 @@ func TestCodexBillingQuotaBootstrapFailoverAndTimeout(t *testing.T) {
 	const billingErrorFrame = `{"type":"error","sequence_number":2,"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"Your credit balance is too low to access the API.","param":null}}`
 	const billingFailedFrame = `{"type":"response.failed","sequence_number":2,"response":{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"Your credit balance is too low to access the API.","param":null}}}`
 
-	t.Run("sse_billing_error_directly_after_timeout_delivers_in_stream", func(t *testing.T) {
+	t.Run("sse_billing_error_directly_after_timeout_keeps_timeout", func(t *testing.T) {
 		t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 		clock := withMockClock(t, t0)
 
@@ -2000,23 +2000,12 @@ func TestCodexBillingQuotaBootstrapFailoverAndTimeout(t *testing.T) {
 		exec := NewCodexExecutor(codexBufferingConfigWithTimeout(true, "10s"))
 		req, opts := codexTestRequest()
 		result, err := exec.ExecuteStream(context.Background(), codexTestAuth(srv.URL), req, opts)
-		if err != nil {
-			t.Fatalf("expected timed-out bootstrap billing error to be delivered in-stream, got direct err=%v", err)
-		}
-		_, streamErr := drainChunks(result)
-		if streamErr == nil {
-			t.Fatal("expected in-stream billing error after timeout")
-		}
-		if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
-			t.Fatalf("status code = %d, want 429", got)
-		}
-		var scoped interface{ IsCredentialScoped() bool }
-		if !errors.As(streamErr, &scoped) || !scoped.IsCredentialScoped() {
-			t.Fatalf("in-stream billing error must remain credential-scoped: %v", streamErr)
+		if result != nil || err == nil || statusCodeFromTestError(t, err) != http.StatusGatewayTimeout {
+			t.Fatalf("expected bootstrap timeout before delivering a late billing error, got stream=%v err=%v", result, err)
 		}
 	})
 
-	t.Run("ws_billing_error_directly_after_timeout_delivers_in_stream", func(t *testing.T) {
+	t.Run("ws_billing_error_directly_after_timeout_keeps_timeout", func(t *testing.T) {
 		t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 		clock := withMockClock(t, t0)
 
@@ -2054,19 +2043,8 @@ func TestCodexBillingQuotaBootstrapFailoverAndTimeout(t *testing.T) {
 		exec := NewCodexWebsocketsExecutor(codexBufferingConfigWithTimeout(true, "10s"))
 		req, opts := codexWebsocketRequest()
 		result, err := exec.ExecuteStream(context.Background(), codexTestAuth(srv.URL), req, opts)
-		if err != nil {
-			t.Fatalf("expected timed-out bootstrap billing error to be delivered in-stream, got direct err=%v", err)
-		}
-		_, streamErr := drainChunks(result)
-		if streamErr == nil {
-			t.Fatal("expected in-stream billing error after timeout")
-		}
-		if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
-			t.Fatalf("status code = %d, want 429", got)
-		}
-		var scoped interface{ IsCredentialScoped() bool }
-		if !errors.As(streamErr, &scoped) || !scoped.IsCredentialScoped() {
-			t.Fatalf("in-stream billing error must remain credential-scoped: %v", streamErr)
+		if result != nil || err == nil || statusCodeFromTestError(t, err) != http.StatusGatewayTimeout {
+			t.Fatalf("expected bootstrap timeout before delivering a late billing error, got stream=%v err=%v", result, err)
 		}
 	})
 

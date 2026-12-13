@@ -166,8 +166,7 @@ func claudeDeterministicUUIDv4(seed string) string {
 	digest := sha256.Sum256([]byte(seed))
 	digest[6] = (digest[6] & 0x0f) | 0x40 // RFC 4122 Version 4
 	digest[8] = (digest[8] & 0x3f) | 0x80 // RFC 4122 Variant
-	var id uuid.UUID
-	copy(id[:], digest[:16])
+	id := uuid.UUID(digest[:16])
 	return id.String()
 }
 

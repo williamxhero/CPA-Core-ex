@@ -576,6 +576,14 @@ unaryLegLoop:
 					multiLeg = true
 					break unaryLegLoop
 				}
+				if !isContinuationLeg && !e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) {
+					if exhausted := antigravityHTTPResourceExhausted(ctx, httpResp, bodyBytes); exhausted != nil {
+						helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+						helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+						err = exhausted
+						return resp, err
+					}
+				}
 				var (
 					retryable  bool
 					retryAfter *time.Duration

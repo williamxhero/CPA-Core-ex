@@ -234,6 +234,7 @@ func TestTUIStandaloneKeepsEmbeddedServerUpWhileAttached(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), tuiExitDeadline)
 	defer cancel()
 	command, stdout, stderr := newServerExitCommandWithInput(ctx, dir, nil, "--config", configPath, "--tui", "--standalone", "--local-model")
+	useServerExitTestConsole(command)
 	if errStart := command.Start(); errStart != nil {
 		t.Fatal(errStart)
 	}

@@ -140,7 +140,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, errFinal
 	}
 	body = upstreamBody
-	cliproxyauth.ObservePilotReplayPayload(ctx, upstreamBody)
+	httpReq = httpReq.WithContext(cliproxyauth.WithPilotReplayPayload(httpReq.Context(), upstreamBody))
 	upstreamModel := strings.TrimSpace(doc.Get("model").String())
 	if upstreamModel != "" && upstreamModel != baseModel {
 		reporter.SetUpstreamModel(upstreamModel)
@@ -199,12 +199,6 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
 	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
-	// Count raw startup lines even when the translator emits nothing for them.
-	pilotStartup := pilot
-	pilotLines, pilotBytes := 0, 0
-	startupLimit := func() error {
-		return &cliproxyauth.Error{Code: "stream_recovery_buffer_limit", Message: "stream startup exceeded buffering limit", HTTPStatus: http.StatusInsufficientStorage}
-	}
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time
 	if buffering && !pilot {
@@ -255,26 +249,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	exhaustedReason := ""
 
 	scanner := helps.NewCodexSSEScanner(ctx, httpResp.Body, 52_428_800) // 50MB
-	scanner.SetOnLine(func(rawLine []byte) {
-		if !pilot {
+	if !pilot {
+		scanner.SetOnLine(func(rawLine []byte) {
 			helps.AppendAPIResponseChunk(ctx, e.cfg, rawLine)
-		}
-		if pilotStartup {
-			pilotLines++
-			pilotBytes += len(rawLine)
-		}
-	})
-	pilotCapReached := func() bool {
-		return pilotStartup && (pilotLines > codexBootstrapMaxBufferedFrames || pilotBytes > codexBootstrapMaxBufferedBytes)
+		})
 	}
-	if buffering || pilot {
-		scanner.SetBudgetChecker(func(line []byte, heldLines, heldBytes int) bool {
-			if pilotCapReached() {
-				return true
-			}
-			if !buffering {
-				return false
-			}
+	if buffering {
+		scanner.SetBudgetChecker(func(_ []byte, heldLines, heldBytes int) bool {
 			timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
 			if bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout {
 				budgetExhausted = true
@@ -329,10 +310,6 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	sawOutputDelta := false
 	if buffering {
 		for scanner.Scan() {
-			if pilotCapReached() {
-				closeBootstrapBody()
-				return nil, startupLimit()
-			}
 			if bootstrapTimedOut.Load() {
 				closeBootstrapBody()
 				errTimeout := newCodexBootstrapTimeoutError()
@@ -349,12 +326,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				return nil, errTimeout
 			}
 			if budgetExhausted {
-				if pilot {
-					closeBootstrapBody()
-					return nil, startupLimit()
-				}
+				// Resume the scanner's partially assembled SSE event in the live stream.
 				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhaustedReason, bufferedFrames, bufferedBytes, nowCodexBootstrap().Sub(bootstrapStart))
-				initialChunks = nil
 				streamStarted = true
 				break
 			}
@@ -433,7 +406,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 				if isCodexBootstrapBufferableEvent(eventType, data) {
 					isHandshake = true
-				} else if pilotStartup {
+				} else if pilot {
 					cliproxyauth.ObservePilotCodexOutput(ctx, eventType, data)
 				}
 				switch eventType {
@@ -492,16 +465,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				} else {
 					exhausted = "byte budget"
 				}
-				if pilot {
-					closeBootstrapBody()
-					return nil, startupLimit()
-				}
+				// Forward this frame with the retained preamble on the existing connection.
 				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhausted, bufferedFrames, bufferedBytes, timeSinceStart)
 			}
 
-			if !isHandshake || terminalSuccess {
-				pilotStartup = false
-			}
 			initialChunks = chunks
 			streamStarted = true
 			if terminalSuccess {
@@ -509,9 +476,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 			break
 		}
-		if !pilotStartup {
-			scanner.SetBudgetChecker(nil)
-		}
+		scanner.SetBudgetChecker(nil)
 
 		if !streamStarted && bootstrapTerminalErr == nil {
 			closeBootstrapBody()
@@ -597,15 +562,6 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		defer close(out)
 		defer closeBody(httpResp.Body)
 		for scanner.Scan() {
-			if pilotCapReached() {
-				errLimit := startupLimit()
-				reporter.PublishFailure(ctx, errLimit)
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: errLimit}:
-				case <-ctx.Done():
-				}
-				return
-			}
 			line := scanner.Bytes()
 			var translatedLine []byte
 			terminalSuccess := false
@@ -640,10 +596,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 					return
 				}
-				if pilotStartup && !isCodexBootstrapBufferableEvent(eventType, data) {
-					pilotStartup = false
-					scanner.SetBudgetChecker(nil)
-					// The Chat translator can drop events for upstream tool execution.
+				if pilot && !isCodexBootstrapBufferableEvent(eventType, data) {
+					// The Chat translator can drop hosted-tool events even after model output.
 					cliproxyauth.ObservePilotCodexOutput(ctx, eventType, data)
 				}
 				if helps.HasMeaningfulCodexOutputDelta(data) {

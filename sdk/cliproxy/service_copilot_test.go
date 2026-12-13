@@ -547,11 +547,11 @@ func TestCopilotPublicModelsShareModelCooldown(t *testing.T) {
 				if !ok || len(current.ModelStates) != 1 || current.ModelStates[public] == nil {
 					t.Fatalf("want only model state %q, got %+v", public, current)
 				}
-				if state := current.ModelStates[public]; !state.Unavailable || !state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.NextRetryAfter.After(time.Now()) {
+				if state := current.ModelStates[public]; !state.Unavailable || state.Quota.Exceeded || !state.NextRetryAfter.After(time.Now()) {
 					t.Fatalf("expected active model-level cooldown, got %+v", state)
 				}
 				for _, id := range ids {
-					if !reg.IsModelSuspendedForClient(auth.ID, id) || !reg.IsModelQuotaExceededForClient(auth.ID, id) {
+					if !reg.IsModelSuspendedForClient(auth.ID, id) || reg.IsModelQuotaExceededForClient(auth.ID, id) {
 						t.Fatalf("registry did not project cooldown onto %s", id)
 					}
 				}
@@ -579,7 +579,9 @@ func TestCopilotPublicModelsShareModelCooldown(t *testing.T) {
 				}
 			}
 
-			manager.MarkResult(ctx, coreauth.Result{AuthID: auth.ID, Provider: copilot.Provider, Model: native, Error: &coreauth.Error{HTTPStatus: http.StatusTooManyRequests}})
+			cooldown := time.Minute
+			manager.MarkResult(ctx, coreauth.Result{AuthID: auth.ID, Provider: copilot.Provider, Model: native,
+				Error: &coreauth.Error{Code: coreauth.ErrorCodeTransientRateLimit, HTTPStatus: http.StatusTooManyRequests}, RetryAfter: &cooldown})
 			current, _ = manager.GetByID(auth.ID)
 			if !service.refreshModelRegistrationForAuth(current) {
 				t.Fatal("failed to republish Copilot catalog with legacy state")
@@ -631,7 +633,7 @@ func TestCopilotRemovedNativeCooldownDoesNotFollowReusedAlias(t *testing.T) {
 		t.Fatalf("alpha request = %+v, upstream calls = %v, want a 429 from alpha", errMsg, calls)
 	}
 	current, _ := manager.GetByID(auth.ID)
-	if state := current.ModelStates[alpha]; len(current.ModelStates) != 1 || state == nil || !state.Unavailable || !state.Quota.Exceeded {
+	if state := current.ModelStates[alpha]; len(current.ModelStates) != 1 || state == nil || !state.Unavailable || state.Quota.Exceeded {
 		t.Fatalf("want native alpha in cooldown, got %+v", current.ModelStates)
 	}
 

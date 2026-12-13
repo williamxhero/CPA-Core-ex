@@ -467,7 +467,6 @@ func TestProviderSchedulingAntigravityAlternateBeforeWaitAtRoundBoundary(t *test
 						_, _ = io.WriteString(w, scheduledAntigravity429Body)
 					}, providers...)
 					f.manager.SetRetryConfig(test.retries, 3*time.Second, 1)
-					f.manager.SetUpstreamErrorRetryLimit(1)
 					if homeRouting {
 						cfg := *f.cfg
 						cfg.Home.Enabled = true

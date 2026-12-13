@@ -85,11 +85,11 @@ func TestIssue7017TurnRateLimitHeaderFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("huge retry-after seconds clamp", func(t *testing.T) {
+	t.Run("unrepresentable retry-after is ignored", func(t *testing.T) {
 		err := newCodexStatusErrWithHeaders(http.StatusTooManyRequests, http.Header{"Retry-After": []string{"18446744074"}}, []byte(issue7017TurnRateLimitBody))
 		retry := err.RetryAfter()
-		if retry == nil || *retry <= 0 {
-			t.Fatalf("huge Retry-After must clamp to a large positive duration, got %v", retry)
+		if retry != nil {
+			t.Fatalf("unrepresentable Retry-After must be ignored, got %v", retry)
 		}
 	})
 

@@ -2990,7 +2990,7 @@ func (s *Service) antigravityModelsForHintsWithConfig(auth *coreauth.Auth, hints
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	staticModels := registry.GetAntigravityModels()
+	staticModels := registry.AntigravityArgonCatalog(registry.GetAntigravityModels(), hints.ModelIDs)
 	models := filterAntigravityModels(staticModels, hints)
 	excluded := coreauth.AntigravityExcludedModels(auth, cfg)
 	mode := helps.AntigravityAuthMode(auth)
@@ -2999,6 +2999,9 @@ func (s *Service) antigravityModelsForHintsWithConfig(auth *coreauth.Auth, hints
 	models = synthesizeAntigravityDeprecatedModelInfos(models, staticModels, hints, excluded...)
 	models = applyAntigravityFetchedModelCapabilities(models, hints)
 	models = applyExcludedModels(models, excluded)
+	if !cfg.Home.Enabled {
+		models = applyExcludedModels(registry.WithAntigravityArgonFamily(models), excluded)
+	}
 	models = applyOAuthModelAliasForAuth(cfg, "antigravity", auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels("antigravity", models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)

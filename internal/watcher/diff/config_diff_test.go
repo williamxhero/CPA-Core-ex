@@ -993,4 +993,4 @@ func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {
 	if noDiff := BuildConfigChangeDetails(emptyNil, emptySlice); len(noDiff) != 0 {
 		t.Fatalf("expected no diff between nil and empty RequestScopedErrors slices, got %v", noDiff)
 	}
-}}
+}

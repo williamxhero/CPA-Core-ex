@@ -223,8 +223,7 @@ func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
 	if errParse != nil || seconds <= 0 {
 		t.Fatalf("Retry-After = %q, want positive integer seconds", rec.Header().Get("Retry-After"))
 	}
-	wantDelay := (time.Duration(seconds) * time.Second).String()
-	wantMessage := "Rate limit reached. Quota will reset after 2h. (retry after " + wantDelay + ")"
+	wantMessage := "Rate limit reached. Quota will reset after 2h."
 	if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
 		t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 	}

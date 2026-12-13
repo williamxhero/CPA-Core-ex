@@ -890,12 +890,17 @@ type gatedCodexExecutor struct {
 	pingGate <-chan struct{}
 }
 
-func (e *gatedCodexExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
-	ch := make(chan coreexecutor.StreamChunk, 2)
+func (e *gatedCodexExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	ch := make(chan coreexecutor.StreamChunk, 3)
 	ch <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"response.created","response":{"id":"resp_outer"}}`)}
+	ch <- coreexecutor.StreamChunk{Payload: []byte("{\"type\":\"response.output_text.delta\",\"delta\":\"outer\"}")}
 	go func() {
 		defer close(ch)
-		<-e.pingGate
+		select {
+		case <-e.pingGate:
+		case <-ctx.Done():
+			return
+		}
 		ch <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"response.completed","response":{"id":"resp_outer"}}`)}
 	}()
 	return &coreexecutor.StreamResult{Chunks: ch}, nil
@@ -913,6 +918,7 @@ func TestResponsesWebsocketOuterReturnDoesNotCancelConcurrentNestedWaitPing(t *t
 	var pingObserved atomic.Bool
 
 	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetRetryConfig(0, 0, 0)
 	manager.RegisterExecutor(&gatedCodexExecutor{
 		pingGate: pingAfterOuterReturn,
 	})
@@ -941,7 +947,7 @@ func TestResponsesWebsocketOuterReturnDoesNotCancelConcurrentNestedWaitPing(t *t
 
 	var nestedPolls atomic.Int32
 	manager.SetPluginScheduler(&sseContinuityScheduler{
-		continuityFn: func(_ context.Context, req pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
+		continuityFn: func(ctx context.Context, req pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
 			if nestedPolls.Add(1) == 1 {
 				return pluginapi.SchedulerContinuityResponse{
 					Decision:       pluginapi.SchedulerContinuityWait,
@@ -955,7 +961,11 @@ func TestResponsesWebsocketOuterReturnDoesNotCancelConcurrentNestedWaitPing(t *t
 			default:
 				close(nestedWaitEntered)
 			}
-			<-releaseNestedWait
+			select {
+			case <-releaseNestedWait:
+			case <-ctx.Done():
+				return pluginapi.SchedulerContinuityResponse{}, false, ctx.Err()
+			}
 			return pluginapi.SchedulerContinuityResponse{Decision: pluginapi.SchedulerContinuityDisabled}, true, nil
 		},
 	})
@@ -981,7 +991,10 @@ func TestResponsesWebsocketOuterReturnDoesNotCancelConcurrentNestedWaitPing(t *t
 					SkipInterceptorPluginID: "self",
 				})
 			}()
-			<-nestedWaitEntered
+			select {
+			case <-nestedWaitEntered:
+			case <-ctx.Done():
+			}
 		},
 	}
 	base.SetPluginHost(host)
@@ -1003,6 +1016,9 @@ func TestResponsesWebsocketOuterReturnDoesNotCancelConcurrentNestedWaitPing(t *t
 		}
 	}()
 
+	if errDeadline := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); errDeadline != nil {
+		t.Fatal(errDeadline)
+	}
 	pong := conn.PingHandler()
 	conn.SetPingHandler(func(payload string) error {
 		if outerReturned.Load() && pingObserved.CompareAndSwap(false, true) {
@@ -1025,6 +1041,9 @@ func TestResponsesWebsocketOuterReturnDoesNotCancelConcurrentNestedWaitPing(t *t
 	}
 	outerReturned.Store(true)
 
+	if _, delta, errRead := conn.ReadMessage(); errRead != nil || !strings.Contains(string(delta), "response.output_text.delta") {
+		t.Fatalf("read output delta: %s (%v)", delta, errRead)
+	}
 	_, payload, errRead := conn.ReadMessage()
 	if errRead != nil {
 		t.Fatalf("read completed: %v", errRead)
@@ -1042,14 +1061,19 @@ type gatedSSEResponsesExecutor struct {
 	keepAliveGate <-chan struct{}
 }
 
-func (e *gatedSSEResponsesExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
-	ch := make(chan coreexecutor.StreamChunk, 2)
+func (e *gatedSSEResponsesExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	ch := make(chan coreexecutor.StreamChunk, 3)
 	ch <- coreexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.created","response":{"id":"resp_sse_outer"}}
 
 `)}
+	ch <- coreexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"outer\"}\n\n")}
 	go func() {
 		defer close(ch)
-		<-e.keepAliveGate
+		select {
+		case <-e.keepAliveGate:
+		case <-ctx.Done():
+			return
+		}
 		ch <- coreexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.completed","response":{"id":"resp_sse_outer","output":[]}}
 
 `)}
@@ -1067,6 +1091,7 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveWhileNestedWaitActive(t *testi
 	keepAliveAfterOuterCreated := make(chan struct{})
 
 	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetRetryConfig(0, 0, 0)
 	manager.RegisterExecutor(&gatedSSEResponsesExecutor{
 		keepAliveGate: keepAliveAfterOuterCreated,
 	})
@@ -1095,7 +1120,7 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveWhileNestedWaitActive(t *testi
 
 	var nestedPolls atomic.Int32
 	manager.SetPluginScheduler(&sseContinuityScheduler{
-		continuityFn: func(_ context.Context, _ pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
+		continuityFn: func(ctx context.Context, _ pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
 			if nestedPolls.Add(1) == 1 {
 				return pluginapi.SchedulerContinuityResponse{
 					Decision:       pluginapi.SchedulerContinuityWait,
@@ -1108,7 +1133,11 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveWhileNestedWaitActive(t *testi
 			default:
 				close(nestedWaitEntered)
 			}
-			<-releaseNestedWait
+			select {
+			case <-releaseNestedWait:
+			case <-ctx.Done():
+				return pluginapi.SchedulerContinuityResponse{}, false, ctx.Err()
+			}
 			return pluginapi.SchedulerContinuityResponse{Decision: pluginapi.SchedulerContinuityDisabled}, true, nil
 		},
 	})
@@ -1134,7 +1163,10 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveWhileNestedWaitActive(t *testi
 					SkipInterceptorPluginID: "self",
 				})
 			}()
-			<-nestedWaitEntered
+			select {
+			case <-nestedWaitEntered:
+			case <-ctx.Done():
+			}
 		},
 	}
 	base.SetPluginHost(host)
@@ -1145,7 +1177,8 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveWhileNestedWaitActive(t *testi
 	server := httptest.NewServer(router)
 	defer server.Close()
 
-	resp, errPost := http.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"gpt-5-codex","stream":true,"input":"hi"}`))
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, errPost := client.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"gpt-5-codex","stream":true,"input":"hi"}`))
 	if errPost != nil {
 		t.Fatalf("POST /v1/responses: %v", errPost)
 	}
@@ -1184,11 +1217,15 @@ type deferredFirstFrameSSEExecutor struct {
 	firstFrameGate <-chan struct{}
 }
 
-func (e *deferredFirstFrameSSEExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+func (e *deferredFirstFrameSSEExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
 	ch := make(chan coreexecutor.StreamChunk, 2)
 	go func() {
 		defer close(ch)
-		<-e.firstFrameGate
+		select {
+		case <-e.firstFrameGate:
+		case <-ctx.Done():
+			return
+		}
 		ch <- coreexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.created","response":{"id":"resp_sse_deferred"}}
 
 `)}
@@ -1209,6 +1246,7 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveBeforeFirstDataFrame(t *testin
 	releaseFirstFrame := make(chan struct{})
 
 	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetRetryConfig(0, 0, 0)
 	manager.RegisterExecutor(&deferredFirstFrameSSEExecutor{
 		firstFrameGate: releaseFirstFrame,
 	})
@@ -1237,7 +1275,7 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveBeforeFirstDataFrame(t *testin
 
 	var nestedPolls atomic.Int32
 	manager.SetPluginScheduler(&sseContinuityScheduler{
-		continuityFn: func(_ context.Context, _ pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
+		continuityFn: func(ctx context.Context, _ pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
 			if nestedPolls.Add(1) == 1 {
 				return pluginapi.SchedulerContinuityResponse{
 					Decision:       pluginapi.SchedulerContinuityWait,
@@ -1250,7 +1288,11 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveBeforeFirstDataFrame(t *testin
 			default:
 				close(nestedWaitEntered)
 			}
-			<-releaseNestedWait
+			select {
+			case <-releaseNestedWait:
+			case <-ctx.Done():
+				return pluginapi.SchedulerContinuityResponse{}, false, ctx.Err()
+			}
 			return pluginapi.SchedulerContinuityResponse{Decision: pluginapi.SchedulerContinuityDisabled}, true, nil
 		},
 	})
@@ -1276,7 +1318,10 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveBeforeFirstDataFrame(t *testin
 					SkipInterceptorPluginID: "self",
 				})
 			}()
-			<-nestedWaitEntered
+			select {
+			case <-nestedWaitEntered:
+			case <-ctx.Done():
+			}
 		},
 	}
 	base.SetPluginHost(host)
@@ -1287,7 +1332,8 @@ func TestResponsesSSEOuterReturnPreservesKeepAliveBeforeFirstDataFrame(t *testin
 	server := httptest.NewServer(router)
 	defer server.Close()
 
-	resp, errPost := http.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"gpt-5-codex","stream":true,"input":"hi"}`))
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, errPost := client.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"gpt-5-codex","stream":true,"input":"hi"}`))
 	if errPost != nil {
 		t.Fatalf("POST /v1/responses: %v", errPost)
 	}

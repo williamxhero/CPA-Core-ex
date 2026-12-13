@@ -546,7 +546,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 			return
 		}
 		if !sawDone && !sawFinishReason {
-			failStream(statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before [DONE]", cause: io.ErrUnexpectedEOF, streamTruncated: true}, false)
+			failStream(statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before [DONE]", cause: io.ErrUnexpectedEOF, streamTruncated: true, streamDeliveredOutput: true}, false)
 			return
 		}
 		if !sawDone {
@@ -1064,10 +1064,11 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 			return
 		}
 		truncErr := statusErr{
-			code:            http.StatusBadGateway,
-			msg:             "upstream stream closed before terminal event",
-			cause:           io.ErrUnexpectedEOF,
-			streamTruncated: true,
+			code:                  http.StatusBadGateway,
+			msg:                   "upstream stream closed before terminal event",
+			cause:                 io.ErrUnexpectedEOF,
+			streamTruncated:       true,
+			streamDeliveredOutput: true,
 		}
 		publishStreamFailure(truncErr)
 		select {

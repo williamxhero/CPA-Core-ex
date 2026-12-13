@@ -296,6 +296,12 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					e.evictRejectedAICodeAccessToken(auth, rejectedToken)
 				}
 			}
+			if exhausted := antigravityHTTPResourceExhausted(ctx, httpResp, bodyBytes); exhausted != nil && !e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) {
+				helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+				helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+				err = exhausted
+				return nil, err
+			}
 			if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, httpResp.StatusCode, httpResp.Header, bodyBytes); retryable && attempt < helps.AntigravityMaxTPURetries {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
 				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on stream status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, httpResp.StatusCode, backoff)
@@ -1031,7 +1037,12 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 								e.evictRejectedAICodeAccessToken(auth, rejectedToken)
 							}
 						}
-						streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(resp.Header), unwrappedPayload, antigravityFailedAICodeToken(usingAICode, httpReq))
+						applyUpstreamError := e.applyAntigravityUpstreamError
+						if statusCode == http.StatusTooManyRequests && emittedToClient {
+							// An in-band rate limit after output has no safe HTTP retry boundary.
+							applyUpstreamError = e.applyAntigravityUpstreamStopError
+						}
+						streamErr = applyUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(resp.Header), unwrappedPayload, antigravityFailedAICodeToken(usingAICode, httpReq))
 						streamErr = annotateAntigravityUnauthorizedError(streamErr, statusCode, leg401Retried, usingAICode, "application/json", unwrappedPayload, false)
 						stopDeliverySupport()
 						helps.RecordAPIResponseError(ctx, e.cfg, streamErr)

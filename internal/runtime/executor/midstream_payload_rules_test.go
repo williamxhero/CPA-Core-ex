@@ -30,6 +30,7 @@ func TestMidstreamTextContinuePayloadRulesApplyAfterRewrite(t *testing.T) {
 		secret   = "secret-canary"
 	)
 	cfg := &config.Config{ProviderTransientRetries: 2}
+	cfg.Routing.ProviderScheduling.Mode = config.ProviderSchedulingEnforce
 	cfg.Payload.Filter = []config.PayloadFilterRule{{
 		Models: []config.PayloadModelRule{{Name: model}},
 		Params: []string{"user"},

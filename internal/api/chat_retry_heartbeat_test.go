@@ -44,7 +44,11 @@ func TestChatRetryHeartbeat(t *testing.T) {
 				}
 				writeReasoningLimit(w)
 			})
-			useUniformProviderRetry(t, f, 6, 3, 0, tc.retries)
+			if tc.name == "finite_budget" {
+				useUniformProviderRetry(t, f, 1, 3, 0, 0)
+			} else {
+				useUniformProviderRetry(t, f, 6, 3, 0, tc.retries)
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			w := callPersistentPilot(ctx, f, "/v1/chat/completions", tc.request)

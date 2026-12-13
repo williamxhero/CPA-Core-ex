@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"maps"
+	"slices"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -289,9 +290,16 @@ func (m *Manager) pickNextMixedForInference(ctx context.Context, providers []str
 		tried = make(map[string]struct{})
 	}
 	var held bool
+	canRediscover := ctx != nil && pinnedAuthIDFromMetadata(opts.Metadata) == "" &&
+		slices.Contains(providers, "antigravity") && m.lazyAntigravityCatalogEnabled()
 	for {
 		a, executor, provider, err := m.pickNextMixed(ctx, providers, model, opts, tried)
 		if err != nil {
+			if canRediscover && ctx.Err() == nil && !isSchedulerRejectError(err) {
+				canRediscover = false
+				m.EnsureLazyAntigravityCatalog(withLazyAntigravityCatalogExcludedAuths(ctx, tried), model)
+				continue
+			}
 			report(nil)
 			if held && isCredentialSelectionFailure(err) {
 				return nil, nil, "", &Error{Code: "auth_unavailable", Message: "no auth available: inference admission restricted", HTTPStatus: 503}

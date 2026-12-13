@@ -353,7 +353,11 @@ func reloadPilotSetting(t *testing.T, ctx context.Context, f *inventoryHarness, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if errWrite := os.WriteFile(path, []byte(strings.Replace(string(raw), old, next, 1)), 0600); errWrite != nil {
+	updated := strings.Replace(string(raw), old, next, 1)
+	if updated == string(raw) {
+		t.Fatalf("config fixture did not contain %q", old)
+	}
+	if errWrite := os.WriteFile(path, []byte(updated), 0600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
 	cfg, errLoad := config.LoadConfig(path)
@@ -366,86 +370,94 @@ func reloadPilotSetting(t *testing.T, ctx context.Context, f *inventoryHarness, 
 }
 
 func TestProviderSchedulingPilotWaiterCapacityReload(t *testing.T) {
-	// max-waiters is accepted and does not reject or queue a second request.
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
+	entered, release := make(chan struct{}), make(chan struct{})
 	var sends atomic.Int32
-	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, newManualPersistentPilotClock(), 4, "    persistent-retry: {max-waiters: 4, max-waiters-per-caller: 2}\n", func(w http.ResponseWriter, _ *http.Request) {
-		sends.Add(1)
-		w.WriteHeader(502)
-	})
-	useUniformProviderRetry(t, f, 0, -1, 0, 0)
-	active := startPilotRequest(ctx, f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"admitted"}`)
-	waiting := startPilotRequest(ctx, f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"waiting"}`)
-	first := awaitPilotResult(t, ctx, active)
-	second := awaitPilotResult(t, ctx, waiting)
-	reloadPilotSetting(t, ctx, f, "max-waiters-per-caller: 2", "max-waiters-per-caller: 1")
-	third := callPersistentPilot(ctx, f, "/v1/responses", `{"model":"gpt-6.2-sol","stream":true,"input":"after-reload"}`)
-	if first.Code != http.StatusBadGateway || second.Code != http.StatusBadGateway || third.Code != http.StatusBadGateway || sends.Load() != 3 ||
-		strings.Contains(first.Body.String()+second.Body.String()+third.Body.String(), "local_backpressure") {
-		t.Fatalf("waiter config changed the requests: %d %d %d sends=%d", first.Code, second.Code, third.Code, sends.Load())
+	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, newManualPersistentPilotClock(), 1,
+		"    persistent-retry: {max-waiters: 4, max-waiters-per-caller: 2}\n", func(w http.ResponseWriter, r *http.Request) {
+			if sends.Add(1) == 1 {
+				close(entered)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			persistentPilotStart(w, "resp-ok")
+			persistentPilotSucceed(w, "result-ok")
+		})
+	_, active := pilotWaiter(ctx, f, "open", "active")
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first request did not reach upstream")
 	}
-	cancel()
+	waitingCtx, waiting := pilotWaiter(ctx, f, "open", "waiting")
+	awaitPilotWaitTrace(t, ctx, waitingCtx, f, waiting, "capacity_pending")
+	reloadPilotSetting(t, ctx, f, "max-waiters-per-caller: 2", "max-waiters-per-caller: 1")
+	_, rejected := pilotWaiter(ctx, f, "open", "after-reload")
+	assertPilotBackpressure(t, ctx, f, rejected, "caller_waiter_capacity")
+	close(release)
+	for _, done := range []<-chan *httptest.ResponseRecorder{active, waiting} {
+		if w := awaitPilotResult(t, ctx, done); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "result-ok") {
+			t.Fatalf("admitted request did not finish: %d %s", w.Code, w.Body)
+		}
+	}
+	if sends.Load() != 2 {
+		t.Fatalf("expected two admitted sends, got %d", sends.Load())
+	}
 }
 
-func TestProviderSchedulingPersistentPilotRollbackOnYAMLReload(t *testing.T) {
+func TestProviderSchedulingPersistentPilotLegacyModelListReload(t *testing.T) {
 	guard, stop := context.WithTimeout(t.Context(), 8*time.Second)
 	defer stop()
 	clock := newManualPersistentPilotClock()
 	var sends atomic.Int32
 	f := newConfiguredPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, clock, 1,
 		"    persistent-retry: {probe-backoff: [3s, 5s, 7s, 9s], jitter-percent: 0}\n", func(w http.ResponseWriter, _ *http.Request) {
-			sends.Add(1)
-			w.WriteHeader(http.StatusBadGateway)
+			if sends.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			persistentPilotStart(w, "resp-after-reload")
+			persistentPilotSucceed(w, "recovered-after-reload")
 		})
-	useUniformProviderRetry(t, f, 0, -1, 0, 0)
-	call := func(body string) *httptest.ResponseRecorder {
-		return awaitPilotResult(t, guard, startPilotRequest(guard, f, "/v1/chat/completions", body))
-	}
-	w := call(persistentPilotChat)
+	w := callPersistentPilot(guard, f, "/v1/chat/completions", persistentPilotChat)
 	if w.Code != http.StatusBadGateway || sends.Load() != 1 {
 		t.Fatalf("first request: %d sends=%d %s", w.Code, sends.Load(), w.Body)
 	}
-	// The model list does not change the retry. The other registered model
-	// gets the same single send.
-	w = call(setPilotFixtureField(persistentPilotChat, "model", "pilot-control-model"))
-	if w.Code != http.StatusBadGateway || sends.Load() != 2 {
-		t.Fatalf("control model diverged: %d sends=%d %s", w.Code, sends.Load(), w.Body)
+	reloadPilotSetting(t, guard, f, "persistent-retry-models: [gpt-6.2-sol]", "persistent-retry-models: []")
+	done := startPilotRequest(guard, f, "/v1/chat/completions", persistentPilotChat)
+	timer := awaitPilotTimer(t, guard, clock, done)
+	if timer.at.Sub(clock.Now()) != 3*time.Second || sends.Load() != 1 {
+		t.Fatalf("expected paused route to wait on the original timer, sends=%d", sends.Load())
 	}
-	path := f.server.configFilePath
-	raw, errRead := os.ReadFile(path)
-	if errRead != nil {
-		t.Fatal(errRead)
-	}
-	updated := strings.ReplaceAll(string(raw), "persistent-retry-models: [gpt-6.2-sol]", "persistent-retry-models: []")
-	if updated == string(raw) {
-		t.Fatal("rollback fixture did not remove the model")
-	}
-	if errWrite := os.WriteFile(path, []byte(updated), 0600); errWrite != nil {
-		t.Fatal(errWrite)
-	}
-	cfg, errLoad := config.LoadConfig(path)
-	if errLoad != nil {
-		t.Fatal(errLoad)
-	}
-	// Apply the parsed config through the same public Core and server entry
-	// points used by the service reload path (no watcher timing dependency).
-	if !f.manager.ApplyConfigWithCooldownStateStore(guard, cfg, nil) || !f.server.UpdateClientsContext(guard, cfg) {
-		t.Fatal("could not apply rollback YAML")
-	}
-	w = call(persistentPilotChat)
-	if w.Code != http.StatusBadGateway || sends.Load() != 3 {
-		t.Fatalf("clearing persistent-retry-models changed the retry: %d sends=%d %s", w.Code, sends.Load(), w.Body)
+	clock.moveTo(timer.at)
+	close(timer.fire)
+	w = awaitPilotResult(t, guard, done)
+	if w.Code != http.StatusOK || sends.Load() != 2 || !strings.Contains(w.Body.String(), "recovered-after-reload") {
+		t.Fatalf("recovering request: %d sends=%d %s", w.Code, sends.Load(), w.Body)
 	}
 }
 
 type pilotCloseBarrier struct {
 	io.ReadCloser
-	entered chan<- struct{}
-	release <-chan struct{}
+	started   chan<- struct{}
+	entered   chan<- struct{}
+	release   <-chan struct{}
+	firstRead sync.Once
 }
 
-func (b pilotCloseBarrier) Close() error {
+func (b *pilotCloseBarrier) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.firstRead.Do(func() { close(b.started) })
+	}
+	return n, err
+}
+
+func (b *pilotCloseBarrier) Close() error {
 	err := b.ReadCloser.Close()
 	close(b.entered)
 	<-b.release
@@ -467,7 +479,7 @@ func TestProviderSchedulingPersistentPilotCanceledProbeTeardown(t *testing.T) {
 			defer cancelA()
 			var sends atomic.Int32
 			probe := make(chan struct{})
-			closing, release := make(chan struct{}), make(chan struct{})
+			reading, closing, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", 0, newManualPersistentPilotClock(), func(w http.ResponseWriter, r *http.Request) {
 				switch sends.Add(1) {
 				case 1:
@@ -495,7 +507,7 @@ func TestProviderSchedulingPersistentPilotCanceledProbeTeardown(t *testing.T) {
 					n := trips.Add(1)
 					resp, err := transport.RoundTrip(r)
 					if n == 1 && err == nil {
-						resp.Body = pilotCloseBarrier{resp.Body, closing, release}
+						resp.Body = &pilotCloseBarrier{ReadCloser: resp.Body, started: reading, entered: closing, release: release}
 					}
 					return resp, err
 				})})
@@ -507,6 +519,13 @@ func TestProviderSchedulingPersistentPilotCanceledProbeTeardown(t *testing.T) {
 			case <-probe:
 			case <-guard.Done():
 				t.Fatal("attempt didn't reach the real upstream")
+			}
+			if !beforeHeaders {
+				select {
+				case <-reading:
+				case <-guard.Done():
+					t.Fatal("executor did not start reading the upstream body")
+				}
 			}
 			cancelA()
 			if !beforeHeaders {

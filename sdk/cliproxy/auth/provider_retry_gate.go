@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -293,6 +294,11 @@ func (g *providerRetryGate) exhaustedCredential(authID string) bool {
 	return ok
 }
 
+// canRetryAfterTransient predicts whether this failure leaves a same-credential retry.
+func (g *providerRetryGate) canRetryAfterTransient(authID string) bool {
+	return g != nil && !g.suppressed && g.n > 0 && !g.exhaustedCredential(authID) && g.calls[authID] < g.n
+}
+
 // Narrow keeps the provider list intact. Same-credential sticking is enforced
 // by pinning the failed auth ID after rearm, not by dropping sibling API keys
 // that share a provider name.
@@ -382,6 +388,21 @@ func (g *providerRetryGate) clearPin() {
 	g.onlyAuthID = ""
 }
 
+// skipUnavailablePin lets the same round try an untried credential if the
+// route lost eligibility while the just-failed credential was cooling down.
+func (g *providerRetryGate) skipUnavailablePin(err error, tried map[string]struct{}) bool {
+	id := g.pinnedAuth()
+	if id == "" {
+		return false
+	}
+	if _, unavailable := errors.AsType[scheduledUnavailablePick](err); !unavailable && !isCredentialSelectionFailure(err) {
+		return false
+	}
+	tried[id] = struct{}{}
+	g.exhaust(id)
+	return true
+}
+
 func providerTransientConsumesRetry(err error) bool {
 	if err == nil || isRequestInvalidError(err) {
 		return false
@@ -398,6 +419,9 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 	}
 	authID := gate.lastFailedAuth()
 	auth, _ := m.GetByID(authID)
+	if model == "" {
+		model = gate.routeModel
+	}
 	if m.retryAfterSwitchesCredential(ctx, gate, authID, tried, model) {
 		gate.switchReason = providerSwitchRetryAfterOverThreshold
 		gate.exhaust(authID)
@@ -408,9 +432,13 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 	}
 	if auth != nil {
 		if !m.reopenTransientRetryCredential(authID, auth.RegistrationEpoch, auth.Generation, model) {
+			gate.releaseStay()
 			return false, nil
 		}
 		delete(tried, authID)
+		// Enforced rounds remember both the credential and its logical route.
+		// A same-credential retry must release both exclusions for this pick.
+		delete(tried, m.scheduledRouteIdentity(auth, gate.routeModel))
 	}
 	gate.markRearmed(authID)
 	return true, nil

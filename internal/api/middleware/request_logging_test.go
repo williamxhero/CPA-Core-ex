@@ -1527,12 +1527,14 @@ func TestRequestLoggingMiddleware_UpstreamTransportFailureForcesErrorLogWhenStat
 			"=== API REQUEST 1 ===",
 			"Upstream URL: https://opencode.ai/zen/go/v1/chat/completions",
 			upstreamBody,
-			"=== API RESPONSE 1 ===",
 			"Error: " + eof,
 		} {
 			if !strings.Contains(logText, want) {
 				t.Fatalf("error log missing %q:\n%s", want, logText)
 			}
+		}
+		if strings.Contains(logText, "=== API RESPONSE") {
+			t.Fatal("transport failure without a response fabricated an upstream response")
 		}
 		if strings.Contains(logText, "super-secret-oc-hm-token") {
 			t.Fatalf("error log leaked the upstream credential:\n%s", logText)

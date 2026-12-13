@@ -218,8 +218,16 @@ func codexPilotFailureFacts(ctx context.Context, err statusErr, headers http.Hea
 	} else if status := codexPilotResponseStatus(body); status != 0 {
 		err.code = status
 	}
-	if isCodexUsageLimitError(body) {
+	if isCodexUsageLimitError(body) || isCodexBillingQuotaError(body) {
+		// The upstream rejection ends this credential's role in the request.
+		// Only a scoped quota observation can publish a persistent pause.
 		err.credentialScoped = false
+		err.transientRateLimit = false
+		err.pilotCodexFailure = cliproxyauth.PilotCodexQuota
+		if !isCodexBillingQuotaError(body) || err.code != http.StatusPaymentRequired {
+			err.code = http.StatusTooManyRequests
+		}
+		return err
 	}
 	code := strings.ToLower(strings.TrimSpace(codexErrorCodeOf(body)))
 	kind := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.type").String()))
@@ -245,10 +253,19 @@ func codexPilotFailureFacts(ctx context.Context, err statusErr, headers http.Hea
 		err.pilotCodexFailure, err.code = cliproxyauth.PilotCodexPermission, http.StatusForbidden
 	case code == "model_not_found", code == "model_not_supported", code == "model_not_in_accessible_catalog":
 		err.pilotCodexFailure, err.code = cliproxyauth.PilotCodexModel, http.StatusNotFound
+	case err.code == http.StatusUnauthorized:
+		err.pilotCodexFailure = cliproxyauth.PilotCodexAuth
+	case err.code == http.StatusForbidden:
+		err.pilotCodexFailure = cliproxyauth.PilotCodexPermission
 	default:
-		err.pilotCodexFailure = cliproxyauth.PilotCodexRecoverable
 		err.transientRateLimit = err.code == http.StatusTooManyRequests
 		err.retryAfter = parseRetryAfterHeader(headers, cliproxyauth.RequestBudgetNow(ctx))
+		if err.transientRateLimit || clienterror.IsTransientFailure(err.code, err) {
+			err.pilotCodexFailure = cliproxyauth.PilotCodexRecoverable
+		} else {
+			err.pilotCodexFailure = cliproxyauth.PilotCodexUnknown
+			err.retryAfter = nil
+		}
 	}
 	return err
 }
@@ -259,7 +276,7 @@ func codexPilotTransportFailure(err error) statusErr {
 
 // Prefer explicit error status over envelope status and legacy quota remapping.
 func codexPilotResponseStatus(body []byte) int {
-	for _, path := range []string{"error.status_code", "error.status", "status", "response.status_code", "response.status"} {
+	for _, path := range []string{"error.status_code", "error.status", "status_code", "status", "response.status_code", "response.status"} {
 		if status := int(ojson.GetBytesNoCopy(body, path).Int()); status >= 400 && status <= 599 {
 			return status
 		}

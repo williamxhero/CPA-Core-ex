@@ -534,7 +534,7 @@ func NewAntigravityProbeClient(ctx context.Context, cfg *config.Config, auth *cl
 // newAntigravityTurnClient owns only the optional turn-local pool. Borrowed pools
 // and caller-provided custom round trippers are never closed by this request.
 func newAntigravityTurnClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Client, func()) {
-	client := newAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, 0)
+	client := buildAntigravityHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, 0, true)
 	cleanup := func() {}
 	if cfg != nil && cfg.Antigravity.ConnectionPool.ReuseWithinTurn && resolveAntigravityPoolSettings(cfg).shortMode {
 		if base, ok := client.Transport.(*http.Transport); ok && base != nil && !base.DisableKeepAlives {
@@ -547,7 +547,7 @@ func newAntigravityTurnClient(ctx context.Context, cfg *config.Config, auth *cli
 	if cfg != nil && cfg.Antigravity.GzipRequestMinBytes != nil && *cfg.Antigravity.GzipRequestMinBytes >= 0 {
 		client.Transport = helps.AntigravityGzipTransport{Base: client.Transport, MinBytes: *cfg.Antigravity.GzipRequestMinBytes}
 	}
-	return httptransport.Decorate(ctx, client), cleanup
+	return cliproxyexecutor.GateHTTPClient(ctx, httptransport.Decorate(ctx, client)), cleanup
 }
 
 // newAntigravityHTTPClient creates an HTTP client specifically for Antigravity,

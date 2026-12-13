@@ -89,7 +89,7 @@ func EnsureServerIDInConfigBytes(data []byte) ([]byte, string, error) {
 // EnsureServerIDInConfigBytesWithOptional returns updated bytes and their ID. On
 // optional standby it returns (nil, "", nil); no identifier has been allocated.
 func EnsureServerIDInConfigBytesWithOptional(data []byte, optional bool) ([]byte, string, error) {
-	parsed, errParse := validateStartupConfig(data, optional)
+	parsed, errParse := validateStartupConfig(data, optional, normalizeInvalidRetryConfigQuietly)
 	if errParse != nil || len(parsed.docs) == 0 {
 		return nil, "", errParse
 	}

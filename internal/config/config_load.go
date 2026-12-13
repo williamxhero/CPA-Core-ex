@@ -52,7 +52,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 func loadConfigFile(configFile string, optional, forUpload bool) (cfg *Config, snapshot []byte, err error) {
 	err = withConfigFile(configFile, configWriteIfPossible, func(file *lockedConfigFile) error {
 		data := file.snapshot.data
-		parsed, errParse := validateStartupConfig(data, optional)
+		parsed, errParse := validateStartupConfig(data, optional, normalizeInvalidRetryConfig)
 		if errParse != nil {
 			return errParse
 		}
@@ -108,7 +108,7 @@ func loadConfigFile(configFile string, optional, forUpload bool) (cfg *Config, s
 // PrepareConfigBytesForUploadWithOptional validates and rewrites remote or template
 // bytes without changing any file. A nil result and no error means optional standby.
 func PrepareConfigBytesForUploadWithOptional(data []byte, optional bool) ([]byte, error) {
-	parsed, errParse := validateStartupConfig(data, optional)
+	parsed, errParse := validateStartupConfig(data, optional, normalizeInvalidRetryConfig)
 	if errParse != nil || len(parsed.docs) == 0 {
 		return nil, errParse
 	}
@@ -124,8 +124,8 @@ func PrepareConfigBytesForUploadWithOptional(data []byte, optional bool) ([]byte
 // IsPreparedConfigFromSeed reports whether prepared differs from seed only by
 // the automatic startup rewrites, including a generated ID and salted hash.
 func IsPreparedConfigFromSeed(seed, prepared []byte) bool {
-	original, errSeed := validateStartupConfig(seed, false)
-	winner, errWinner := validateStartupConfig(prepared, false)
+	original, errSeed := validateStartupConfig(seed, false, normalizeInvalidRetryConfigQuietly)
+	winner, errWinner := validateStartupConfig(prepared, false, normalizeInvalidRetryConfigQuietly)
 	if errSeed != nil || errWinner != nil || len(original.docs) == 0 || len(winner.docs) == 0 || winner.cfg.ServerID == "" {
 		return false
 	}
@@ -148,7 +148,7 @@ func IsPreparedConfigFromSeed(seed, prepared []byte) bool {
 
 // VerifyConfigBytesForUpload verifies immutable bytes without rewriting them.
 func VerifyConfigBytesForUpload(data []byte) error {
-	parsed, errParse := validateStartupConfig(data, false)
+	parsed, errParse := validateStartupConfig(data, false, normalizeInvalidRetryConfigQuietly)
 	if errParse != nil {
 		return errParse
 	}
@@ -210,7 +210,7 @@ func renderStartupConfig(data []byte, docs []*yaml.Node, id, hashed string, clea
 	if errEncode != nil {
 		return nil, errEncode
 	}
-	closed, errParse := validateStartupConfig(updated, false)
+	closed, errParse := validateStartupConfig(updated, false, normalizeInvalidRetryConfigQuietly)
 	if errParse != nil {
 		return nil, fmt.Errorf("validate rewritten config: %w", errParse)
 	}

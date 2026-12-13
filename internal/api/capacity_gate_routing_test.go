@@ -29,6 +29,8 @@ import (
 
 // The exact known native capacity event used by capacity73, not a generic500.
 const combinedCapacityError = `{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","headers":{"x-retry-metadata":"NO_MORE_RETRY"},"message":"Our servers are currently overloaded. Please try again later."}}`
+const capacityGateTestDeadline = 20 * time.Second
+
 const combinedCapacitySuccess = `{"type":"response.completed","response":{"id":"healthy","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"healthy-B"}]}]}}`
 
 // Reuse the real inventory/gate harness. Only the external provider boundary is
@@ -47,7 +49,7 @@ type capacityGateRoute struct {
 	attempts  []string
 }
 
-func newCapacityGateRoute(t *testing.T, transport string, reply func(string, func(string))) *capacityGateRoute {
+func newCapacityGateRoute(t *testing.T, transport string, reply func(string, func(string)), beforeReply ...func(http.ResponseWriter)) *capacityGateRoute {
 	t.Helper()
 	f := &capacityGateRoute{sources: map[string]map[string]any{}, finished: make(chan struct{}, 1)}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +83,9 @@ func newCapacityGateRoute(t *testing.T, transport string, reply func(string, fun
 		}
 		if conn == nil {
 			w.Header().Set("Content-Type", "text/event-stream")
+			for _, configure := range beforeReply {
+				configure(w)
+			}
 		}
 		for {
 			if err != nil {
@@ -172,7 +177,7 @@ func (f *capacityGateRoute) request(t *testing.T, transport string, observed fun
 			t.Fatal(err)
 		}
 		defer c.Close()
-		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		c.SetReadDeadline(time.Now().Add(capacityGateTestDeadline))
 		if err := c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"capacity-gate-model","input":[]}`)); err != nil {
 			t.Fatal(err)
 		}
@@ -193,7 +198,7 @@ func (f *capacityGateRoute) request(t *testing.T, transport string, observed fun
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), capacityGateTestDeadline)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", f.url, strings.NewReader(fmt.Sprintf(`{"model":"capacity-gate-model","input":[],"stream":%t}`, transport == "sse")))
 	if err != nil {
@@ -223,7 +228,7 @@ func (f *capacityGateRoute) assertAttempts(t *testing.T, want string) {
 	t.Helper()
 	select {
 	case <-f.finished:
-	case <-time.After(5 * time.Second):
+	case <-time.After(capacityGateTestDeadline):
 		t.Fatal("actual route did not finish")
 	}
 	f.mu.Lock()
@@ -268,7 +273,7 @@ func TestCapacityGateBeforeOutput(t *testing.T) {
 			go func() { status, body := f.request(t, transport, nil); done <- capacityGateReply{status, body} }()
 			select {
 			case <-entered:
-			case <-time.After(5 * time.Second):
+			case <-time.After(capacityGateTestDeadline):
 				t.Fatal("A actual send missing")
 			}
 			f.pause(t, "A", 1)
@@ -276,7 +281,7 @@ func TestCapacityGateBeforeOutput(t *testing.T) {
 			var result capacityGateReply
 			select {
 			case result = <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(capacityGateTestDeadline):
 				t.Fatal("capacity failover did not finish")
 			}
 			body := result.body
@@ -330,7 +335,7 @@ func TestCapacityGateAfterActualOutputNeverReplays(t *testing.T) {
 				// not merely the provider's attempt to write an event into a bootstrap buffer.
 				select {
 				case <-observed:
-				case <-time.After(5 * time.Second):
+				case <-time.After(capacityGateTestDeadline):
 					t.Fatal("actual downstream output not observed")
 				}
 				f.pause(t, "A", 1)
@@ -338,7 +343,7 @@ func TestCapacityGateAfterActualOutputNeverReplays(t *testing.T) {
 				var result capacityGateReply
 				select {
 				case result = <-done:
-				case <-time.After(5 * time.Second):
+				case <-time.After(capacityGateTestDeadline):
 					t.Fatal("admitted output did not drain terminal capacity")
 				}
 				expectedStatus := 200

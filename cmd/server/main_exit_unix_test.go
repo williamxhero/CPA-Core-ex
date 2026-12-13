@@ -2,6 +2,11 @@
 
 package main
 
-import "syscall"
+import (
+	"os/exec"
+	"syscall"
+)
 
 var serverExitProcessAttrs = syscall.SysProcAttr{Setsid: true}
+
+func useServerExitTestConsole(_ *exec.Cmd) {}

@@ -29,6 +29,7 @@ func TestProviderSchedulingUnlimitedRetryDoesNotPollWithoutTrustedHint(t *testin
 	})
 	cfg := f.inventory.server.cfg
 	cfg.Routing.ProviderScheduling = config.ProviderSchedulingConfig{Mode: "enforce"}
+	cfg.ProviderTransientRetries = 0
 	f.inventory.manager.SetConfig(cfg)
 	f.inventory.manager.SetRetryConfig(0, time.Second, 3)
 	f.inventory.manager.SetUpstreamErrorRetryLimit(-1)
@@ -124,7 +125,13 @@ func TestProviderSchedulingControlledRecovery(t *testing.T) {
 					continue
 				}
 				if key == "P" && test.earlyWake {
-					backup = a.Clone()
+					hint := test.recovery + time.Second
+					m.MarkResult(t.Context(), coreauth.Result{
+						AuthID: a.ID, Provider: a.Provider, Model: "capacity-gate-model", RetryAfter: &hint,
+						Error: &coreauth.Error{HTTPStatus: 429, Code: coreauth.ErrorCodeTransientRateLimit, Message: "rate limited"},
+					})
+					backup = a
+					continue
 				}
 				a.Disabled = true
 				if _, err := m.Update(context.Background(), a); err != nil {
@@ -174,9 +181,7 @@ func TestProviderSchedulingControlledRecovery(t *testing.T) {
 				} else {
 					advanced := now.Add(test.wantWait)
 					clock.now.Store(&advanced)
-					if _, err := m.Update(context.Background(), backup); err != nil {
-						t.Fatal(err)
-					}
+					m.MarkResult(t.Context(), coreauth.Result{AuthID: backup.ID, Provider: backup.Provider, Model: "capacity-gate-model", Success: true, ExecutionSeq: m.NextExecutionSeq()})
 				}
 			}
 			select {
@@ -213,29 +218,29 @@ func TestProviderSchedulingControlledRecovery(t *testing.T) {
 func TestProviderSchedulingHTTPRetryZeroWithTrustedRecovery(t *testing.T) {
 	for _, test := range []struct {
 		name                                string
-		requestRetry, upstreamRetry         int
+		requestRetry                        int
 		wantStatus, wantAttempts, wantRound int
 		wantWait                            time.Duration
 	}{
-		{"zero overrides unlimited", 0, -1, 429, 1, 0, 0},
-		{"finite round", 1, 1, 200, 2, 1, time.Second},
-		{"unlimited has a concrete short recovery", 1, -1, 200, 2, 1, time.Second},
+		{"zero disables extra rounds", 0, 429, 1, 0, 0},
+		{"finite round", 1, 200, 2, 1, time.Second},
+		{"unlimited has a concrete short recovery", -1, 200, 2, 1, time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var requests atomic.Int32
 			f := newCapacityGateRoute(t, "http", func(_ string, emit func(string)) {
 				if requests.Add(1) == 1 {
-					emit(`{"type":"error","status":429,"headers":{"Retry-After":"1"},"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}`)
+					emit(`{"type":"error","status":429,"headers":{"Retry-After":"90"},"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}`)
 					return
 				}
 				emit(combinedCapacitySuccess)
-			})
+			}, func(w http.ResponseWriter) { w.Header().Set("Retry-After", "1") })
 			m := f.inventory.manager
 			cfg := *f.inventory.server.cfg
 			cfg.Routing.ProviderScheduling = config.ProviderSchedulingConfig{Mode: "enforce"}
+			cfg.ProviderTransientRetries = 0
 			m.SetConfig(&cfg)
 			m.SetRetryConfig(test.requestRetry, 2*time.Second, 1)
-			m.SetUpstreamErrorRetryLimit(test.upstreamRetry)
 			for _, a := range m.List() {
 				if a.Attributes["api_key"] == "A" {
 					continue
@@ -257,7 +262,9 @@ func TestProviderSchedulingHTTPRetryZeroWithTrustedRecovery(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			engine.ServeHTTP(recorder, req)
 			budget, _ := coreauth.RequestBudgetSnapshotFromContext(budgetCtx)
-			if recorder.Code != test.wantStatus || int(requests.Load()) != test.wantAttempts || budget.Attempts != test.wantAttempts || budget.Round != test.wantRound || budget.ActiveWait != test.wantWait {
+			// Only the unexpired part of the wire hint counts as active waiting.
+			waited := budget.ActiveWait > 0
+			if recorder.Code != test.wantStatus || int(requests.Load()) != test.wantAttempts || budget.Attempts != test.wantAttempts || budget.Round != test.wantRound || waited != (test.wantWait > 0) || budget.ActiveWait > test.wantWait {
 				t.Fatalf("status=%d body=%s actual HTTP=%d budget=%+v", recorder.Code, recorder.Body, requests.Load(), budget)
 			}
 		})
@@ -269,8 +276,8 @@ func TestProviderSchedulingHTTPDoesNotRepeatObservableOrUnsafeExecution(t *testi
 		name, payload, outputEvent, marker string
 		stream                             bool
 	}{
-		{name: "visible text", payload: `{"model":"capacity-gate-model","input":[],"stream":true}`, stream: true, outputEvent: `{"type":"response.output_text.delta","delta":"text-once"}`, marker: "text-once"},
-		{name: "visible tool arguments", payload: `{"model":"capacity-gate-model","input":[],"stream":true}`, stream: true, outputEvent: `{"type":"response.function_call_arguments.delta","delta":"tool-once"}`, marker: "tool-once"},
+		{name: "hosted tools with visible text", payload: `{"model":"capacity-gate-model","input":[],"stream":true,"tools":[{"type":"web_search"}]}`, stream: true, outputEvent: `{"type":"response.output_text.delta","delta":"text-once"}`, marker: "text-once"},
+		{name: "hosted tools with visible tool arguments", payload: `{"model":"capacity-gate-model","input":[],"stream":true,"tools":[{"type":"web_search"}]}`, stream: true, outputEvent: `{"type":"response.function_call_arguments.delta","delta":"tool-once"}`, marker: "tool-once"},
 		{name: "unverified upstream continuation", payload: `{"model":"capacity-gate-model","input":[],"previous_response_id":"upstream-state"}`},
 	}
 	for _, test := range tests {
@@ -310,7 +317,7 @@ func TestProviderSchedulingHTTPDoesNotRepeatObservableOrUnsafeExecution(t *testi
 				return recorder, budget
 			}
 			response, budget := request(test.payload)
-			if requests.Load() != 1 || budget.Attempts != 1 || budget.Round != 0 || budget.ActiveWait != 0 || budget.OutputCommitted != test.stream || budget.ReplayUnsafe == test.stream {
+			if requests.Load() != 1 || budget.Attempts != 1 || budget.Round != 0 || budget.ActiveWait != 0 || budget.OutputCommitted != test.stream || !budget.ReplayUnsafe {
 				t.Fatalf("first response=%d %s actual HTTP=%d budget=%+v", response.Code, response.Body, requests.Load(), budget)
 			}
 			body := response.Body.String()

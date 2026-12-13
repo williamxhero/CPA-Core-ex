@@ -3,6 +3,7 @@ package logging
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -131,7 +132,6 @@ type deferredResponseAttempt struct {
 	bodyHasContent   bool
 	prevWasSSEEvent  bool
 	bodyTruncated    bool
-	hasError         bool
 	requestBodyBytes int
 }
 
@@ -142,7 +142,7 @@ func (a *deferredResponseAttempt) markCapturedAt() {
 }
 
 func (a *deferredResponseAttempt) hasContent() bool {
-	return a.status > 0 || a.headersRecorded || a.headersTruncated || a.bodyHasContent || a.bodyTruncated || a.hasError
+	return a.status > 0 || a.headersRecorded || a.headersTruncated || a.bodyHasContent || a.bodyTruncated
 }
 
 // DeferredAPICapture retains bounded upstream request and response details for
@@ -156,6 +156,7 @@ type DeferredAPICapture struct {
 	requestBytes         int
 	attempts             []*deferredResponseAttempt
 	omittedAttempts      int
+	lastAttemptFailed    bool
 	responseBytes        int
 	diagnostics          []string
 	diagnosticsTruncated bool
@@ -310,6 +311,7 @@ func (c *DeferredAPICapture) RenderAPIRequests() []byte {
 }
 
 func (c *DeferredAPICapture) startAttemptLocked(index int, requestBodyBytes int) {
+	c.lastAttemptFailed = false
 	if len(c.attempts) >= MaxDeferredAPIResponseAttempts {
 		c.omittedAttempts++
 		return
@@ -377,9 +379,8 @@ func (c *DeferredAPICapture) RecordResponseError(err error) {
 	if c.closed {
 		return
 	}
-	if attempt := c.latestAttemptLocked(); attempt != nil {
-		attempt.markCapturedAt()
-		attempt.hasError = true
+	if !errors.Is(err, context.Canceled) && !isDeferredClientCancellation(err.Error()) {
+		c.lastAttemptFailed = true
 	}
 	if len(c.diagnostics) >= maxResponseDiagnostics {
 		c.diagnosticsTruncated = true
@@ -496,17 +497,7 @@ func (c *DeferredAPICapture) HasUpstreamFailure() bool {
 	if c.closed {
 		return false
 	}
-	for _, raw := range c.diagnostics {
-		if raw != "" && !isDeferredClientCancellation(raw) {
-			return true
-		}
-	}
-	for _, attempt := range c.attempts {
-		if attempt != nil && attempt.hasError {
-			return true
-		}
-	}
-	return false
+	return c.lastAttemptFailed
 }
 
 func isDeferredClientCancellation(raw string) bool {

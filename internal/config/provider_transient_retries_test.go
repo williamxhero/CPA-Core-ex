@@ -71,6 +71,7 @@ func TestLoadConfigNormalizesInvalidProviderTransientRetries(t *testing.T) {
 		"port: 8317\nprovider-transient-retries: 3\nrouting:\n  retry:\n    provider-transient-retries: 99\n",
 	} {
 		t.Run(raw, func(t *testing.T) {
+			raw = "server:\n  server-id: 20494a24-7602-41c3-af29-3ae3142ee1d6\n" + raw
 			logger := log.StandardLogger()
 			previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
 			previousLevel := logger.GetLevel()

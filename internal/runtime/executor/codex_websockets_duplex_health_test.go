@@ -94,6 +94,11 @@ func TestCodexDuplexSummaryCredentialFailuresThroughManager(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !websocket.IsWebSocketUpgrade(r) {
 					w.Header().Set("Content-Type", "application/json")
+					if status == http.StatusTooManyRequests {
+						w.WriteHeader(status)
+						_, _ = w.Write([]byte(`{"error":{"type":"usage_limit_reached","resets_in_seconds":600}}`))
+						return
+					}
 					w.WriteHeader(status)
 					_, _ = w.Write([]byte(`{"error":{"message":"summary credential rejected"}}`))
 					return

@@ -67,7 +67,7 @@ const streamReplayStateMetadataKey = "cpa_stream_replay_state"
 type streamReplayState struct {
 	attempts atomic.Int64
 	mode     atomic.Int32
-	// forceUnbuffered sticks after stream_recovery_buffer_limit so this request
+	// forceUnbuffered sticks once the recovery buffer is released so this request
 	// never re-enters hold-until-complete buffering (including buffered_cross).
 	forceUnbuffered   atomic.Bool
 	preferredProvider atomic.Value

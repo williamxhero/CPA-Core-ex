@@ -204,7 +204,7 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, wsResp.Status, wsResp.Body); errClear != nil {
 			logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
 		}
-		err = statusErr{code: wsResp.Status, msg: string(wsResp.Body)}
+		err = upstreamStatusErr(wsResp.Status, string(wsResp.Body), wsResp.Headers)
 		if len(wsResp.StreamBody) > 0 || len(wsResp.Body) > 0 {
 			gemDetail := helps.ParseGeminiUsage(wsResp.StreamBody)
 			if len(wsResp.StreamBody) > 0 {
@@ -337,7 +337,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBytes); errClear != nil {
 				logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
 			}
-			statusError := statusErr{code: firstEvent.Status, msg: errBody.String()}
+			statusError := upstreamStatusErr(firstEvent.Status, errBody.String(), firstEvent.Headers)
 			streamUsage := observeAIStudioRelayUsageBody(errBytes, body.payload, reporter)
 			if !streamUsage.PublishFailure(ctx, reporter, statusError) {
 				reporter.PublishFailure(ctx, statusError)
@@ -369,10 +369,6 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 				break
 			}
 		}
-		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBody.Bytes()); errClear != nil {
-			logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
-		}
-		return nil, upstreamStatusErr(firstEvent.Status, errBody.String(), firstEvent.Headers)
 		return nil, publishNon2xxStreamFailure()
 	}
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(body.replayScope, body.replayRequestPayload)

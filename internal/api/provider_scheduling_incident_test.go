@@ -3,6 +3,7 @@ package api
 // fork-requirement: CORE-06
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -165,8 +166,10 @@ routing:
 	f.server.engine.POST("/v1/chat/completions", AuthMiddleware(access), h.ChatCompletions)
 	call := func(caller string, status int) *httptest.ResponseRecorder {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		raw := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"REQUEST-BODY-CANARY"}]}`, model)
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(raw))
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+caller)
 		req.Header.Set("X-Request-ID", "client-request-id-CANARY")
 		req.Header.Set("Content-Type", "application/json")
@@ -368,7 +371,7 @@ func TestProviderSchedulingCommittedStreamKeepsOneSanitizedTerminal(t *testing.T
 	})
 	f.manager.SetRetryConfig(3, time.Second, 0)
 	f.manager.SetUpstreamErrorRetryLimit(-1)
-	w, err := f.requestModel(t.Context(), "open", strings.TrimSuffix(simpleSchedulingChat, "}")+",\"stream\":true}")
+	w, err := f.requestModel(t.Context(), "open", strings.TrimSuffix(simpleSchedulingChat, "}")+`,"stream":true,"tools":[{"type":"web_search"}]}`)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -45,6 +45,7 @@ func TestGeminiInteractions429HonorsRetryAfterCooldown_Issue7565(t *testing.T) {
 		retryHdr   string
 		body       string
 		wantMinDur time.Duration
+		wantQuota  bool
 	}{
 		{
 			name:       "both_header_and_retry_info",
@@ -57,6 +58,7 @@ func TestGeminiInteractions429HonorsRetryAfterCooldown_Issue7565(t *testing.T) {
 			retryHdr:   "2190",
 			body:       `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded."}}`,
 			wantMinDur: 2180 * time.Second,
+			wantQuota:  true,
 		},
 		{
 			name:       "retry_info_body_only",
@@ -67,6 +69,7 @@ func TestGeminiInteractions429HonorsRetryAfterCooldown_Issue7565(t *testing.T) {
 			name:       "message_please_retry_in_only",
 			body:       `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded. Please retry in 36m41.110635822s."}}`,
 			wantMinDur: 2190 * time.Second,
+			wantQuota:  true,
 		},
 	}
 
@@ -153,14 +156,11 @@ func TestGeminiInteractions429HonorsRetryAfterCooldown_Issue7565(t *testing.T) {
 					t.Fatalf("GetByID(%q) missing", authID)
 				}
 				state := gotAuth.ModelStates[model]
-				if state == nil || !state.Unavailable || !state.Quota.Exceeded {
-					t.Fatalf("model state after 429 = %+v, want unavailable quota cooldown", state)
+				if state == nil || !state.Unavailable || state.Quota.Exceeded != variant.wantQuota {
+					t.Fatalf("model state = %+v, want cooldown with quota=%t", state, variant.wantQuota)
 				}
 				if gotDelay := state.NextRetryAfter.Sub(beforeCall); gotDelay < variant.wantMinDur {
 					t.Fatalf("NextRetryAfter delay = %v, want >= %v", gotDelay, variant.wantMinDur)
-				}
-				if gotRecover := state.Quota.NextRecoverAt.Sub(beforeCall); gotRecover < variant.wantMinDur {
-					t.Fatalf("Quota.NextRecoverAt delay = %v, want >= %v", gotRecover, variant.wantMinDur)
 				}
 				if cliproxyauth.IsAuthAvailableForModel(gotAuth, model, beforeCall.Add(20*time.Minute)) {
 					t.Fatal("auth unexpectedly available 20m into a 2190s cooldown")

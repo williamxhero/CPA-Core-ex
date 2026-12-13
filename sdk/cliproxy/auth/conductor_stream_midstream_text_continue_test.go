@@ -24,6 +24,9 @@ func TestExecuteStream_MidstreamTextContinueChatCompletions(t *testing.T) {
 		authID = "midstream-text-continue-a"
 	)
 	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	cfg := &internalconfig.Config{ProviderTransientRetries: 2}
+	cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingEnforce
+	manager.SetConfig(cfg)
 	manager.SetUpstreamErrorRetryLimit(-1)
 	registerProviderRetryAuth(t, manager, &Auth{ID: authID, Provider: "openai", Status: StatusActive}, model)
 
@@ -95,6 +98,9 @@ func TestExecuteStream_MidstreamTextContinueResponses(t *testing.T) {
 		authID = "midstream-text-resp-a"
 	)
 	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	cfg := &internalconfig.Config{ProviderTransientRetries: 2}
+	cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingEnforce
+	manager.SetConfig(cfg)
 	manager.SetUpstreamErrorRetryLimit(-1)
 	registerProviderRetryAuth(t, manager, &Auth{ID: authID, Provider: "openai", Status: StatusActive}, model)
 

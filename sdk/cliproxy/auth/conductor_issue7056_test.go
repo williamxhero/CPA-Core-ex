@@ -60,7 +60,7 @@ func TestWrapStreamResultDoesNotReadReusedGinContext(t *testing.T) {
 		identifier: "codex",
 		streamFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 			chunks := make(chan cliproxyexecutor.StreamChunk, 1)
-			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.created\"}\n\n")}
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")}
 			go func() {
 				defer close(chunks)
 				for chunk := range remaining {

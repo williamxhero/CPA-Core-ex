@@ -875,11 +875,13 @@ func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
 	cases := []struct {
 		name           string
 		wantErrorFrame bool
+		wantRetryAfter string
 		closeFn        func(w *responsesWebsocketWriter) (bool, error)
 	}{
 		{
 			name:           "closeWithPayloadAndCloseFrame",
 			wantErrorFrame: true,
+			wantRetryAfter: "347",
 			closeFn: func(w *responsesWebsocketWriter) (bool, error) {
 				return w.closeWithPayloadAndCloseFrame([]byte(issue8663OverloadWSFrame), websocket.CloseTryAgainLater, "overloaded")
 			},
@@ -1012,8 +1014,8 @@ func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
 				if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
 					t.Fatalf("error frame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
 				}
-				if got := extractRetryAfterHeader(errFrame); got != "" {
-					t.Fatalf("body-only Retry-After leaked into the error frame: %q; frame=%s", got, errFrame)
+				if got := extractRetryAfterHeader(errFrame); got != tc.wantRetryAfter {
+					t.Fatalf("Retry-After = %q, want %q; frame=%s", got, tc.wantRetryAfter, errFrame)
 				}
 			}
 
@@ -2042,9 +2044,9 @@ func TestResponsesWebsocketDisconnectUsesPostBeforeAuthInterceptorHeadersForPool
 		t.Fatalf("first frame = %q, want response.created", got)
 	}
 
-	exec.TriggerDisconnect(sessionID, issue8663StatusError{
-		status: http.StatusBadGateway,
-		msg:    issue8663OverloadBody,
+	exec.TriggerDisconnect(sessionID, issue8663TransportError{
+		issue8663StatusError: issue8663StatusError{status: http.StatusBadGateway, msg: issue8663OverloadBodyWithoutHeaders},
+		headers:              http.Header{"Retry-After": {"347"}},
 	})
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))

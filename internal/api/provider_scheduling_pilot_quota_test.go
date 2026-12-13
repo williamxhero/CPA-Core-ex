@@ -25,8 +25,7 @@ import (
 )
 
 func TestProviderSchedulingPersistentPilotWHAMAuthority(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	var phase, sendsA, sendsB, reads atomic.Int32
 	now := time.Now().UTC().Truncate(time.Second)
@@ -182,6 +181,8 @@ routing:
 	}
 	infer := func(status int, marker string, sendCount int64) string {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
 		w := callPersistentPilot(ctx, f, "/v1/chat/completions", persistentPilotChat)
 		trace := readSchedulingTraceForTest(t, f, w.Header().Get("X-Request-ID"))
 		if w.Code != status || !strings.Contains(w.Body.String(), marker) || ojson.Get(trace, "send_count").Int() != sendCount || strings.Contains(w.Body.String()+trace, "CANARY") {
@@ -192,7 +193,7 @@ routing:
 	setBackup(false)
 	// A 429 is not retried on the same provider. Unknown funds still are not a
 	// hard quota block: the request is the upstream 429, with one send and no wait.
-	infer(429, "rate_limit_exceeded", 1)
+	infer(429, "quota_exhausted", 1)
 	if sendsA.Load() != 1 || sendsB.Load() != 0 || reads.Load() != 1 || len(clock.waits) != 0 {
 		t.Fatalf("429 was retried or quota-read: sends=%d/%d reads=%d waits=%d", sendsA.Load(), sendsB.Load(), reads.Load(), len(clock.waits))
 	}
@@ -213,7 +214,7 @@ routing:
 	}
 	readQuota()
 	quotaTrace := infer(503, "no_available_route", 0)
-	if ojson.Get(quotaTrace, "last_recovery_wait").Exists() || !strings.Contains(quotaTrace, `"source":"active_quota_cooldown"`) || !strings.Contains(quotaTrace, `"credential_quota"`) || !strings.Contains(quotaTrace, `"state":"known","at":`) {
+	if ojson.Get(quotaTrace, "last_recovery_wait").Exists() || !strings.Contains(quotaTrace, `"source":"current_quota_gate"`) || !strings.Contains(quotaTrace, `"credential_quota"`) || !strings.Contains(quotaTrace, `"state":"known","at":`) {
 		t.Fatalf("missing authoritative quota evidence or waited for a quota estimate: %s", quotaTrace)
 	}
 	setBackup(true)

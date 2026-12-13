@@ -1809,6 +1809,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			gate.clearPin()
 		}
 		if errPick != nil {
+			if gate.skipUnavailablePin(errPick, tried) {
+				continue
+			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -1820,6 +1823,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		tried[auth.ID] = struct{}{}
 		execCtx := ctx
 		execCtx = m.WithAuthTransport(execCtx, auth)
+		execCtx = m.withAntigravityModelState(execCtx, auth)
 		execCtx = contextWithRequestedModelAlias(execCtx, pickOpts, routeModel)
 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
 		execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -2229,6 +2233,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			gate.clearPin()
 		}
 		if errPick != nil {
+			if gate.skipUnavailablePin(errPick, tried) {
+				continue
+			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -2240,6 +2247,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		tried[auth.ID] = struct{}{}
 		execCtx := ctx
 		execCtx = m.WithAuthTransport(execCtx, auth)
+		execCtx = m.withAntigravityModelState(execCtx, auth)
 		execCtx = contextWithRequestedModelAlias(execCtx, pickOpts, routeModel)
 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
 		execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -2568,8 +2576,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		tried[authID] = struct{}{}
 		homeExcludedAuthIDs[authID] = struct{}{}
 	}
-	// The explicit pilot limit is enforced at the shared business-send
-	// boundary. Legacy credential retry overrides must not veto that policy.
+	// Each credential override caps the rounds in which that credential can participate.
 	if !homeMode {
 		for authID := range m.requestRetryRoundExclusions(retryRound, defaultRequestRetry) {
 			tried[authID] = struct{}{}
@@ -2699,6 +2706,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 		}
 		if errPick != nil {
+			if gate.skipUnavailablePin(errPick, tried) {
+				continue
+			}
 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 			var homeCooldown *homeDispatchRetryAfterError
 			if homeMode && lastErr != nil && errors.As(errPick, &homeCooldown) && homeCooldown != nil {
@@ -2818,6 +2828,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		execCtx = m.WithAuthTransport(execCtx, auth)
 		// Enrich before auth preparation so prepare-stage usage records observe the client request.
+		execCtx = m.withAntigravityModelState(execCtx, auth)
 		if homeMode {
 			clearSchedulerSelectionID(opts.Metadata)
 			clearSchedulerSelectionID(pickOpts.Metadata)
@@ -2999,11 +3010,12 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			auth = preparedAuth
 		}
 		execReq := sanitizeDownstreamWebsocketFallbackRequest(execCtx, auth, req)
-		if selection != nil && !restoreExecutionModel {
+		restoreStreamModel := restoreExecutionModel && (selection == nil || selection.ExecutorPlugin == "")
+		if selection != nil && !restoreStreamModel {
 			execReq = attachResolvedHomeModelInfo(execReq, auth, routeModel, selection.modelInfo, selection.configurationUpdateSupport)
 		}
 		streamExecutionModel := ""
-		if restoreExecutionModel {
+		if restoreStreamModel {
 			streamExecutionModel = executionModel
 		}
 		execOpts := opts
@@ -3067,6 +3079,11 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
 		if errStream != nil {
+			if selection != nil && isHomeExecutorPluginUnavailableError(errStream) {
+				releaseAttempt()
+				selection.End("executor_plugin_unavailable")
+				return nil, errStream
+			}
 			if errorCodeFromError(errStream) == ErrorCodeUnconfirmedCodexQuota {
 				recordRequestRefusedAuth(ctx, auth.ID)
 			}
@@ -4540,6 +4557,22 @@ func warnLogUpstreamFailure(ctx context.Context, entry *log.Entry, provider, mod
 	errSummary := safeErrorDiagnosticForLog(err)
 	duration = duration.Round(time.Millisecond)
 	statusCode := statusCodeFromError(err)
+	if pilotCodex(ctx, provider) {
+		// Pilot diagnostics use an opaque reference and classified outcome. The
+		// upstream error body can include unstructured credential material.
+		fields := log.Fields{"provider": provider, "model": model, "status": statusCode, "duration": duration}
+		if auth != nil {
+			fields["credential_ref"] = auth.LogReference()
+		}
+		if failure := pilotCodexFailure(err); failure != "" {
+			fields["failure"] = failure
+		}
+		if trace := routingTraceFromContext(ctx); trace != nil {
+			fields["routing_request_id"] = trace.data.RequestID
+		}
+		entry.WithFields(fields).Warn("upstream execution failed")
+		return
+	}
 	if trace := routingTraceFromContext(ctx); trace != nil {
 		// CPA#198: keep status/err in the message body even under routing
 		// traces so operators can tell premature client notify from real

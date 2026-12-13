@@ -281,7 +281,7 @@ func (e *XAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth
 		if ctx.Err() != nil || terminalDelivered {
 			return
 		}
-		truncErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before terminal event", streamTruncated: true}
+		truncErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before terminal event", streamTruncated: true, streamDeliveredOutput: true}
 		helps.RecordAPIResponseError(ctx, e.cfg, truncErr)
 		if !streamUsage.PublishFailure(ctx, reporter, truncErr) {
 			reporter.PublishFailure(ctx, truncErr)

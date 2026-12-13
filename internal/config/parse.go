@@ -12,7 +12,11 @@ import (
 // ParseConfigBytes parses a YAML configuration payload into Config and applies the same
 // in-memory normalizations as LoadConfigOptional, without persisting any changes to disk.
 func ParseConfigBytes(data []byte) (*Config, error) {
-	parsed, err := validateStartupConfig(data, false)
+	return parseConfigBytes(data, rejectInvalidRetryConfig)
+}
+
+func parseConfigBytes(data []byte, retryMode startupRetryConfigMode) (*Config, error) {
+	parsed, err := validateStartupConfig(data, false, retryMode)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +35,7 @@ func ParsePreparedConfigBytes(data []byte) (*Config, error) {
 	if data == nil {
 		return standbyConfig(), nil
 	}
-	cfg, errParse := ParseConfigBytes(data)
+	cfg, errParse := parseConfigBytes(data, normalizeInvalidRetryConfig)
 	if errParse != nil {
 		return nil, errParse
 	}
@@ -53,7 +57,7 @@ func standbyConfig() *Config {
 
 // Decode errors and malformed YAML weights keep optional deployments in standby.
 // Runtime validation errors (including bcrypt's byte limit) still fail startup.
-func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
+func validateStartupConfig(data []byte, optional bool, retryMode startupRetryConfigMode) (*startupConfig, error) {
 	docs, err := decodeConfigStream(data)
 	if err == nil && len(docs) == 0 {
 		err = fmt.Errorf("config payload is empty")
@@ -86,11 +90,12 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	cfg.CredentialInFlight = DefaultCredentialInFlightConfig()
 
 	if err == nil {
-		if coerced := normalizedInvalidProviderTransientRetriesRoot(data); coerced != nil {
-			err = coerced.Decode(&cfg)
-		} else {
-			err = docs[0].Decode(&cfg)
+		root := docs[0].Content[0]
+		if retryMode != rejectInvalidRetryConfig && rejectInvalidProviderTransientRetries(root) != nil {
+			root = deepCopyNode(root)
+			normalizeInvalidProviderTransientRetries(root, retryMode == normalizeInvalidRetryConfig)
 		}
+		err = root.Decode(&cfg)
 	}
 	if err != nil {
 		if optional {

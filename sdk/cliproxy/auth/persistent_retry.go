@@ -16,22 +16,21 @@ const persistentRetryPilotModel = "gpt-6.2-sol"
 // OpenAI HTTP/SSE streams. request-retry remains the only sweep limit;
 // persistent-retry-models is still parsed so existing files load but does not
 // gate enablement (CPA#161).
-func (m *Manager) persistentRetryLimit(ctx context.Context, req executor.Request, opts executor.Options) (limit int, enabled, explicit bool) {
+func (m *Manager) persistentRetryLimit(ctx context.Context, req executor.Request, opts executor.Options) (limit int, enabled bool) {
 	if m.HomeEnabled() || !opts.Stream || opts.Alt != "" || executor.DownstreamWebsocket(ctx) || executor.RequiredUpstreamWebsocket(ctx) {
-		return 0, false, false
+		return 0, false
 	}
 	path, _ := opts.Metadata[executor.RequestPathMetadataKey].(string)
 	if !(path == "/v1/chat/completions" && opts.SourceFormat == sdktranslator.FormatOpenAI ||
 		path == "/v1/responses" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse) {
-		return 0, false, false
+		return 0, false
 	}
 	model := authSelectionModelFromOptions(opts, req.Model)
 	if !m.ProviderSchedulingEnforced(ctx, model) {
-		return 0, false, false
+		return 0, false
 	}
 	// Same numeric meaning as request-retry: -1 unbounded, 0 first sweep only.
-	// explicit=false keeps shared round exclusions (not the retired per-model escape).
-	return m.requestRetryLimit(), true, false
+	return m.requestRetryLimit(), true
 }
 
 // PersistentRetryPilot reports the enforced request's opt-in pilot scope.
@@ -124,6 +123,7 @@ type PilotCodexFailure string
 const (
 	PilotCodexRecoverable PilotCodexFailure = "upstream_failure"
 	PilotCodexTransport   PilotCodexFailure = "upstream_transport"
+	PilotCodexUnknown     PilotCodexFailure = "upstream_unknown"
 	PilotCodexInvalid     PilotCodexFailure = "invalid_request"
 	PilotCodexPolicy      PilotCodexFailure = "upstream_policy"
 	PilotCodexAuth        PilotCodexFailure = "upstream_authentication_required"
@@ -198,11 +198,6 @@ func notePilotRouteRejection(ctx context.Context, r *routeReservation, err error
 
 func (m *Manager) recordPilotStreamResult(ctx context.Context, result Result, auth *Auth, ephemeral bool, err error, matchedRule bool) {
 	reservation, _ := ctx.Value(persistentReservationKey{}).(*routeReservation)
-	if reservation != nil && errorCodeFromError(err) == "stream_recovery_buffer_limit" {
-		markPilotReplayUnsafe(ctx)
-		requestBudgetFromContext(ctx).setRetryStop(retryStopStreamRecoveryLimit)
-		return
-	}
 	if reservation != nil && persistentTransient(err) && (!matchedRule || result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
 		// A matched request-scoped rule still paces the pilot in memory; the
 		// neutral result below keeps persistent cooldown/quota state untouched.
@@ -236,19 +231,35 @@ func (m *Manager) recordPilotStreamResult(ctx context.Context, result Result, au
 	m.recordExecutionResult(ctx, result, auth, ephemeral)
 }
 
-// ObservePilotReplayPayload checks the final request after payload rules have run.
-func ObservePilotReplayPayload(ctx context.Context, payload []byte) {
+type unsafePilotDispatchKey struct{}
+
+// WithPilotReplayPayload records the replay implications of the final payload
+// on this dispatch. The shared ledger is updated only when that dispatch starts.
+func WithPilotReplayPayload(ctx context.Context, payload []byte) context.Context {
 	if PersistentRetryPilot(ctx) && requestMayRunHostedTools(payload) {
-		markPilotReplayUnsafe(ctx)
+		return context.WithValue(ctx, unsafePilotDispatchKey{}, true)
 	}
+	return ctx
 }
 
 // ObservePilotCodexOutput conservatively fences an upstream event that may
 // represent execution even if the downstream translator drops it.
 func ObservePilotCodexOutput(ctx context.Context, eventType string, payload []byte) {
 	switch eventType {
-	case "response.completed", "response.done", "response.incomplete", "response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.refusal.delta":
+	case "response.completed", "response.done", "response.incomplete",
+		"response.output_text.delta", "response.output_text.done", "response.output_text.annotation.added",
+		"response.reasoning_text.delta", "response.reasoning_text.done",
+		"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+		"response.refusal.delta", "response.refusal.done",
+		"response.function_call_arguments.delta", "response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
 		return
+	case "response.content_part.added", "response.content_part.done":
+		switch ojson.GetBytesNoCopy(payload, "part.type").String() {
+		case "output_text", "text", "summary_text", "reasoning_text", "refusal", "signature":
+			return
+		}
 	case "response.output_item.added", "response.output_item.done":
 		switch ojson.GetBytesNoCopy(payload, "item.type").String() {
 		case "message", "reasoning", "function_call", "custom_tool_call":

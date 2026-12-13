@@ -429,6 +429,13 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 		return true
 	}
 	status := responsesWebsocketErrorStatus(errMsg)
+	if status == http.StatusTooManyRequests {
+		body := responsesWebsocketErrorBody(errMsg.Error)
+		if strings.EqualFold(strings.TrimSpace(ojson.Get(body, "error.code").String()), "turn_rate_limit_exceeded") {
+			return !strings.EqualFold(strings.TrimSpace(ojson.Get(body, "error.type").String()), "usage_limit_reached") &&
+				strings.Contains(strings.ToLower(ojson.Get(body, "error.message").String()), "at capacity")
+		}
+	}
 	if status == http.StatusTooManyRequests ||
 		isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) ||
 		isResponsesWebsocketOverloadError(errMsg) {
