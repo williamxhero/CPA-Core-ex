@@ -56,7 +56,7 @@ func readSelected(ctx context.Context, endpoint, token, account string, n Networ
 	}
 	if endpoint == codexModelsEndpoint {
 		req.Header.Set("Originator", "codex_cli_rs")
-		req.Header.Set("User-Agent", "codex_cli_rs/0.159.0")
+		req.Header.Set("User-Agent", "codex_cli_rs/"+codexModelsClientVersion)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")

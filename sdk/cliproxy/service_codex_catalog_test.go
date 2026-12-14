@@ -45,8 +45,11 @@ func TestCodexSelectedCatalogRefreshThroughManagement(t *testing.T) {
 				plan = "unverified-new-tier"
 			}
 			fmt.Fprintf(w, `{"plan_type":%q,"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"reset_at":%d,"limit_window_seconds":2592000},"secondary_window":null}}`, plan, time.Now().Add(time.Hour).Unix())
-		case "/backend-api/codex/models?client_version=0.159.0":
+		case "/backend-api/codex/models?client_version=0.177.1":
 			modelReads.Add(1)
+			if r.Header.Get("User-Agent") != "codex_cli_rs/0.177.1" {
+				t.Errorf("Codex model catalog User-Agent = %q, want codex_cli_rs/0.177.1", r.Header.Get("User-Agent"))
+			}
 			switch failure.Load() {
 			case 1:
 				w.WriteHeader(403)
@@ -60,7 +63,16 @@ func TestCodexSelectedCatalogRefreshThroughManagement(t *testing.T) {
 			case 4, 5:
 				fmt.Fprint(w, `{"models":[{"slug":"gpt-not-eligible","visibility":"list","supported_in_api":true,"available_in_plans":["plus"]}]}`)
 			default:
-				fmt.Fprint(w, `{"models":[{"slug":"gpt-fixture-new","visibility":"list","supported_in_api":true,"available_in_plans":["free","plus"]},{"slug":"gpt-fixture-paid","visibility":"list","supported_in_api":true,"available_in_plans":["plus"]},{"slug":"gpt-fixture-excluded","visibility":"list","supported_in_api":true},{"slug":"gpt-reserve","visibility":"hide","supported_in_api":true},{"slug":"codex-auto-review","visibility":"hide","supported_in_api":true},{"slug":"gpt-nonapi","visibility":"list","supported_in_api":false}]}`)
+				fmt.Fprint(w, `{"models":[
+					{"slug":"gpt-fixture-new","visibility":"list","supported_in_api":true,"available_in_plans":["free","plus"]},
+					{"slug":"gpt-6.2-sol","visibility":"list","supported_in_api":true,"minimal_client_version":"0.166.0"},
+					{"slug":"gpt-6.3-astra","visibility":"list","supported_in_api":true,"minimal_client_version":"0.177.0"},
+					{"slug":"gpt-fixture-paid","visibility":"list","supported_in_api":true,"available_in_plans":["plus"]},
+					{"slug":"gpt-fixture-excluded","visibility":"list","supported_in_api":true},
+					{"slug":"gpt-reserve","visibility":"hide","supported_in_api":true},
+					{"slug":"codex-auto-review","visibility":"hide","supported_in_api":true},
+					{"slug":"gpt-nonapi","visibility":"list","supported_in_api":false}
+				]}`)
 			}
 		default:
 			t.Error("unexpected upstream endpoint")
@@ -196,7 +208,7 @@ func TestCodexSelectedCatalogRefreshThroughManagement(t *testing.T) {
 	}
 	query(payload(true), "success")
 	adopted := models()
-	for _, want := range []string{`"id":"fixture-route"`, `"id":"gpt-image-2"`, `"catalog_source":"provider_catalog"`, `"catalog_source":"local_builtin"`} {
+	for _, want := range []string{`"id":"fixture-route"`, `"id":"gpt-6.2-sol"`, `"id":"gpt-6.3-astra"`, `"id":"gpt-image-2"`, `"catalog_source":"provider_catalog"`, `"catalog_source":"local_builtin"`} {
 		if !strings.Contains(adopted, want) {
 			t.Fatalf("missing adopted registration %s: %s", want, adopted)
 		}

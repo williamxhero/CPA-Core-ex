@@ -9,7 +9,8 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-const codexModelsEndpoint = "https://chatgpt.com/backend-api/codex/models?client_version=0.159.0"
+const codexModelsClientVersion = "0.177.1"
+const codexModelsEndpoint = "https://chatgpt.com/backend-api/codex/models?client_version=" + codexModelsClientVersion
 
 // CodexModels reads only the selected native account's public API catalog.
 // It returns no upstream payload, internal names, or credentials to its caller.
