@@ -13,7 +13,7 @@ import (
 const pluginQuotaOwner = "core.subscription-quota.v1"
 
 func pluginQuotaSource(protocol string) bool {
-	return protocol == "opencode-go-usage" || protocol == "qwen-coding-plan-cli"
+	return protocol == "opencode-go-usage" || protocol == "qwen-coding-plan-cli" || protocol == "qwen-token-plan-cli"
 }
 func pluginQuotaEvidence(id string) (*resource.QuotaGateEvidence, int64) {
 	p := strings.Split(id, "/")
@@ -41,11 +41,11 @@ func (c *Catalog) RecheckPluginQuota(index string, start time.Time, o resource.Q
 		return nil
 	}
 	age := 5 * time.Minute
-	if o.Protocol == "qwen-coding-plan-cli" {
+	if o.Protocol == "qwen-coding-plan-cli" || o.Protocol == "qwen-token-plan-cli" {
 		if o.AccountProvenance != "configured_cli_profile" || o.TimestampProvenance != "local_cli_acquisition_time" {
 			return nil
 		}
-		if len(o.Windows) == 1 && o.Windows[0].Name == "monthly" {
+		if o.Protocol == "qwen-coding-plan-cli" && len(o.Windows) == 1 && o.Windows[0].Name == "monthly" {
 			age = 45 * time.Minute
 		}
 	} else if o.AccountProvenance != "selected_key_subscription" || o.TimestampProvenance != "upstream_http_date" {
@@ -80,6 +80,9 @@ func (c *Catalog) RecheckPluginQuota(index string, start time.Time, o resource.Q
 	}
 	complete := o.Complete && seen["weekly"] && seen["monthly"] && seen["rolling"]
 	monthOnly := !o.Complete && o.Protocol == "qwen-coding-plan-cli" && len(seen) == 1 && seen["monthly"]
+	if o.Protocol == "qwen-token-plan-cli" {
+		complete = o.Complete && o.RecoveryEligible && len(seen) == 1 && seen["monthly"]
+	}
 	if !complete && !monthOnly {
 		return nil
 	}

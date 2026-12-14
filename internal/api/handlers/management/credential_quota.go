@@ -48,7 +48,8 @@ func (h *Handler) quotaSource(ctx context.Context, a *coreauth.Auth) resource.Qu
 	case a.SourcePluginID == "cpa-credential-qwen":
 		s.Protocol = "qwen-coding-plan-cli"
 		s.Reason = "account_authority_unverified"
-		if h.qwenCLIConfigured(ctx, a) {
+		if protocol := h.qwenCLIProtocol(ctx, a); protocol != "" {
+			s.Protocol = protocol
 			s.State = "ready"
 			s.Reason = "configured_cli_source"
 			s.AccountProvenance = "configured_cli_profile"
@@ -124,14 +125,14 @@ func (h *Handler) quotaSource(ctx context.Context, a *coreauth.Auth) resource.Qu
 	if s.Protocol == "opencode-go-usage" {
 		endpoint = h.quotaPluginEndpoint(ctx, a) + "/usage"
 	}
-	if s.Protocol == "qwen-coding-plan-cli" {
+	if a.SourcePluginID == "cpa-credential-qwen" {
 		endpoint = ""
 	}
 	if s.State != "ready" {
 		endpoint = ""
 	}
 	configRevision := ""
-	if s.Protocol == "qwen-coding-plan-cli" {
+	if a.SourcePluginID == "cpa-credential-qwen" {
 		configRevision = h.qwenCLIRevision(ctx, a)
 	}
 	revision, _ := json.Marshal([]string{s.Protocol, s.State, s.Reason, s.AccountProvenance, endpoint, configRevision})
@@ -191,8 +192,12 @@ func (h *Handler) qwenCLIRevision(ctx context.Context, a *coreauth.Auth) string 
 // or an arbitrary plugin claim. The values are folded into SourceVersion below
 // through the protocol/state projection and the selected resource binding.
 func (h *Handler) qwenCLIConfigured(ctx context.Context, a *coreauth.Auth) bool {
+	return h.qwenCLIProtocol(ctx, a) != ""
+}
+
+func (h *Handler) qwenCLIProtocol(ctx context.Context, a *coreauth.Auth) string {
 	if a == nil || a.SourcePluginID != "cpa-credential-qwen" || a.Provider != "qwen" {
-		return false
+		return ""
 	}
 	h.mu.Lock()
 	cfg := h.cfg.Plugins.Configs[a.SourcePluginID]
@@ -200,14 +205,14 @@ func (h *Handler) qwenCLIConfigured(ctx context.Context, a *coreauth.Auth) bool 
 	_ = cfg.Raw.Decode(&raw)
 	h.mu.Unlock()
 	if strings.TrimSpace(fmt.Sprint(raw["quota-source"])) != "command" || strings.TrimSpace(fmt.Sprint(raw["command"])) == "" {
-		return false
+		return ""
 	}
 	if a.ResourceIdentity == nil || len(a.ResourceIdentity.Targets) == 0 || !qwenTargetEnrolled(raw["quota-resource-bindings"], a.ResourceIdentity.Targets) {
-		return false
+		return ""
 	}
 	args, ok := raw["command-args"].([]any)
 	if !ok || len(args) == 0 {
-		return false
+		return ""
 	}
 	seen := map[string]string{}
 	cacheOnlyPresent := false
@@ -226,19 +231,25 @@ func (h *Handler) qwenCLIConfigured(ctx context.Context, a *coreauth.Auth) bool 
 			cacheOnlyPresent = true
 		}
 	}
-	if seen["source"] != "coding-plan" || seen["protocol"] != "qwen-coding-plan-v1" {
-		return false
+	if !((seen["source"] == "coding-plan" && seen["protocol"] == "qwen-coding-plan-v1") || (seen["source"] == "token-plan" && seen["protocol"] == "qwen-token-plan-v1")) {
+		return ""
 	}
 	if seen["token-file"] != "" || seen["console-site"] != "" || seen["console-region"] != "" {
-		return false
+		return ""
 	}
 	if cacheOnlyPresent {
 		value := strings.TrimSpace(strings.ToLower(seen["cache-only"]))
 		if value == "" || value == "true" {
-			return strings.TrimSpace(seen["cache-file"]) != "" && strings.TrimSpace(seen["max-age"]) != ""
+			if strings.TrimSpace(seen["cache-file"]) != "" && strings.TrimSpace(seen["max-age"]) != "" {
+				return "qwen-" + seen["source"] + "-cli"
+			}
+			return ""
 		}
 	}
-	return strings.TrimSpace(seen["bl-path"]) != "" && strings.TrimSpace(seen["cache-file"]) != ""
+	if seen["source"] == "coding-plan" && strings.TrimSpace(seen["bl-path"]) != "" && strings.TrimSpace(seen["cache-file"]) != "" {
+		return "qwen-coding-plan-cli"
+	}
+	return ""
 }
 
 func qwenTargetEnrolled(raw any, targets []resource.Target) bool {
@@ -411,7 +422,7 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 			}
 		} else if source.Protocol == credentialquota.AntigravityProtocol {
 			obs = credentialquota.Antigravity(ctx, q.Binding, a.Metadata, n)
-		} else if source.Protocol == "qwen-coding-plan-cli" {
+		} else if source.Protocol == "qwen-token-plan-cli" || source.Protocol == "qwen-coding-plan-cli" {
 			response, handled, err := host.FetchQuotaByPlugin(ctx, a.SourcePluginID, pluginapi.QuotaFetchRequest{AuthIndex: a.Index, AuthID: a.ID, Provider: a.Provider, Metadata: a.Metadata, Attributes: a.Attributes})
 			if handled && err == nil && !h.qwenCLIReceiptValid(a, response) {
 				response = pluginapi.QuotaFetchResponse{}
@@ -480,13 +491,18 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 func qwenCLIObservation(binding resource.Binding, source resource.QuotaSource, response pluginapi.QuotaFetchResponse, handled bool, fetchErr error) resource.QuotaObservation {
 	now := time.Now()
 	obs := resource.QuotaObservation{Binding: binding, Protocol: source.Protocol, ProtocolVersion: 1, TimestampProvenance: "local_cli_acquisition_time", ReceivedAtMS: now.UnixMilli(), QueryStatus: "network_error", ErrorCode: "qwen_cli_quota_failed", ObservedAtMS: now.UnixMilli(), AccountProvenance: source.AccountProvenance}
-	if !handled || fetchErr != nil || response.Protocol != "qwen-coding-plan-v1" || response.AccountProvenance != "configured_cli_profile" || response.TimestampProvenance != "local_cli_acquisition_time" || response.ObservedAtMS <= 0 || response.ObservedAtMS > now.Add(time.Minute).UnixMilli() || len(response.Groups) != 1 {
+	if !handled || fetchErr != nil || (response.Protocol != "qwen-coding-plan-v1" && response.Protocol != "qwen-token-plan-v1") || response.AccountProvenance != "configured_cli_profile" || response.TimestampProvenance != "local_cli_acquisition_time" || response.ObservedAtMS <= 0 || response.ObservedAtMS > now.Add(time.Minute).UnixMilli() || len(response.Groups) != 1 {
 		return obs
 	}
 	buckets := response.Groups[0].Buckets
 	singleMonthly := len(buckets) == 1 && (buckets[0].Window == "billing_month" || buckets[0].Window == "1month")
 	age := 5 * time.Minute
-	if singleMonthly {
+	if (source.Protocol == "qwen-token-plan-cli") != (response.Protocol == "qwen-token-plan-v1") || (response.Protocol == "qwen-token-plan-v1" && !singleMonthly) {
+		obs.QueryStatus = "parse_error"
+		obs.ErrorCode = "invalid_cache"
+		return obs
+	}
+	if singleMonthly && response.Protocol == "qwen-coding-plan-v1" {
 		age = 45 * time.Minute
 	}
 	if now.Sub(time.UnixMilli(response.ObservedAtMS)) > age {
@@ -528,11 +544,16 @@ func qwenCLIObservation(binding resource.Binding, source resource.QuotaSource, r
 		obs.Windows = append(obs.Windows, resource.QuotaWindow{Name: name, UsedPercent: (1 - bucket.RemainingFraction) * 100, RemainingFraction: bucket.RemainingFraction, ResetAt: bucket.ResetTime, SourceStatus: status})
 	}
 	if singleMonthly {
+		if response.Protocol == "qwen-token-plan-v1" {
+			obs.Complete = true
+			obs.RecoveryEligible = true
+			return obs
+		}
 		obs.Complete = false
 		obs.RecoveryEligible = false
 		return obs
 	}
-	if !seen["5h"] || !seen["week"] || !seen["billing_month"] {
+	if response.Protocol != "qwen-token-plan-v1" && (!seen["5h"] || !seen["week"] || !seen["billing_month"]) {
 		obs.QueryStatus = "parse_error"
 		obs.ErrorCode = "invalid_cache"
 		obs.Windows = nil
@@ -651,7 +672,7 @@ func (h *Handler) qwenCLIReceiptValid(a *coreauth.Auth, response pluginapi.Quota
 		return false
 	}
 	observed, err := time.Parse(time.RFC3339Nano, receipt.ObservedAt)
-	return err == nil && observed.UnixMilli() == response.ObservedAtMS && response.TimestampProvenance == "local_cli_acquisition_time" && response.Protocol == "qwen-coding-plan-v1" && response.AccountProvenance == "configured_cli_profile" && qwenCacheMatchesResponse(cache, response)
+	return err == nil && observed.UnixMilli() == response.ObservedAtMS && response.TimestampProvenance == "local_cli_acquisition_time" && (response.Protocol == "qwen-coding-plan-v1" || response.Protocol == "qwen-token-plan-v1") && response.AccountProvenance == "configured_cli_profile" && (qwenCacheMatchesResponse(cache, response) || qwenMonthlyCacheMatches(cache, response))
 }
 
 // qwenCLIDerivativeCacheCodes are the plugin codes that only describe the
@@ -735,7 +756,11 @@ func qwenMonthlyCacheMatches(cache []byte, response pluginapi.QuotaFetchResponse
 			ResetTime   string   `json:"resetTime"`
 		} `json:"windows"`
 	}
-	if json.Unmarshal(cache, &saved) != nil || saved.Source != "bl" || len(saved.Windows) != 1 {
+	expectedSource := "bl"
+	if response.Protocol == "qwen-token-plan-v1" {
+		expectedSource = "token-plan"
+	}
+	if json.Unmarshal(cache, &saved) != nil || saved.Source != expectedSource || len(saved.Windows) != 1 {
 		return false
 	}
 	window := saved.Windows[0]

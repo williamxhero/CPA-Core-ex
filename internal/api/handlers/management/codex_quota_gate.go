@@ -326,7 +326,7 @@ func (h *Handler) codexQuotaRechecks(ctx context.Context, state resource.GateSta
 			}
 			leases[id] = source
 		}
-		if (source.Protocol != "codex-oauth-wham" && source.Protocol != "opencode-go-usage" && source.Protocol != "qwen-coding-plan-cli") || source.State != "ready" || source.SourceVersion != item.gate.SourceVersion ||
+		if (source.Protocol != "codex-oauth-wham" && source.Protocol != "opencode-go-usage" && source.Protocol != "qwen-coding-plan-cli" && source.Protocol != "qwen-token-plan-cli") || source.State != "ready" || source.SourceVersion != item.gate.SourceVersion ||
 			!h.resourceCatalog.CodexQuotaRecheckCurrent(state.Revision, item.gate, source.Binding) {
 			continue
 		}

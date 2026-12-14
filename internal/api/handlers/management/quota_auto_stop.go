@@ -74,7 +74,7 @@ func (h *Handler) observePluginQuotaRejection(ctx context.Context, a *coreauth.A
 		return false
 	}
 	src := h.quotaSource(ctx, current)
-	if src.State != "ready" || (src.Protocol != "opencode-go-usage" && src.Protocol != "qwen-coding-plan-cli") {
+	if src.State != "ready" || (src.Protocol != "opencode-go-usage" && src.Protocol != "qwen-coding-plan-cli" && src.Protocol != "qwen-token-plan-cli") {
 		return false
 	}
 	if err := h.resourceCatalog.PluginQuotaRejected(src, time.Now()); err != nil {

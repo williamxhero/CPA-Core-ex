@@ -55,6 +55,27 @@ func TestQwenCLIObservationPreservesAcquisitionTimeAndRejectsStaleData(t *testin
 	}
 }
 
+func TestQwenTokenPlanReceiptSource(t *testing.T) {
+	now := time.Now().UTC()
+	reset := now.Add(time.Hour).Format(time.RFC3339Nano)
+	r := pluginapi.QuotaFetchResponse{Protocol: "qwen-token-plan-v1", AccountProvenance: "configured_cli_profile", TimestampProvenance: "local_cli_acquisition_time", ObservedAtMS: now.UnixMilli(), Groups: []pluginapi.QuotaGroup{{Buckets: []pluginapi.QuotaBucket{{Window: "billing_month", RemainingFraction: 0.75, ResetTime: reset}}}}}
+	s := resource.QuotaSource{Protocol: "qwen-token-plan-cli", AccountProvenance: r.AccountProvenance}
+	for _, source := range []string{"token-plan", "bl"} {
+		data := fmt.Sprintf(`{"source":%q,"observedAt":%q,"windows":[{"window":"1month","usedPercent":25,"resetTime":%q}]}`, source, now.Format(time.RFC3339Nano), reset)
+		if qwenMonthlyCacheMatches([]byte(data), r) != (source == "token-plan") {
+			t.Fatal(source)
+		}
+	}
+	o := qwenCLIObservation(resource.Binding{}, s, r, true, nil)
+	if !o.Complete || !o.RecoveryEligible || o.QueryStatus != "success" {
+		t.Fatal(o.QueryStatus)
+	}
+	r.Protocol = "qwen-coding-plan-v1"
+	if qwenCLIObservation(resource.Binding{}, s, r, true, nil).QueryStatus == "success" {
+		t.Fatal("cross-plan receipt accepted")
+	}
+}
+
 func TestQwenCLIObservationAcceptsOneMonthlyCacheWindow(t *testing.T) {
 	now := time.Now().UTC()
 	binding := resource.Binding{}
