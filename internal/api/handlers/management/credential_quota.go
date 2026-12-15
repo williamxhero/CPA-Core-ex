@@ -5,16 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"github.com/MoeForge/moego/json"
 	"io"
 	"math"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialquota"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -46,6 +47,10 @@ func (h *Handler) quotaSource(ctx context.Context, a *coreauth.Auth) resource.Qu
 	s := resource.QuotaSource{Binding: *a.ResourceIdentity, SourceID: a.ID, SubjectID: a.ResourceIdentity.Targets[0].ResourceID, AuthIndex: a.Index, State: "unsupported", Reason: "quota_protocol_unverified", AccountProvenance: "unverified", Protocol: "unavailable", ManualDisabled: a.Disabled}
 	switch {
 	case a.SourcePluginID == "cpa-credential-qwen":
+		if h.qwenUsesQwenCloud(ctx, a) {
+			s.Reason = "qwencloud_quota_unsupported"
+			break
+		}
 		s.Protocol = "qwen-coding-plan-cli"
 		s.Reason = "account_authority_unverified"
 		if protocol := h.qwenCLIProtocol(ctx, a); protocol != "" {
@@ -139,6 +144,26 @@ func (h *Handler) quotaSource(ctx context.Context, a *coreauth.Auth) resource.Qu
 	digest := sha256.Sum256(revision)
 	s.SourceVersion = hex.EncodeToString(digest[:])
 	return s
+}
+
+func (h *Handler) qwenUsesQwenCloud(ctx context.Context, a *coreauth.Auth) bool {
+	endpoint := strings.TrimSpace(a.Attributes["base_url"])
+	if endpoint == "" {
+		endpoint, _ = a.Metadata["base_url"].(string)
+		endpoint = strings.TrimSpace(endpoint)
+	}
+	if endpoint == "" {
+		endpoint = h.quotaPluginConfigEndpoint(ctx, a)
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	switch strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".") {
+	case "token-plan.maas.qianwenaiapi.com", "token-plan.maas.qwencloudapi.com":
+		return true
+	}
+	return false
 }
 
 func (h *Handler) qwenCLIRevision(ctx context.Context, a *coreauth.Auth) string {

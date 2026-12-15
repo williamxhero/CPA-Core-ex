@@ -36,6 +36,30 @@ func TestQwenCLIConfiguredRequiresExplicitCodingPlanCLIConfiguration(t *testing.
 	}
 }
 
+func TestQwenCloudSourceDoesNotUseBailianQuotaEnrollment(t *testing.T) {
+	cfg := testConfigForQwenCLI(t, "      command-args: [--source, token-plan, --protocol, qwen-token-plan-v1, --cache-only, --cache-file, C:/quota.json, --max-age, 45m]\n")
+	h := NewHandlerWithoutConfigFilePath(cfg, nil)
+	auth := &coreauth.Auth{
+		Provider: "qwen", SourcePluginID: "cpa-credential-qwen",
+		ResourceIdentity: &resource.Binding{Targets: []resource.Target{
+			{ResourceID: "test-resource", IdentityVersion: 1, CredentialVersion: 2, ConfigVersion: 3, MembershipVersion: 4},
+		}},
+		Attributes: map[string]string{"base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"},
+	}
+	if source := h.quotaSource(t.Context(), auth); source.State != "ready" || source.Protocol != "qwen-token-plan-cli" {
+		t.Fatalf("matching Bailian enrollment failed: %+v", source)
+	}
+	for _, host := range []string{"token-plan.maas.qianwenaiapi.com", "token-plan.maas.qwencloudapi.com", "Token-Plan.maas.qianwenaiapi.com."} {
+		t.Run(host, func(t *testing.T) {
+			auth.Attributes["base_url"] = "https://" + host + "/compatible-mode/v1"
+			source := h.quotaSource(t.Context(), auth)
+			if source.State != "unsupported" || source.Reason != "qwencloud_quota_unsupported" || source.AccountProvenance != "unverified" {
+				t.Fatalf("QwenCloud credential inherited Bailian quota: %+v", source)
+			}
+		})
+	}
+}
+
 func TestQwenCLIObservationPreservesAcquisitionTimeAndRejectsStaleData(t *testing.T) {
 	now := time.Now().UTC()
 	binding := resource.Binding{}
