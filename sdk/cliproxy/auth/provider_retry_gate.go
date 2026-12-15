@@ -427,7 +427,21 @@ func (m *Manager) rearmSameProviderCredential(ctx context.Context, gate *provide
 		gate.exhaust(authID)
 		return false, nil
 	}
-	if err := m.waitForSameCredentialRetry(ctx, gate.SameCredentialWait(m.cooldownDisabledForAuth(auth))); err != nil {
+	wait := gate.SameCredentialWait(m.cooldownDisabledForAuth(auth))
+	if auth != nil && gate.retryAfter[authID] > 0 && pilotCodex(ctx, auth.Provider) {
+		// The adapter returns a remaining duration. The route also enforces
+		// the wire hint from producer exit, which can be slightly later.
+		// Align this single wait with the actual deadline before re-picking.
+		route := m.scheduledRouteIdentity(auth, gate.routeModel)
+		u := &m.providerSchedulingUse
+		u.mu.Lock()
+		state := u.backoff[route]
+		u.mu.Unlock()
+		if state.source == "retry_after" {
+			wait = max(wait, state.at.Sub(m.getContinuityClock().Now()))
+		}
+	}
+	if err := m.waitForSameCredentialRetry(ctx, wait); err != nil {
 		return false, err
 	}
 	if auth != nil {

@@ -581,6 +581,45 @@ func TestExecuteProviderRetry_Transient503UsesSameCredentialWait(t *testing.T) {
 	requireNearWaits(t, clock.waits(), 60*time.Second)
 }
 
+func TestRearmSameProviderCredentialHonorsWireDeadlineAtProducerExit(t *testing.T) {
+	const model = "pilot-test"
+	for _, tc := range []struct {
+		source string
+		want   time.Duration
+	}{
+		{"retry_after", time.Minute},
+		{"local_backoff", time.Minute - 500*time.Microsecond},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			ctx := WithRequestBudget(t.Context())
+			requestBudgetFromContext(ctx).persistentRetry = true
+			m := NewManager(nil, nil, nil)
+			clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Now())}
+			m.SetContinuityClockForTest(clock)
+			auth, err := m.Register(ctx, &Auth{ID: "pilot-retry", Provider: "codex", Status: StatusActive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			route := m.scheduledRouteIdentity(auth, model)
+			m.providerSchedulingUse.backoff = map[string]persistentRouteBackoff{
+				route: {at: clock.Now().Add(time.Minute), source: tc.source},
+			}
+			gate := newProviderRetryGate(1, time.Second)
+			gate.routeModel = model
+			remaining := time.Minute - 500*time.Microsecond
+			gate.noteTransient(auth.ID, &remaining)
+			tried := map[string]struct{}{auth.ID: {}, route: {}}
+			again, err := m.rearmSameProviderCredential(ctx, gate, tried, model)
+			if !again || err != nil || len(tried) != 0 {
+				t.Fatalf("again=%v err=%v tried=%v", again, err, tried)
+			}
+			if waits := clock.waits(); len(waits) != 1 || waits[0] != tc.want {
+				t.Fatalf("waits=%v, want one wait of %s", waits, tc.want)
+			}
+		})
+	}
+}
+
 func TestRearmSameProviderCredentialCanceledContextDoesNotRearm(t *testing.T) {
 	disableTransientCooldown(t)
 	manager := NewManager(nil, nil, nil)
