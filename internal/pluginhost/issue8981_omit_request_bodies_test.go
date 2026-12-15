@@ -1327,7 +1327,9 @@ func TestIssue8981_SkipPluginIDPolicyAndZeroAlloc(t *testing.T) {
 
 	// End-to-end nested execution (non-streaming and streaming) with 512 KiB request body.
 	handler := newIssue8981TestHandler(t, model, nil)
-	rawReq := []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}]}`, model, strings.Repeat("n", 512<<10)))
+	// Keep session derivation out of the body-copy measurement. Hashing
+	// the entire first message uses pooled buffers as large as the request.
+	rawReq := []byte(fmt.Sprintf(`{"session_id":"issue8981","model":%q,"messages":[{"role":"user","content":%q}]}`, model, strings.Repeat("n", 512<<10)))
 	noPluginHost := newHostWithRecords()
 
 	// Functional verification: skipped caller is not invoked, observer receives nil bodies.

@@ -258,7 +258,9 @@ func TestIssue8981_StreamHeaderInitOmitsRequestBodiesWhenAllOptOut(t *testing.T)
 	host.streamPayloadIncludesReqBody.Store(false)
 	handler.SetPluginHost(host)
 
-	rawReq := []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}]}`, model, string(bytes.Repeat([]byte("c"), 512<<10))))
+	// Keep session derivation out of the body-copy measurement. Hashing
+	// the entire first message uses pooled buffers as large as the request.
+	rawReq := []byte(fmt.Sprintf(`{"session_id":"issue8981","model":%q,"messages":[{"role":"user","content":%q}]}`, model, string(bytes.Repeat([]byte("c"), 512<<10))))
 	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai", model, rawReq, "")
 	for range dataChan {
 	}
