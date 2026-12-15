@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -280,17 +281,17 @@ func (h *Handler) codexQuotaRechecks(ctx context.Context, state resource.GateSta
 		intake int64
 	}
 	var due []pending
+	policyPauses := make(map[string]resource.Gate)
 	for _, gate := range state.Gates {
 		if gate.Applicability != "current" || len(gate.Targets) == 0 || gate.Subject == "provider" {
 			continue
 		}
 		details, intake := resourcecatalog.QuotaGateDetails(gate.Owner, gate.EvidenceID)
-		if details != nil && details.RecheckAtMS > 0 {
+		if details != nil {
 			due = append(due, pending{gate, details, intake})
+		} else if gate.Reason == "quota_windows_exhausted" && gate.Model == "" && strings.HasPrefix(gate.Owner, "cpa-manager.credential-policy.v1/") {
+			policyPauses[gate.Targets[0].ResourceID] = gate
 		}
-	}
-	if len(due) == 0 {
-		return nil
 	}
 	slices.SortFunc(due, func(a, b pending) int {
 		if a.due.RecheckAtMS < b.due.RecheckAtMS {
@@ -314,6 +315,45 @@ func (h *Handler) codexQuotaRechecks(ctx context.Context, state resource.GateSta
 	}
 	var out []codexQuotaRecheck
 	leases := make(map[string]resource.QuotaSource)
+	// A native 429 can fall back to a credential cooldown without creating
+	// a durable gate. Manager-owned gates can also lack reset metadata.
+	for id, a := range candidates {
+		if a == nil || ctx.Err() != nil {
+			continue
+		}
+		policy, paused := policyPauses[id]
+		cooling := a.Quota.Exceeded && a.Quota.Reason == "credential_quota"
+		if !cooling && !paused {
+			continue
+		}
+		bound := h.currentRuntimeSource(a)
+		if bound == nil || bound.ResourceIdentity.Scope != state.Scope {
+			continue
+		}
+		source := h.quotaSource(ctx, bound)
+		leases[id] = source
+		if source.State != "ready" || (!cooling && (source.SourceVersion != policy.SourceVersion || !reflect.DeepEqual(source.Targets, policy.Targets))) {
+			continue
+		}
+		// Token renewal can move UpdatedAt without a new quota observation.
+		observed := a.Quota.ObservedAt.UnixMilli()
+		if observed <= 0 {
+			observed = a.UpdatedAt.UnixMilli()
+		}
+		if observed <= 0 {
+			continue
+		}
+		var reset int64
+		if cooling && a.Quota.NextRecoverAt.UnixMilli() > observed {
+			reset = a.Quota.NextRecoverAt.UnixMilli()
+		}
+		digest := sha256.Sum256([]byte(fmt.Sprintf("cooldown/%s/%d/%d", id, observed, reset)))
+		out = append(out, codexQuotaRecheck{
+			Binding: source.Binding, AuthIndex: source.AuthIndex, SourceID: source.SourceID,
+			SubjectID: source.SubjectID, SourceVersion: source.SourceVersion,
+			ObservedAtMS: observed, PublishedAtMS: observed, RecheckAtMS: reset, ResetID: hex.EncodeToString(digest[:]),
+		})
+	}
 	for _, item := range due {
 		if ctx.Err() != nil {
 			break

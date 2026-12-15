@@ -105,6 +105,98 @@ func TestScopedCodexQuotaRecoveryAfterNativeRenewal(t *testing.T) {
 	testNativeQuotaInferenceAndRecovery(t, false, true, "")
 }
 
+func TestCodexWeeklyEarlyResetReleasesLegacyCooldown(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	var sends, reads atomic.Int32
+	upstream, network := quotaTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		date := time.Now().UTC().Truncate(time.Second)
+		switch r.URL.Path {
+		case "/backend-api/wham/usage":
+			if reads.Add(1) == 1 {
+				w.WriteHeader(502)
+				return
+			}
+			w.Header().Set("Date", date.Add(2*time.Second).Format(http.TimeFormat))
+			fmt.Fprintf(w, `{"plan_type":"pro","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"reset_at":%d,"limit_window_seconds":604800},"secondary_window":null},"additional_rate_limits":null}`, date.Add(168*time.Hour).Unix())
+		case "/backend-api/codex/responses":
+			if sends.Add(1) == 1 {
+				reset := date.Add(110 * time.Hour).Unix()
+				w.Header().Set("X-Codex-Active-Limit", "premium")
+				w.Header().Set("X-Codex-Primary-Used-Percent", "100")
+				w.Header().Set("X-Codex-Primary-Window-Minutes", "10080")
+				w.Header().Set("X-Codex-Primary-Reset-At", fmt.Sprint(reset+1))
+				w.WriteHeader(429)
+				fmt.Fprintf(w, `{"error":{"type":"usage_limit_reached","plan_type":"pro","limit_window_minutes":10080,"resets_at":%d,"resets_in_seconds":396000}}`, reset)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":%q,\"status\":\"completed\",\"output\":[]}}\n\n", model)
+		default:
+			t.Errorf("unexpected upstream path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	f := quotaOAuthFixture(t, network)
+	f.manager.SetConfig(f.server.cfg)
+	f.manager.RegisterExecutor(runtimeexecutor.NewCodexExecutor(f.server.cfg))
+	rt := upstream.Client().Transport.(*http.Transport).Clone()
+	rt.Proxy, rt.DialContext = nil, network.DialContext
+	t.Cleanup(rt.CloseIdleConnections)
+	f.manager.SetRoundTripperProvider(scopedQuotaTransport{rt})
+	a, _ := f.manager.GetByID("codex.json")
+	a.Disabled, a.Status = false, coreauth.StatusActive
+	if _, err := f.manager.Update(coreauth.WithSkipPersist(t.Context()), a); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: model}, {ID: "gpt-6.2-sol"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+	h := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&f.server.cfg.SDKConfig, f.manager))
+	f.server.engine.POST("/v1/responses", h.Responses)
+	send := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{"model":%q,"input":[]}`, model)))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		f.server.engine.ServeHTTP(w, req)
+		return w.Code
+	}
+	if code := send(); code != 429 || sends.Load() != 1 {
+		t.Fatalf("first request HTTP %d, sends %d", code, sends.Load())
+	}
+	paused, _ := f.manager.GetByID(a.ID)
+	if !paused.Unavailable || paused.Quota.Reason != "credential_quota" || time.Until(paused.NextRetryAfter) < 100*time.Hour {
+		t.Fatalf("missing long credential cooldown: %+v", paused.Quota)
+	}
+	var view struct {
+		QuotaRechecks []struct {
+			AuthIndex string `json:"auth_index"`
+		} `json:"quotaRechecks"`
+	}
+	if err := json.Unmarshal(f.request("inference-gates", 200), &view); err != nil || len(view.QuotaRechecks) != 1 || view.QuotaRechecks[0].AuthIndex != paused.Index {
+		t.Fatalf("missing runtime recheck: %+v %v", view, err)
+	}
+	s := quotaSourceFor(t, f, "codex-oauth-wham")
+	q := resource.QuotaQuery{Binding: s.Binding, AuthIndex: s.AuthIndex, SourceVersion: s.SourceVersion}
+	if failed := queryQuota(t, f, q, 200); failed.QueryStatus != "network_error" {
+		t.Fatalf("failure status: %s", failed.QueryStatus)
+	}
+	if live, _ := f.manager.GetByID(a.ID); !live.Unavailable {
+		t.Fatal("failed read released quota")
+	}
+	obs := queryQuota(t, f, q, 200)
+	live, _ := f.manager.GetByID(a.ID)
+	if !obs.RecoveryEligible || live.Unavailable || live.Quota.Exceeded || !live.NextRetryAfter.IsZero() || live.Status != coreauth.StatusActive {
+		t.Fatalf("verified weekly reset did not release credential: eligible=%t status=%s quota=%+v", obs.RecoveryEligible, live.Status, live.Quota)
+	}
+	for key, state := range live.ModelStates {
+		if state.Unavailable || state.Quota.Exceeded {
+			t.Fatalf("model still restricted: %s", key)
+		}
+	}
+	if code := send(); code != 200 || sends.Load() != 2 {
+		t.Fatalf("post-recovery HTTP %d, sends %d", code, sends.Load())
+	}
+}
+
 func testNativeQuotaInferenceAndRecovery(t *testing.T, whole, renew bool, scheduling string) {
 	model, sibling, gateModel := "gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.3-codex-spark"
 	if whole {

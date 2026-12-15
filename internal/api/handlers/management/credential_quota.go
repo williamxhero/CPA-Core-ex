@@ -476,10 +476,14 @@ func (h *Handler) QueryCredentialQuota(c *gin.Context) {
 			h.authManager.NotifyInferenceAdmissionChanged()
 		}
 	}
+	holdBinding := func(publish func() bool) bool {
+		return h.resourceCatalog.PublishIfBindingCurrent(&q.Binding, publish)
+	}
+	if _, err := h.authManager.RecoverCredentialQuota(ctx, runtime, queryStarted, obs, holdBinding); err != nil {
+		c.JSON(503, gin.H{"error": "quota_recovery_unavailable"})
+		return
+	}
 	if modelStatus == "success" {
-		holdBinding := func(publish func() bool) bool {
-			return h.resourceCatalog.PublishIfBindingCurrent(&q.Binding, publish)
-		}
 		if !publishCatalog(ctx, runtime, modelEpoch, modelIDs, holdBinding) {
 			modelStatus = "source_changed"
 		}
