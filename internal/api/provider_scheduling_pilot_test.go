@@ -1818,9 +1818,11 @@ func TestProviderSchedulingPersistentPilotUnclassifiedUpstreamRecovers(t *testin
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			clock := newProviderBudgetClock(time.Now(), true)
+			// A disconnected producer may release its slot after the first
+			// wait starts. Use the real wake signal and measure elapsed backoff:
+			// a clock that jumps to the capacity alarm skips the release.
 			var sends atomic.Int32
-			f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, clock, func(w http.ResponseWriter, _ *http.Request) {
+			f := newPersistentPilotHTTP(t, "[gpt-6.2-sol]", -1, nil, func(w http.ResponseWriter, _ *http.Request) {
 				if sends.Add(1) == 1 {
 					tc.fail(t, w)
 					return
@@ -1838,7 +1840,8 @@ func TestProviderSchedulingPersistentPilotUnclassifiedUpstreamRecovers(t *testin
 			if recover {
 				wantSends = 2
 			}
-			if sends.Load() != wantSends || len(clock.waits) != int(wantSends-1) || strings.Contains(body, "recovered-request") != recover ||
+			waitMS := ojson.Get(trace, "wait_ms").Int()
+			if sends.Load() != wantSends || (recover && waitMS < 900) || (!recover && waitMS != 0) || strings.Contains(body, "recovered-request") != recover ||
 				ojson.Get(trace, "send_count").Int() != int64(wantSends) || strings.Contains(body+trace, "CANARY") {
 				t.Fatalf("wrong recovery outcome: status=%d sends=%d body=%s trace=%s", w.Code, sends.Load(), body, trace)
 			}

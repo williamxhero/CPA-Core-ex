@@ -67,33 +67,33 @@ func configuredSchedulingClaims(cfg *internalconfig.Config, model string) []sche
 	for _, group := range cfg.OpenAICompatibility {
 		owner := util.OpenAICompatibleProviderKey(group.Name)
 		if len(group.APIKeyEntries) == 0 {
-			add(group.ResourceID, owner, "openai-compatible", group.Prefix, group.Priority, asModelAliasEntries(group.Models), group.Disabled, group.AutoHeld)
+			add(group.ResourceID, owner, "openai-compatible", group.Prefix, group.Priority, ModelAliasEntries(group.Models), group.Disabled, group.AutoHeld)
 			continue
 		}
 		for _, entry := range group.APIKeyEntries {
-			add(entry.ResourceID, owner, "openai-compatible", group.Prefix, group.Priority, asModelAliasEntries(group.Models), group.Disabled, group.AutoHeld)
+			add(entry.ResourceID, owner, "openai-compatible", group.Prefix, group.Priority, ModelAliasEntries(group.Models), group.Disabled, group.AutoHeld)
 		}
 	}
 	for _, entry := range cfg.CodexKey {
-		add(entry.ResourceID, "codex", "codex", entry.Prefix, entry.Priority, asModelAliasEntries(entry.Models), false, entry.AutoHeld)
+		add(entry.ResourceID, "codex", "codex", entry.Prefix, entry.Priority, ModelAliasEntries(entry.Models), false, entry.AutoHeld)
 	}
 	for _, entry := range cfg.ClaudeKey {
-		add(entry.ResourceID, "claude", "claude", entry.Prefix, entry.Priority, asModelAliasEntries(entry.Models), false, entry.AutoHeld)
+		add(entry.ResourceID, "claude", "claude", entry.Prefix, entry.Priority, ModelAliasEntries(entry.Models), false, entry.AutoHeld)
 	}
 	for _, entry := range cfg.GeminiKey {
-		add(entry.ResourceID, "gemini", "gemini", entry.Prefix, entry.Priority, asModelAliasEntries(entry.Models), false, entry.AutoHeld)
+		add(entry.ResourceID, "gemini", "gemini", entry.Prefix, entry.Priority, ModelAliasEntries(entry.Models), false, entry.AutoHeld)
 	}
 	for _, entry := range cfg.InteractionsKey {
-		add(entry.ResourceID, "interactions", "interactions", entry.Prefix, entry.Priority, asModelAliasEntries(entry.Models), false, entry.AutoHeld)
+		add(entry.ResourceID, "interactions", "interactions", entry.Prefix, entry.Priority, ModelAliasEntries(entry.Models), false, entry.AutoHeld)
 	}
 	for _, entry := range cfg.XAIKey {
-		add(entry.ResourceID, "xai", "xai", entry.Prefix, entry.Priority, asModelAliasEntries(entry.Models), false, entry.AutoHeld)
+		add(entry.ResourceID, "xai", "xai", entry.Prefix, entry.Priority, ModelAliasEntries(entry.Models), false, entry.AutoHeld)
 	}
 	for _, entry := range cfg.MetaKey {
-		add(entry.ResourceID, "meta", "meta", entry.Prefix, entry.Priority, asModelAliasEntries(entry.Models), false, entry.AutoHeld)
+		add(entry.ResourceID, "meta", "meta", entry.Prefix, entry.Priority, ModelAliasEntries(entry.Models), false, entry.AutoHeld)
 	}
 	for _, entry := range cfg.VertexCompatAPIKey {
-		add(entry.ResourceID, "vertex", "vertex", entry.Prefix, entry.Priority, asModelAliasEntries(entry.Models), false, entry.AutoHeld)
+		add(entry.ResourceID, "vertex", "vertex", entry.Prefix, entry.Priority, ModelAliasEntries(entry.Models), false, entry.AutoHeld)
 	}
 	return claims
 }

@@ -93,6 +93,7 @@ func (e *forceMappingCreditsFallbackExecutor) Execute(ctx context.Context, _ *Au
 	e.executeCreditsRequested = append(e.executeCreditsRequested, creditsRequested)
 	e.mu.Unlock()
 	if !creditsRequested {
+		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
 	}
 	payload := `{"model":"` + req.Model + `","message":{"model":"` + req.Model + `"}}`
@@ -107,6 +108,7 @@ func (e *forceMappingCreditsFallbackExecutor) ExecuteStream(ctx context.Context,
 	e.mu.Unlock()
 	ch := make(chan cliproxyexecutor.StreamChunk, 1)
 	if !creditsRequested {
+		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}}
 		close(ch)
 		return &cliproxyexecutor.StreamResult{Chunks: ch}, nil

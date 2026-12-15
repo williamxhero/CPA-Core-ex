@@ -233,10 +233,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		}
 	}
 	data = normalized
-	if errArchive := config.ValidateV8ConfigArchives(data, commentedSections); errArchive != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errArchive.Error()})
-		return
-	}
 	// Catalog provenance belongs to the native v8 entry, never shared v0 saves.
 	if len(parts) == 0 || parts[0] == "api-keys" || parts[0] == "plugins" {
 		if err = config.ValidateResourceManagementUpdate(sourceData, data, h.cfg); err != nil {

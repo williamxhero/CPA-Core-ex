@@ -237,7 +237,7 @@ func resourceGroupSourceRef(group *yaml.Node, index int) (string, error) {
 // regroupResourceKeys reverses source provenance, never durable-ID/name/key matching.
 func regroupResourceKeys(keys *yaml.Node, provider string, original, baseline *yaml.Node, projection resourceSaveProjection) (*yaml.Node, error) {
 	if provider == "openai-compatibility" {
-		out := groupLegacyKeys(keys, provider)
+		out := GroupLegacyKeys(keys, provider)
 		if err := preserveFilteredCompatibility(out, original, baseline, keys); err != nil {
 			return nil, err
 		}
@@ -281,7 +281,7 @@ func regroupResourceKeys(keys *yaml.Node, provider string, original, baseline *y
 			deleteYAMLPath(copy, "resource-group-id")
 			deleteYAMLPath(copy, "resource-group-name")
 			deleteYAMLPath(copy, "resource-source-ref")
-			fallback := groupLegacyKeys(&yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{copy}}, provider)
+			fallback := GroupLegacyKeys(&yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{copy}}, provider)
 			projection[provider] = append(projection[provider], resourceSaveSlot{len(out.Content), 0})
 			out.Content = append(out.Content, fallback.Content...)
 			continue

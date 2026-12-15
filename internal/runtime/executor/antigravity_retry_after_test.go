@@ -84,3 +84,28 @@ func TestAntigravityHTTPStatusErrForwardsPositiveTransientRetryAfter(t *testing.
 		requireRetryAfter(t, err, &two)
 	})
 }
+
+func TestAntigravityHTTPStatusErrRateLimitPreservesQuotaEvidence(t *testing.T) {
+	const limited = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}`
+	const quota = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}`
+	for _, tc := range []struct {
+		name, details string
+		transient     bool
+	}{
+		{"typed limit", limited, true},
+		{"untyped limit", `{"reason":"RATE_LIMIT_EXCEEDED"}`, false},
+		{"quota first", quota + "," + limited, false},
+		{"quota last", limited + "," + quota, false},
+		{"daily quota", `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"DailyRequestsPerProject"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[` + tc.details + `]}}`)
+			err := newAntigravityStatusErrWithHeaders(http.StatusTooManyRequests, http.Header{"Retry-After": {"600"}}, body)
+			if got := err.IsTransientRateLimit(); got != tc.transient {
+				t.Errorf("IsTransientRateLimit = %t, want %t", got, tc.transient)
+			}
+			delay := 10 * time.Minute
+			requireRetryAfter(t, err, &delay)
+		})
+	}
+}
