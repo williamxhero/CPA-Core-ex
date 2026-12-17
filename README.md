@@ -6,6 +6,16 @@
 
 [基础用法（中文）](README_CN.md) · [配置示例](config.example.yaml) · [管理面板](https://github.com/williamxhero/CPA-Manager-Plus-ex) · [用量与成本](https://github.com/williamxhero/CPA-Usage-Keeper-ex)
 
+## Chat 长请求诊断
+
+从 `8.1.27+1.19.0` 起，`requests.internal-streaming.mode` 默认 `auto`。客户端仍可发送非流式请求。Core 根据实际协议和请求内容选择可无损聚合的路径，客户端收到一份完整响应。未知接入和不兼容请求沿用原路径。原生流式照常逐段交付。
+
+在管理面板的内部流式设置中可查看选路原因、用量和兼容记录，按接入关闭或排除模型。全局 `off` 停止新增聚合。兼容记录默认保留 24 小时，过期后随下一次正常请求复核。仅在执行前明确拒绝新增字段且重放安全、预算允许时，同一路线可切回一次。见 [#225](https://github.com/williamxhero/CPA/issues/225)。
+
+`requests.nonstream-chat-keepalive-interval` 以秒为单位，默认 0。启用后，非流式 Chat 等待期间可写入 JSON 前导空白。客户端可通过 `X-Request-ID` 关联 `nonstream_chat` 与每次 `nonstream_upstream`，原生流对应 `stream_upstream`。阶段缺失记为 -1。心跳不计为模型输出，不增加尝试次数。
+
+保活已经提交 HTTP 200 时仍须检查 JSON 的 `error`、`error.http_status` 和可选的 `error.retry_after`。依赖原始 HTTP 状态及响应头的客户端应关闭 Chat 与通用非流式保活。对 `finish_reason=length` 单独检查截断，即使正文为空也不能直接重发。详见 [#224](https://github.com/williamxhero/CPA/issues/224)。
+
 ## 上游要求等一分钟，该等还是换号？
 
 假设凭证 A 遇到瞬时故障，返回 `Retry-After: 60`。默认换号阈值是 **30 秒**。如果凭证 B 能立即处理同一请求，Core 会直接换到 B。只有 A 可用时，下一次尝试仍须等满 60 秒。如果把阈值也调到 60 秒，这次等待刚好等于阈值，不会触发提前换号。

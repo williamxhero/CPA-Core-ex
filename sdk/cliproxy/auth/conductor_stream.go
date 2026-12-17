@@ -892,12 +892,17 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			if RequestBudgetEnforced(ctx) {
 				err = markUpstreamExecutionAttemptFromContext(ctx, err)
 			}
-			err = recordFailure(err)
 			recoveryClass, recoverySnap := midstreamAcc.Classify()
+			replayUnsafe := recoveryClass == MidstreamRecoveryReplayUnsafe
+			if replayUnsafe {
+				stopMidstreamReplayAfterToolCompletion(ctx)
+				recordMidstreamRecoveryObserved(ctx, recoveryClass)
+			}
+			err = recordFailure(err)
 			streamReq := cliproxyexecutor.Request{Payload: opts.OriginalRequest}
 			committedToClient := committed && !holdUntilComplete
 			allowMidstreamRecovery := midstreamRecoveryEligible(ctx, streamReq, opts, recoveryClass, recoverySnap, deliveredAny, committedToClient)
-			if !allowMidstreamRecovery && (deliveredAny || committedToClient) &&
+			if !replayUnsafe && !allowMidstreamRecovery && (deliveredAny || committedToClient) &&
 				midstreamRecoveryEligible(ctx, streamReq, opts, MidstreamRecoveryNone, MidstreamForwardedSnapshot{}, deliveredAny, committedToClient) {
 				// Visible or committed output without a text/tool class still
 				// needs an armed original resend so the request budget can repeat.
@@ -915,7 +920,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				activeReplay = replay
 			}
 			_, creditsContinue := err.(antigravityCreditsBootstrapContinue)
-			if !creditsContinue && !(creditsStream && isRequestStopError(err)) && retryable(err, allowMidstreamRecovery) {
+			if !replayUnsafe && !creditsContinue && !(creditsStream && isRequestStopError(err)) && retryable(err, allowMidstreamRecovery) {
 				// The call that just failed shares the sweep gate with later
 				// replays, so the ladder cannot add another 1+n on top.
 				if g := providerRetryGateFromContext(ctx); g != nil && auth != nil {
@@ -1082,7 +1087,12 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				}
 			}
 			failed = true
-			logRecovery("stream_recovery_stop", "terminal_error", err)
+			if replayUnsafe {
+				logRecovery("stream_recovery_stop", string(retryStopReplayUnsafe), err)
+				err = wrapRequestStopError(err)
+			} else {
+				logRecovery("stream_recovery_stop", "terminal_error", err)
+			}
 			if holdUntilComplete {
 				discardPending()
 			} else if len(pending) > 0 {

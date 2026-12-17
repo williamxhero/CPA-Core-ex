@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,6 +91,12 @@ func rpcStreamError(message string, detail *pluginabi.Error) error {
 			retryAfterSeconds: detail.RetryAfterSeconds,
 			credentialScoped:  detail.CredentialScoped,
 		}
+	}
+	// OpenCode and Qwen use this exact unstructured close reason for an
+	// attempt's idle watchdog. Keep structured errors authoritative, and
+	// let the scheduler check caller cancellation and replay safety.
+	if message == "stream exceeded request-timeout" {
+		return rpcError{Code: "upstream_attempt_timeout", message: message, statusCode: http.StatusGatewayTimeout}
 	}
 	if message != "" {
 		return fmt.Errorf("%s", message)

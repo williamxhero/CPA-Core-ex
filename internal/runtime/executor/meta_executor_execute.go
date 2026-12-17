@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -186,9 +185,16 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	e.recordMetaRequest(ctx, enriched, url, httpReq.Header.Clone(), prepared.body)
 
 	httpClient := helps.NewMetaHTTPClient(ctx, e.cfg, enriched, token, helps.MetaTransportLaneResponses, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	exchange := helps.PrepareInternalExchange(ctx, enriched, opts, e.Identifier(), url, helps.StreamResponses, prepared.baseModel, nil, false, true)
+	httpClient = exchange.Track(httpClient, reporter)
+	httpReq = exchange.Start(httpReq, reporter)
+	defer exchange.Stop(&err)
 	httpResp, errDo := httpClient.Do(httpReq)
+	errDo = exchange.Headers(httpResp, errDo)
 	if errDo != nil {
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return resp, errDo
 	}
@@ -199,7 +205,7 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	}()
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 
-	data, errRead := io.ReadAll(httpResp.Body)
+	data, errRead := exchange.Read(httpResp.Body, httpResp.Header)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)

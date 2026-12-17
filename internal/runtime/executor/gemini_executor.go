@@ -204,6 +204,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	_ = doc.Delete("session_id")
 
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	exchange, endpointURL := helps.PrepareGeminiExchange(ctx, auth, opts, e.Identifier(), endpointURL, baseModel, doc)
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, to.String())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
@@ -234,9 +235,15 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	})
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpClient = exchange.Track(httpClient, reporter)
+	httpReq = exchange.Start(httpReq, reporter)
+	defer exchange.Stop(&err)
 	httpResp, err := httpClient.Do(httpReq)
+	err = exchange.Headers(httpResp, err)
 	if err != nil {
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
@@ -259,7 +266,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		err = newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, b)
 		return resp, err
 	}
-	data, err := io.ReadAll(httpResp.Body)
+	data, err := exchange.Read(httpResp.Body, httpResp.Header)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -402,7 +409,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := httpClient.Do(httpReq)
+	httpResp, err := helps.DoNativeStream(httpReq, auth, e.Identifier(), baseModel, helps.StreamGemini, httpClient.Do)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err
@@ -687,9 +694,9 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			// Always mark truncated so MarkResult skips cooldown. Delivered
 			// output decides whether another credential may retry.
 			truncErr := statusErr{
-				code:                 http.StatusBadGateway,
-				msg:                  "upstream stream closed before finishReason",
-				streamTruncated:      true,
+				code:                  http.StatusBadGateway,
+				msg:                   "upstream stream closed before finishReason",
+				streamTruncated:       true,
 				streamDeliveredOutput: zeroOutputGuard.Emitted(),
 			}
 			helps.RecordAPIResponseError(ctx, e.cfg, truncErr)
@@ -915,6 +922,7 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 	})
 
 	httpClient := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	helps.RecordOriginal(ctx, auth, e.Identifier(), url, helps.StreamInteractions, targetName, false, false)
 	httpResp, errDo := httpClient.Do(httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -1007,7 +1015,7 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 	})
 
 	httpClient := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
-	httpResp, errDo := httpClient.Do(httpReq)
+	httpResp, errDo := helps.DoNativeStream(httpReq, auth, e.Identifier(), targetName, helps.StreamInteractions, httpClient.Do)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return nil, errDo

@@ -19,9 +19,11 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/chatstream"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/internalstream"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -68,9 +70,20 @@ func (c *hostHTTPClient) Do(ctx context.Context, req pluginapi.HTTPRequest) (plu
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, timing := startChatHTTP(ctx, false)
+	if timing != nil {
+		timing.effort = chatEffort(req.Body)
+		defer timing.finish(ctx)
+	}
 	resp, cfg, cleanup, errDo := c.doHTTP(ctx, req)
 	if errDo != nil {
 		return pluginapi.HTTPResponse{}, errDo
+	}
+	var reader io.Reader = resp.Body
+	if timing != nil {
+		timing.headers = timing.ms()
+		timing.status = resp.StatusCode
+		reader = io.TeeReader(reader, timing)
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -81,7 +94,13 @@ func (c *hostHTTPClient) Do(ctx context.Context, req pluginapi.HTTPRequest) (plu
 		}
 	}()
 	helps.RecordAPIResponseMetadata(ctx, cfg, resp.StatusCode, resp.Header.Clone())
-	body, errReadAll := io.ReadAll(resp.Body)
+	body, errReadAll := io.ReadAll(reader)
+	if timing != nil && errReadAll == nil {
+		timing.done()
+		if resp.StatusCode < 400 {
+			timing.echo = chatEffort(body)
+		}
+	}
 	if len(body) > 0 {
 		helps.AppendAPIResponseChunk(ctx, cfg, body)
 	}
@@ -105,14 +124,50 @@ func (c *hostHTTPClient) DoStream(ctx context.Context, req pluginapi.HTTPRequest
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, timing := startChatHTTP(ctx, true)
+	state, _ := ctx.Value(pluginStreamingKey{}).(*pluginStreaming)
+	native := state != nil && state.native && currentPluginPlan(ctx) != nil
+	var before int
+	if native {
+		budget, _ := coreauth.RequestBudgetSnapshotFromContext(ctx)
+		before = budget.Attempts
+	}
+	if timing != nil {
+		timing.effort = chatEffort(req.Body)
+	}
 	resp, cfg, cleanup, errDo := c.doHTTP(ctx, req)
 	if errDo != nil {
+		if native {
+			after, _ := coreauth.RequestBudgetSnapshotFromContext(ctx)
+			internalstream.Finish(ctx, true, after.Attempts-before)
+		}
+		if timing != nil {
+			timing.finish(ctx)
+		}
 		return pluginapi.HTTPStreamResponse{}, errDo
+	}
+	if timing != nil {
+		timing.headers, timing.status = timing.ms(), resp.StatusCode
 	}
 	helps.RecordAPIResponseMetadata(ctx, cfg, resp.StatusCode, resp.Header.Clone())
 	chunks := make(chan pluginapi.HTTPStreamChunk)
 	go func() {
 		defer close(chunks)
+		observer := timing
+		if native {
+			// Native SSE has no synchronous executor result. Reuse the
+			// diagnostic decoder to distinguish terminal close from cancellation.
+			if observer == nil {
+				observer = &chatHTTPTime{start: time.Now(), terminal: -1, complete: -1, status: resp.StatusCode, decoder: &chatstream.Decoder{}}
+			}
+			defer func() {
+				complete := observer.terminal >= 0 || observer.complete >= 0 && (observer.chatFinished || observer.decoder == nil)
+				internalstream.Finish(ctx, resp.StatusCode >= 400 || observer.streamFailed || !complete, 1)
+			}()
+		}
+		if timing != nil {
+			defer timing.finish(ctx)
+		}
 		defer func() {
 			if errClose := resp.Body.Close(); errClose != nil {
 				log.Warnf("pluginhost: stream response body close error: %v", errClose)
@@ -122,9 +177,21 @@ func (c *hostHTTPClient) DoStream(ctx context.Context, req pluginapi.HTTPRequest
 			}
 		}()
 		buf := make([]byte, 32*1024)
+		observe := pluginRejectionCandidate(ctx, req, resp)
+		var rejection []byte
 		for {
 			n, errRead := resp.Body.Read(buf)
 			if n > 0 {
+				if observe {
+					if len(rejection)+n <= 64<<10 {
+						rejection = append(rejection, buf[:n]...)
+					} else {
+						observe, rejection = false, nil
+					}
+				}
+				if observer != nil {
+					_, _ = observer.Write(buf[:n])
+				}
 				payload := bytes.Clone(buf[:n])
 				helps.AppendAPIResponseChunk(ctx, cfg, payload)
 				select {
@@ -134,6 +201,12 @@ func (c *hostHTTPClient) DoStream(ctx context.Context, req pluginapi.HTTPRequest
 				}
 			}
 			if errRead != nil {
+				if observe && errRead == io.EOF && ctx.Err() == nil {
+					internalstream.Reject(ctx, resp.StatusCode, rejection)
+				}
+				if observer != nil && errRead == io.EOF {
+					observer.done()
+				}
 				if errRead != io.EOF {
 					helps.RecordAPIResponseError(ctx, cfg, errRead)
 					select {
@@ -208,6 +281,9 @@ func (e hostInferenceDenied) Error() string { return e.cause.Error() }
 
 func (t hostInferenceTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	ctx := r.Context()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := cliproxyexecutor.AdmitInference(ctx); err != nil {
 		return nil, hostInferenceDenied{cause: err}
 	}

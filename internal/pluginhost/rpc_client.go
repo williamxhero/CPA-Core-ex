@@ -828,11 +828,12 @@ func (a *rpcPluginAdapter) Authenticate(ctx context.Context, req pluginapi.Front
 }
 
 func (a *rpcPluginAdapter) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
-	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	callbackID, closeCallback := a.openHostCallbackContext(withPluginStreaming(ctx, req, req.Stream))
 	defer closeCallback()
 	return callPlugin[pluginapi.ExecutorResponse](ctx, a.client, pluginabi.MethodExecutorExecute, rpcExecutorRequest{
-		ExecutorRequest: req,
-		HostCallbackID:  callbackID,
+		InternalStreaming: callbackID != "",
+		ExecutorRequest:   req,
+		HostCallbackID:    callbackID,
 	})
 }
 

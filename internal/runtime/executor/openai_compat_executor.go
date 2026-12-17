@@ -190,7 +190,18 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDoc(ctx, "openai compat executor", doc, true, resolveResponsesSignatureTargetModel(baseModel, req, opts), baseURL)
 	}
 	url := helps.AppendInferencePath(baseURL, endpoint)
+	protocol := helps.StreamChat
+	if endpoint == "/responses" {
+		protocol = helps.StreamResponses
+	}
+	known := helps.InternalStreamSupported(ctx, e.Identifier())
+	if compat != nil {
+		declared := strings.ToLower(strings.TrimSpace(compat.UpstreamProtocol))
+		known = known || declared == "chat" || declared == "responses"
+	}
+	exchange := helps.PrepareInternalExchange(ctx, auth, opts, e.Identifier(), url, protocol, baseModel, doc, known && endpoint != "/responses/compact" && helps.InternalPayloadSafe(e.cfg, baseModel, requestedModel), false)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	exchange.Finalize(doc)
 	translated = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(translated))
@@ -226,9 +237,15 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	})
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpClient = exchange.Track(httpClient, reporter)
+	httpReq = exchange.Start(httpReq, reporter)
+	defer exchange.Stop(&err)
 	httpResp, err := httpClient.Do(httpReq)
+	err = exchange.Headers(httpResp, err)
 	if err != nil {
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
@@ -240,6 +257,9 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		b, errRead := io.ReadAll(httpResp.Body)
+		if errRead == nil {
+			exchange.Reject(httpResp.StatusCode, b)
+		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -248,7 +268,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, b)
 		return resp, err
 	}
-	body, err := io.ReadAll(httpResp.Body)
+	body, err := exchange.Read(httpResp.Body, httpResp.Header)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -485,7 +505,11 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	// Early role/empty frames are only first-packet fallbacks, not effective tokens.
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
-	httpResp, err := httpClient.Do(httpReq)
+	protocol := helps.StreamChat
+	if endpoint == "/responses" {
+		protocol = helps.StreamResponses
+	}
+	httpResp, err := helps.DoNativeStream(httpReq, auth, e.Identifier(), baseModel, protocol, httpClient.Do)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err

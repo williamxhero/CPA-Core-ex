@@ -169,6 +169,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		return resp, errFinal
 	}
 	upstreamModel := strings.TrimSpace(doc.Get("model").String())
+	helps.RecordOriginal(ctx, auth, e.Identifier(), wsURL, "responses-websocket", baseModel, true, false)
 	if upstreamModel != "" && upstreamModel != baseModel {
 		reporter.SetUpstreamModel(upstreamModel)
 	}

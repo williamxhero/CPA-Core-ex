@@ -261,9 +261,16 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		AuthValue: authValue,
 	})
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	exchange := helps.PrepareInternalExchange(ctx, auth, opts, e.Identifier(), url, helps.StreamResponses, baseModel, nil, false, true)
+	httpClient = exchange.Track(httpClient, reporter)
+	httpReq = exchange.Start(httpReq, reporter)
+	defer exchange.Stop(&err)
 	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, prepareHeaders, nil)
+	err = exchange.Headers(httpResp, err)
 	if err != nil {
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
@@ -289,7 +296,10 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		err = e.codexHTTPBusinessError(ctx, auth, httpResp, b, upstreamBody, baseModel)
 		return resp, err
 	}
-	data, errRead := io.ReadAll(httpResp.Body)
+	data, errRead := exchange.Read(httpResp.Body, httpResp.Header)
+	if errGuard := exchange.Check(nil); errGuard != nil {
+		return resp, errGuard
+	}
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 
 	events := helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)

@@ -341,7 +341,18 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := doClaudeUpstreamRequest(httpClient, httpReq, bodyForUpstream, e.cfg)
+	httpResp, err := helps.DoNativeStream(httpReq, auth, e.Identifier(), upstreamModel, helps.StreamMessages, func(r *http.Request) (*http.Response, error) {
+		upstream, doErr := doClaudeUpstreamRequest(httpClient, r, bodyForUpstream, e.cfg)
+		if doErr != nil || upstream.StatusCode < 200 || upstream.StatusCode >= 300 {
+			return upstream, doErr
+		}
+		decoded, decodeErr := decodeResponseBody(upstream.Body, claudeResponseContentEncoding(upstream.Header))
+		if decodeErr != nil {
+			return upstream, decodeErr
+		}
+		upstream.Body = decoded
+		return upstream, nil
+	})
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, wrapClaudeFastRequestError(fastRequest, 0, err)
@@ -381,14 +392,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 		return nil, classifyClaudeUpstreamErrorWithCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
 	}
-	decodedBody, err := decodeResponseBody(httpResp.Body, claudeResponseContentEncoding(httpResp.Header))
-	if err != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, err)
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("response body close error: %v", errClose)
-		}
-		return nil, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, err)
-	}
+	decodedBody := httpResp.Body
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	go func() {
 		defer close(out)

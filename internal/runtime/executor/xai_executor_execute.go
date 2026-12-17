@@ -58,9 +58,16 @@ func (e *XAIExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req 
 	e.recordXAIRequest(ctx, auth, url, httpReq.Header.Clone(), prepared.body)
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	exchange := helps.PrepareInternalExchange(ctx, auth, opts, e.Identifier(), url, helps.StreamResponses, prepared.baseModel, nil, false, true)
+	httpClient = exchange.Track(httpClient, reporter)
+	httpReq = exchange.Start(httpReq, reporter)
+	defer exchange.Stop(&err)
 	httpResp, err := httpClient.Do(httpReq)
+	err = exchange.Headers(httpResp, err)
 	if err != nil {
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
@@ -81,7 +88,7 @@ func (e *XAIExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req 
 		return resp, xaiStatusErr(httpResp.StatusCode, data, httpResp.Header)
 	}
 
-	data, err := io.ReadAll(httpResp.Body)
+	data, err := exchange.Read(httpResp.Body, httpResp.Header)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)

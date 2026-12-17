@@ -125,6 +125,13 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		changes = append(changes, fmt.Sprintf("nonstream-keepalive-interval: %d -> %d", oldCfg.NonStreamKeepAliveInterval, newCfg.NonStreamKeepAliveInterval))
 	}
 
+	if !reflect.DeepEqual(oldCfg.InternalStreaming, newCfg.InternalStreaming) {
+		changes = append(changes, "requests.internal-streaming changed")
+	}
+	if oldCfg.NonStreamChatKeepAliveInterval != newCfg.NonStreamChatKeepAliveInterval {
+		changes = append(changes, fmt.Sprintf("nonstream-chat-keepalive-interval: %d -> %d", oldCfg.NonStreamChatKeepAliveInterval, newCfg.NonStreamChatKeepAliveInterval))
+	}
+
 	// Quota-exceeded behavior
 	if oldCfg.QuotaExceeded.SwitchProject != newCfg.QuotaExceeded.SwitchProject {
 		changes = append(changes, fmt.Sprintf("quota-exceeded.switch-project: %t -> %t", oldCfg.QuotaExceeded.SwitchProject, newCfg.QuotaExceeded.SwitchProject))

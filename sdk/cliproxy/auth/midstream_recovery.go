@@ -14,6 +14,7 @@ const (
 	MidstreamRecoveryNone         MidstreamRecoveryClass = "none"
 	MidstreamRecoveryTextContinue MidstreamRecoveryClass = "text_continue"
 	MidstreamRecoveryToolResend   MidstreamRecoveryClass = "tool_resend"
+	MidstreamRecoveryReplayUnsafe MidstreamRecoveryClass = "replay_unsafe"
 
 	midstreamContinueUserText           = "Continue from where you stopped. Do not repeat any text you already wrote."
 	midstreamRecoveryModeOriginalResend = "original_resend"
@@ -26,11 +27,23 @@ type MidstreamForwardedSnapshot struct {
 type MidstreamForwardedAccumulator struct {
 	plainText       strings.Builder
 	incompleteTool  bool
+	completedTool   bool
 	toolOutstanding int
-	chatToolOpen    map[int]bool
+	chatToolOpen    map[chatToolPosition]*chatToolArguments
 	chatReasoning   bool
 	chatOtherOutput bool
 	chatLength      bool
+}
+
+type chatToolPosition struct {
+	choice int64
+	call   int64
+}
+
+type chatToolArguments struct {
+	identified bool
+	named      bool
+	value      strings.Builder
 }
 
 func (a *MidstreamForwardedAccumulator) Observe(payload []byte) {
@@ -94,6 +107,8 @@ func (a *MidstreamForwardedAccumulator) observeJSON(data []byte) {
 		a.observeResponsesOutputItem(eventType, root.Get("item"))
 	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
 		a.noteResponsesToolActivity()
+	case "response.function_call_arguments.done", "response.custom_tool_call_input.done":
+		a.completedTool = true
 	case "content_block_delta":
 		delta := root.Get("delta")
 		deltaType, _ := ojsonString(delta.Get("type"))
@@ -150,20 +165,17 @@ func (a *MidstreamForwardedAccumulator) observeChatChoices(choices ojson.Result)
 				return true
 			})
 			if toolCalls := delta.Get("tool_calls"); toolCalls.IsArray() {
-				if a.chatToolOpen == nil {
-					a.chatToolOpen = make(map[int]bool)
-				}
 				for _, call := range toolCalls.Array() {
 					if !call.IsObject() {
 						continue
 					}
-					idx := 0
-					if index := call.Get("index"); index.Type == ojson.Number {
-						idx = int(index.Int())
-					}
-					a.chatToolOpen[idx] = true
-					a.incompleteTool = true
+					position := chatToolPosition{choice: item.Get("index").Int(), call: call.Get("index").Int()}
+					a.observeChatToolArguments(position, call.Get("id").String() != "", call.Get("function"))
 				}
+			}
+			if functionCall := delta.Get("function_call"); functionCall.IsObject() {
+				position := chatToolPosition{choice: item.Get("index").Int(), call: -1}
+				a.observeChatToolArguments(position, true, functionCall)
 			}
 		}
 		if fr, ok := ojsonString(item.Get("finish_reason")); ok {
@@ -171,9 +183,8 @@ func (a *MidstreamForwardedAccumulator) observeChatChoices(choices ojson.Result)
 			case "length":
 				a.chatLength = len(items) == 1
 			case "tool_calls", "function_call":
-				for idx := range a.chatToolOpen {
-					delete(a.chatToolOpen, idx)
-				}
+				a.completedTool = true
+				clear(a.chatToolOpen)
 				if a.toolOutstanding > 0 {
 					a.toolOutstanding--
 				}
@@ -182,6 +193,31 @@ func (a *MidstreamForwardedAccumulator) observeChatChoices(choices ojson.Result)
 				}
 			}
 		}
+	}
+}
+
+func (a *MidstreamForwardedAccumulator) observeChatToolArguments(position chatToolPosition, identified bool, function ojson.Result) {
+	if a.completedTool {
+		return
+	}
+	if a.chatToolOpen == nil {
+		a.chatToolOpen = make(map[chatToolPosition]*chatToolArguments)
+	}
+	tool := a.chatToolOpen[position]
+	if tool == nil {
+		tool = &chatToolArguments{}
+		a.chatToolOpen[position] = tool
+	}
+	a.incompleteTool = true
+	tool.identified = tool.identified || identified
+	tool.named = tool.named || function.Get("name").String() != ""
+	tool.value.WriteString(function.Get("arguments").String())
+	arguments := strings.TrimSpace(tool.value.String())
+	if tool.identified && tool.named && strings.HasPrefix(arguments, "{") && strings.HasSuffix(arguments, "}") && ojson.Valid(arguments) {
+		// A callable tool with complete arguments can already run downstream,
+		// even when a disconnect prevents its finish_reason from arriving.
+		a.completedTool = true
+		clear(a.chatToolOpen)
 	}
 }
 
@@ -200,7 +236,17 @@ func (a *MidstreamForwardedAccumulator) observeResponsesOutputItem(eventType str
 		a.toolOutstanding++
 	case "response.output_item.done":
 		status, _ := ojsonString(item.Get("status"))
-		if strings.EqualFold(strings.TrimSpace(status), "completed") {
+		// A lone empty function placeholder is preamble, not a callable
+		// result. Earlier deltas may supply fields omitted from the final
+		// item, so never apply this exception after tool activity.
+		if itemType == "function_call" && strings.TrimSpace(status) == "" && !a.incompleteTool &&
+			item.Get("name").String() == "" && item.Get("call_id").String() == "" &&
+			item.Get("arguments").String() == "" {
+			a.incompleteTool = true
+			return
+		}
+		if strings.TrimSpace(status) == "" || strings.EqualFold(strings.TrimSpace(status), "completed") {
+			a.completedTool = true
 			if a.toolOutstanding > 0 {
 				a.toolOutstanding--
 			}
@@ -223,6 +269,9 @@ func (a *MidstreamForwardedAccumulator) Classify() (MidstreamRecoveryClass, Mids
 	}
 	text := a.plainText.String()
 	snap := MidstreamForwardedSnapshot{AssistantPlainText: text}
+	if a.completedTool {
+		return MidstreamRecoveryReplayUnsafe, snap
+	}
 	if a.incompleteTool || a.toolOutstanding > 0 || len(a.chatToolOpen) > 0 {
 		return MidstreamRecoveryToolResend, snap
 	}
@@ -242,7 +291,7 @@ func ClassifyMidstreamForwarded(payloads ...[]byte) (MidstreamRecoveryClass, Mid
 
 func MidstreamRecoveryObservedMode(class MidstreamRecoveryClass) string {
 	switch class {
-	case MidstreamRecoveryTextContinue, MidstreamRecoveryToolResend:
+	case MidstreamRecoveryTextContinue, MidstreamRecoveryToolResend, MidstreamRecoveryReplayUnsafe:
 		return string(class)
 	default:
 		return midstreamRecoveryModeOriginalResend
@@ -255,6 +304,8 @@ func BuildMidstreamRecoveryUpstreamBody(originalRequest []byte, sourceFormat tra
 		return append([]byte(nil), originalRequest...), nil
 	case MidstreamRecoveryTextContinue:
 		return buildMidstreamTextContinueBody(originalRequest, sourceFormat, snapshot.AssistantPlainText)
+	case MidstreamRecoveryReplayUnsafe:
+		return nil, errBudgetReplayUnsafe
 	default:
 		return append([]byte(nil), originalRequest...), nil
 	}

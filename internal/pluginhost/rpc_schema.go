@@ -106,8 +106,9 @@ type rpcAuthModelRequest struct {
 
 type rpcExecutorRequest struct {
 	pluginapi.ExecutorRequest
-	StreamID       string `json:"stream_id,omitempty"`
-	HostCallbackID string `json:"host_callback_id,omitempty"`
+	InternalStreaming bool   `json:"internal_streaming,omitempty"`
+	StreamID          string `json:"stream_id,omitempty"`
+	HostCallbackID    string `json:"host_callback_id,omitempty"`
 }
 
 type rpcExecutorHTTPRequest struct {

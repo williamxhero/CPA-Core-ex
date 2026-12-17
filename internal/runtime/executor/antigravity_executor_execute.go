@@ -399,6 +399,7 @@ unaryLegLoop:
 			}
 			cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 			var errDo error
+			helps.RecordOriginal(ctx, auth, e.Identifier(), attemptReq.URL.String(), "antigravity-unary", selection.ID, false, false)
 			httpResp, errDo = tracedClient.Do(attemptReq)
 			if errDo != nil {
 				if attempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
@@ -1172,6 +1173,7 @@ claudeLegLoop:
 			}
 			cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 			var errDo error
+			helps.RecordOriginal(ctx, auth, e.Identifier(), attemptReq.URL.String(), "antigravity-sse", selection.ID, true, false)
 			httpResp, errDo = tracedClient.Do(attemptReq)
 			if errDo != nil {
 				if attempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {

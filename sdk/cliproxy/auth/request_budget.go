@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	executor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 type requestBudgetKey struct{}
@@ -38,6 +39,7 @@ type RequestBudgetSnapshot struct {
 	Round                 int
 	RoundAttempts         int
 	ActiveWait            time.Duration
+	SameCredentialWait    time.Duration
 	OutputCommitted       bool
 	ReplayUnsafe          bool
 	UpstreamCode          string
@@ -52,10 +54,13 @@ type RequestBudgetSnapshot struct {
 }
 
 type requestBudget struct {
-	trace atomic.Pointer[routingTrace]
-	mu    sync.Mutex
+	streamFallbackUsed atomic.Bool
+	trace              atomic.Pointer[routingTrace]
+	mu                 sync.Mutex
 	RequestBudgetSnapshot
 	enforced                       bool
+	protectChatReplay              bool
+	retryLimitReached              bool
 	persistentRetry                bool
 	persistentLimit                int
 	pilotTransientSweep            int
@@ -157,6 +162,9 @@ func (m *Manager) setupRequestBudget(ctx context.Context, req executor.Request, 
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !opts.Stream && opts.SourceFormat == translator.FormatOpenAI {
+		b.protectChatReplay = true
+	}
 	if !b.enforced && enforce {
 		b.enforced = true
 		_, b.maxCredentials, _ = m.retrySettings()
@@ -291,6 +299,9 @@ func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity 
 		if b.persistentRetry && !b.deadline.IsZero() && !b.now().Before(b.deadline) {
 			return context.DeadlineExceeded
 		}
+		if (b.enforced || b.protectChatReplay) && b.ReplayUnsafe && b.Attempts > 0 {
+			return errBudgetReplayUnsafe
+		}
 		if b.enforced {
 			if auth == nil {
 				// An unbound plugin cannot prove it is a different upstream
@@ -300,9 +311,6 @@ func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity 
 				}
 			} else if !b.antigravityAdmit(sendCtx, auth, req.Model) {
 				return errBudgetCredentialLimit
-			}
-			if b.ReplayUnsafe && b.Attempts > 0 {
-				return errBudgetReplayUnsafe
 			}
 			// b.mu is already held. Reading a budget snapshot here would re-lock it.
 			state := streamReplayStateFromContext(sendCtx)
@@ -345,7 +353,7 @@ func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity 
 
 func requestMayRunHostedTools(payload []byte) bool {
 	root := ojson.ParseBytes(payload)
-	if root.Get("previous_response_id").Exists() {
+	if root.Get("previous_response_id").Exists() || root.Get("web_search_options").IsObject() {
 		return true
 	}
 	for _, tool := range root.Get("tools").Array() {
@@ -366,6 +374,11 @@ func requestMayRunHostedTools(payload []byte) bool {
 
 func budgetCanRepeat(ctx context.Context) bool {
 	if !RequestBudgetEnforced(ctx) {
+		if b := requestBudgetFromContext(ctx); b != nil {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return !b.protectChatReplay || !b.ReplayUnsafe
+		}
 		return true
 	}
 	if budgetAllowsMidstreamOriginalResend(ctx) {
@@ -954,6 +967,11 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 			}
 		}
 		if !m.canOpenScheduledRound(ctx, opts, roundCause, s.Round, defaultRetry, homeLimit, providers, model) {
+			if defaultRetry >= 0 && s.Round >= defaultRetry && scheduledRecoveryTransient(ctx, roundCause) {
+				b.mu.Lock()
+				b.retryLimitReached = true
+				b.mu.Unlock()
+			}
 			break
 		}
 		opportunity := m.scheduledOpportunity(ctx, providers, model, opts, nil, roundCause)

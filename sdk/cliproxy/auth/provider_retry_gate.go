@@ -489,7 +489,19 @@ func (m *Manager) waitForSameCredentialRetry(ctx context.Context, wait time.Dura
 		// downstream keep-alives for every provider.
 		cliproxyexecutor.NotifyContinuityWaitStart(ctx)
 		defer cliproxyexecutor.NotifyContinuityWaitEnd(ctx)
-		return m.getContinuityClock().Wait(ctx, wait)
+		clock := m.getContinuityClock()
+		start := clock.Now()
+		err := clock.Wait(ctx, wait)
+		if b := requestBudgetFromContext(ctx); b != nil {
+			elapsed := clock.Now().Sub(start)
+			b.mu.Lock()
+			// The retry delay is observable, but never consumes or refills
+			// the distinct scheduler availability wait budget.
+			b.SameCredentialWait += max(0, elapsed)
+			updateRoutingAccounting(b.trace.Load(), b.RequestBudgetSnapshot)
+			b.mu.Unlock()
+		}
+		return err
 	}
 	return ctx.Err()
 }

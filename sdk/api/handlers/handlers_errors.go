@@ -213,7 +213,7 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 	}
 	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
 		for key, values := range FilterUpstreamHeaders(msg.Addon) {
-			if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(msg.Headers, key) {
+			if len(values) == 0 || IsCPAReservedResponseHeader(key) || IsRoutingCorrelationHeader(c, key) || hasHeaderIgnoreCase(msg.Headers, key) {
 				continue
 			}
 			canonicalKey := http.CanonicalHeaderKey(key)

@@ -352,6 +352,19 @@ requests:
 
   # When > 0, emit blank lines every N seconds for non-streaming responses to prevent idle timeouts.
   nonstream-keepalive-interval: 0
+  # Positive seconds override the global interval for non-streaming Chat Completions.
+  # The first blank line commits HTTP 200. Check the final JSON for late errors.
+  nonstream-chat-keepalive-interval: 0
+  # Internal streaming only applies to verified protocol paths. Existing
+  # executor-native streaming and explicit plugin restrictions take priority.
+  internal-streaming:
+    mode: auto
+    idle-timeout: 5m
+    compatibility-cache-ttl: 24h
+    # providers:
+    #   opencode-go:
+    #     mode: auto
+    #     exclude-models: [example-model]
 
   # Streaming behavior (SSE keep-alives + safe bootstrap retries).
   # streaming:

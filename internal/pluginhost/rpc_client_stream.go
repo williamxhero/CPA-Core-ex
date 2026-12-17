@@ -15,12 +15,13 @@ func (a *rpcPluginAdapter) ExecuteStream(ctx context.Context, req pluginapi.Exec
 		return pluginapi.ExecutorStreamResponse{}, fmt.Errorf("plugin stream bridge is unavailable")
 	}
 	streamID, chunks, cleanupStream := a.host.streams.openWithMeasurements(ctx, a.id, a.instance, helps.PluginUsageMeasurementCollectorFromContext(ctx))
-	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	callbackID, closeCallback := a.openHostCallbackContext(withPluginStreaming(ctx, req, true))
 	cleanup := combinedCleanup(cleanupStream, closeCallback)
 	rpcReq := rpcExecutorRequest{
-		ExecutorRequest: req,
-		StreamID:        streamID,
-		HostCallbackID:  callbackID,
+		InternalStreaming: callbackID != "",
+		ExecutorRequest:   req,
+		StreamID:          streamID,
+		HostCallbackID:    callbackID,
 	}
 	resp, errCall := callPlugin[rpcExecutorStreamResponse](ctx, a.client, pluginabi.MethodExecutorExecuteStream, rpcReq)
 	if errCall != nil {

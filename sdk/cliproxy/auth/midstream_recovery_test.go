@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -96,6 +97,10 @@ func TestClassifyMidstreamForwarded_ToolResend(t *testing.T) {
 		payload []byte
 	}{
 		{
+			name:    "responses_empty_function_preamble",
+			payload: sse(`{"type":"response.output_item.done","item":{"type":"function_call","id":"discarded","arguments":""}}`),
+		},
+		{
 			name: "responses_incomplete_function_call",
 			payload: sse(
 				`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","status":"in_progress"}}`,
@@ -130,15 +135,69 @@ func TestClassifyMidstreamForwarded_ToolResend(t *testing.T) {
 	}
 }
 
-func TestClassifyMidstreamForwarded_CompleteToolNotIncomplete(t *testing.T) {
-	payload := sse(
-		`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","status":"in_progress"}}`,
-		`{"type":"response.function_call_arguments.delta","delta":"{}"}`,
-		`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}","status":"completed"}}`,
-	)
-	class, _ := ClassifyMidstreamForwarded(payload)
-	if class != MidstreamRecoveryNone {
-		t.Fatalf("complete tool without plain text class = %q, want %q", class, MidstreamRecoveryNone)
+func TestClassifyMidstreamForwarded_CompletedToolBlocksReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{
+			name:    "responses_statusless_callable",
+			payload: sse(`{"type":"response.output_item.done","item":{"type":"function_call","name":"lookup","call_id":"call_1","arguments":"{}"}}`),
+		},
+		{
+			name: "responses_empty_final_item_after_deltas",
+			payload: sse(
+				`{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","call_id":"call_1"}}`,
+				`{"type":"response.function_call_arguments.delta","delta":"{}"}`,
+				`{"type":"response.output_item.done","item":{"type":"function_call","arguments":""}}`,
+			),
+		},
+		{
+			name: "chat_finish_precedes_other_partial_output",
+			payload: sse(
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{}"}}]}}]}`,
+				`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+				`{"choices":[{"index":1,"delta":{"content":"partial"}}]}`,
+			),
+		},
+		{
+			name:    "legacy_chat_function_call_finish",
+			payload: sse(`{"choices":[{"index":0,"delta":{},"finish_reason":"function_call"}]}`),
+		},
+		{
+			name: "chat_callable_arguments_before_finish",
+			payload: sse(
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{\"x\":"}}]}}]}`,
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}`,
+			),
+		},
+		{
+			name: "responses_completed_output_item",
+			payload: sse(
+				`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","status":"in_progress"}}`,
+				`{"type":"response.function_call_arguments.delta","delta":"{}"}`,
+				`{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}","status":"completed"}}`,
+				`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"lookup","status":"in_progress"}}`,
+			),
+		},
+		{
+			name:    "responses_done_arguments_before_done_item",
+			payload: sse(`{"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{}"}`),
+		},
+		{
+			name:    "responses_done_custom_input",
+			payload: sse(`{"type":"response.custom_tool_call_input.done","item_id":"tool_1","input":"fixture"}`),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			class, snapshot := ClassifyMidstreamForwarded(tc.payload)
+			if class != MidstreamRecoveryReplayUnsafe {
+				t.Fatalf("recovery class = %q, want %q", class, MidstreamRecoveryReplayUnsafe)
+			}
+			if body, err := BuildMidstreamRecoveryUpstreamBody([]byte(`{}`), translator.FormatOpenAI, class, snapshot); len(body) != 0 || !errors.Is(err, errBudgetReplayUnsafe) {
+				t.Fatalf("unsafe replay body = %q, error = %v", body, err)
+			}
+		})
 	}
 }
 

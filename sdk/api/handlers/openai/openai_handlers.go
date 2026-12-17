@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -21,11 +22,14 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	responsesconverter "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/openai/responses"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	log "github.com/sirupsen/logrus"
 )
 
 // OpenAIAPIHandler contains the handlers for OpenAI API endpoints.
@@ -470,21 +474,65 @@ func convertChatCompletionsStreamChunkToCompletions(chunkData []byte) []byte {
 //   - c: The Gin context containing the HTTP request and response
 //   - rawJSON: The raw JSON bytes of the OpenAI-compatible request
 func (h *OpenAIAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSON []byte) {
+	started := time.Now()
 	c.Header("Content-Type", "application/json")
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
+	cliCtx = logging.WithChatStart(handlers.PrepareChatRequestID(c, cliCtx), started)
+	stopKeepAlive := h.StartNonStreamingChatKeepAlive(c, cliCtx)
+	defer stopKeepAlive()
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, h.GetAlt(c))
 	stopKeepAlive()
-	if errMsg != nil {
-		h.WriteErrorResponse(c, errMsg)
-		cliCancel(errMsg.Error)
-		return
+	ready, heartbeat := time.Since(started).Milliseconds(), c.Writer.Written()
+	status, outcome := http.StatusOK, "success"
+	budget, _ := coreauth.RequestBudgetSnapshotFromContext(cliCtx)
+	stop := budget.RetryStopReason
+	switch {
+	case cliCtx.Err() != nil:
+		status, outcome = 499, logging.ChatCancellation(cliCtx)
+		if outcome == "request_deadline" {
+			status = http.StatusGatewayTimeout
+			h.WriteChatError(c, cliCtx, &interfaces.ErrorMessage{StatusCode: status, Error: context.DeadlineExceeded})
+		}
+		if stop == "" {
+			stop = outcome
+		}
+		logging.SetResponseStatus(cliCtx, status)
+	case errMsg != nil:
+		status, outcome = errMsg.StatusCode, "error"
+		if heartbeat {
+			outcome = "late_error"
+		}
+		if stop == "" && budget.ReplayUnsafe {
+			stop = "replay_unsafe"
+		}
+		h.WriteChatError(c, cliCtx, errMsg)
+	default:
+		outcome = handlers.ChatOutcome(resp)
+		if !heartbeat {
+			handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
+		}
+		if _, err := c.Writer.Write(resp); err != nil {
+			status, outcome = 499, "write_failed"
+			logging.SetResponseStatus(cliCtx, status)
+		}
 	}
-	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	_, _ = c.Writer.Write(resp)
-	cliCancel()
+	if stop == "" {
+		stop = "none"
+	}
+	level := log.InfoLevel
+	if status >= 400 || strings.HasPrefix(outcome, "truncated") {
+		level = log.WarnLevel
+	}
+	log.WithField("request_id", logging.GetRequestID(cliCtx)).Logf(level,
+		"nonstream_chat ready_ms=%d elapsed_ms=%d keepalive=%t http_status=%d status=%d outcome=%s send_count=%d wait_ms=%d retry_stop_reason=%s",
+		ready, time.Since(started).Milliseconds(), heartbeat, c.Writer.Status(), status, outcome, budget.Attempts, (budget.ActiveWait + budget.SameCredentialWait).Milliseconds(), stop)
+	if errMsg != nil {
+		cliCancel(errMsg.Error)
+	} else {
+		cliCancel()
+	}
 }
 
 // handleStreamingResponse handles streaming responses for Gemini models.
@@ -508,7 +556,8 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 	}
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, c.Request.Context())
+	cliCtx = logging.WithChatStreamStart(handlers.PrepareChatRequestID(c, cliCtx), time.Now())
 	setSSEHeaders := func() {
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
@@ -531,13 +580,31 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 		flusher.Flush()
 		return true
 	}
+	writeDeadline := func() {
+		if c.Request.Context().Err() != context.DeadlineExceeded {
+			return
+		}
+		msg := &interfaces.ErrorMessage{StatusCode: http.StatusGatewayTimeout, Error: context.DeadlineExceeded}
+		logging.SetResponseStatus(cliCtx, msg.StatusCode)
+		if !committed {
+			h.WriteErrorResponse(c, msg)
+			return
+		}
+		h.LoggingAPIResponseError(c, msg)
+		_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", handlers.ChatLateErrorBody(msg))
+		flusher.Flush()
+	}
 	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(h.CurrentConfig())
 	defer stopKeepAlive()
 
 	dataChan, resolvedHeaders, errChan, okBootstrap := h.ExecuteStreamWithPreFTKeepAlive(
 		c, cliCtx, func(err error) { cliCancel(err) }, h.HandlerType(), modelName, rawJSON, h.GetAlt(c), keepAliveC, writeKeepAlive,
 	)
-	if !okBootstrap {
+	if !okBootstrap || c.Request.Context().Err() != nil {
+		writeDeadline()
+		if okBootstrap {
+			cliCancel(c.Request.Context().Err())
+		}
 		return
 	}
 	upstreamHeaders = resolvedHeaders
@@ -548,9 +615,15 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 	for {
 		select {
 		case <-c.Request.Context().Done():
+			writeDeadline()
 			cliCancel(c.Request.Context().Err())
 			return
 		case errMsg, ok := <-errChan:
+			if c.Request.Context().Err() != nil {
+				writeDeadline()
+				cliCancel(c.Request.Context().Err())
+				return
+			}
 			if !ok {
 				// Err channel closed cleanly; wait for data channel.
 				errChan = nil
@@ -574,6 +647,11 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 			}
 			return
 		case chunk, ok := <-dataChan:
+			if c.Request.Context().Err() != nil {
+				writeDeadline()
+				cliCancel(c.Request.Context().Err())
+				return
+			}
 			if !ok {
 				stopKeepAlive()
 				stopWaitKeepAlive()

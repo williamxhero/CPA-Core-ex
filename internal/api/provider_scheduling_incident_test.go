@@ -496,7 +496,16 @@ func TestProviderSchedulingShadowComparesWithoutDispatchOrReservation(t *testing
 		if res.StatusCode != wantStatus || (wantText != "" && !strings.Contains(string(raw), wantText)) {
 			t.Fatalf("caller=%s status=%d want=%d: %s", caller, res.StatusCode, wantStatus, raw)
 		}
-		return res.Header.Get("X-Request-ID")
+		// Every accepted Chat request has a correlation ID. Only a routing
+		// trace in the manager establishes that scheduling was active.
+		id := res.Header.Get("X-Request-ID")
+		if wantStatus == 200 && id == "" {
+			t.Fatal("missing Chat correlation ID")
+		}
+		if _, tracked := f.manager.RoutingTrace(id); !tracked {
+			return ""
+		}
+		return id
 	}
 	policy.Mode = "shadow"
 	f.manager.SetConfig(cfg)

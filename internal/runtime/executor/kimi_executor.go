@@ -167,14 +167,17 @@ func (e *KimiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	normalizeKimiTemperatureDoc(doc)
 
 	url := helps.ResolveKimiChatURL(auth)
+	known := url == helps.ResolveKimiChatURL(nil) || helps.InternalStreamSupported(ctx, e.Identifier())
+	exchange := helps.PrepareInternalExchange(ctx, auth, opts, e.Identifier(), url, helps.StreamChat, upstreamModel, doc, known && helps.InternalPayloadSafe(e.cfg, baseModel, requestedModel), false)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	aggregate := exchange.Finalize(doc)
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, e.Identifier())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return resp, err
 	}
-	applyKimiHeadersWithAuth(httpReq, token, false, auth)
+	applyKimiHeadersWithAuth(httpReq, token, aggregate, auth)
 	var attrs map[string]string
 	if auth != nil {
 		attrs = auth.Attributes
@@ -199,9 +202,15 @@ func (e *KimiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	})
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpClient = exchange.Track(httpClient, reporter)
+	httpReq = exchange.Start(httpReq, reporter)
+	defer exchange.Stop(&err)
 	httpResp, err := httpClient.Do(httpReq)
+	err = exchange.Headers(httpResp, err)
 	if err != nil {
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
@@ -213,6 +222,9 @@ func (e *KimiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		b, errRead := io.ReadAll(httpResp.Body)
+		if errRead == nil {
+			exchange.Reject(httpResp.StatusCode, b)
+		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -221,7 +233,7 @@ func (e *KimiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 		err = upstreamStatusErr(httpResp.StatusCode, string(b), httpResp.Header)
 		return resp, err
 	}
-	data, err := io.ReadAll(httpResp.Body)
+	data, err := exchange.Read(httpResp.Body, httpResp.Header)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -343,7 +355,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := httpClient.Do(httpReq)
+	httpResp, err := helps.DoNativeStream(httpReq, auth, e.Identifier(), upstreamModel, helps.StreamChat, httpClient.Do)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err
@@ -624,14 +636,17 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 	normalizeKimiTemperatureDoc(doc)
 
 	url := helps.ResolveKimiResponsesURL(auth)
+	known := url == helps.ResolveKimiResponsesURL(nil) || helps.InternalStreamSupported(ctx, e.Identifier())
+	exchange := helps.PrepareInternalExchange(ctx, auth, opts, e.Identifier(), url, helps.StreamResponses, upstreamModel, doc, known && helps.InternalPayloadSafe(e.cfg, baseModel, requestedModel), false)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "openai-response", opts.SourceFormat.String(), "", doc, req.Payload, requestedModel, requestPath, opts.Headers)
+	aggregate := exchange.Finalize(doc)
 	body := doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, e.Identifier())
 	httpReq, errNewRequest := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if errNewRequest != nil {
 		return resp, errNewRequest
 	}
-	applyKimiHeadersWithAuth(httpReq, token, false, auth)
+	applyKimiHeadersWithAuth(httpReq, token, aggregate, auth)
 	var attrs map[string]string
 	if auth != nil {
 		attrs = auth.Attributes
@@ -657,9 +672,15 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 	})
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpClient = exchange.Track(httpClient, reporter)
+	httpReq = exchange.Start(httpReq, reporter)
+	defer exchange.Stop(&err)
 	httpResp, errDo := httpClient.Do(httpReq)
+	errDo = exchange.Headers(httpResp, errDo)
 	if errDo != nil {
+		if httpResp != nil {
+			_ = httpResp.Body.Close()
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return resp, errDo
 	}
@@ -672,6 +693,9 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		b, errRead := io.ReadAll(httpResp.Body)
+		if errRead == nil {
+			exchange.Reject(httpResp.StatusCode, b)
+		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -681,7 +705,7 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 		return resp, err
 	}
 
-	data, errRead := io.ReadAll(httpResp.Body)
+	data, errRead := exchange.Read(httpResp.Body, httpResp.Header)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -792,7 +816,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, errDo := httpClient.Do(httpReq)
+	httpResp, errDo := helps.DoNativeStream(httpReq, auth, e.Identifier(), upstreamModel, helps.StreamResponses, httpClient.Do)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return nil, errDo

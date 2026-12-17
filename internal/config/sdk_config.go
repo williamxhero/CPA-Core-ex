@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/internalstream"
 	"gopkg.in/yaml.v3"
 )
 
 // SDKConfig represents the application's configuration, loaded from a YAML file.
 type SDKConfig struct {
+	InternalStreaming internalstream.Policy `yaml:"internal-streaming,omitempty" json:"internal-streaming"`
 	// MaxRequestBodyBytes limits the size (in bytes) of incoming HTTP request bodies.
 	// Values <= 0 disable the limit (default).
 	MaxRequestBodyBytes int64 `yaml:"max-request-body-bytes" json:"max-request-body-bytes"`
@@ -109,6 +111,8 @@ type SDKConfig struct {
 	// NonStreamKeepAliveInterval controls how often blank lines are emitted for non-streaming responses.
 	// <= 0 disables keep-alives. Value is in seconds.
 	NonStreamKeepAliveInterval int `yaml:"nonstream-keepalive-interval,omitempty" json:"nonstream-keepalive-interval,omitempty"`
+	// Positive values override the global interval for non-streaming Chat Completions only.
+	NonStreamChatKeepAliveInterval int `yaml:"nonstream-chat-keepalive-interval,omitempty" json:"nonstream-chat-keepalive-interval,omitempty"`
 }
 
 // TLSHandshakeTimeout returns the configured upstream TLS handshake bound

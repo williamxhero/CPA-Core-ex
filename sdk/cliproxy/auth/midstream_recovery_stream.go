@@ -162,6 +162,18 @@ func budgetAllowsMidstreamOriginalResend(ctx context.Context) bool {
 
 const midstreamRecoveryModeNone = "none"
 
+func stopMidstreamReplayAfterToolCompletion(ctx context.Context) {
+	b := requestBudgetFromContext(ctx)
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ReplayUnsafe = true
+	b.RetryStopReason = string(retryStopReplayUnsafe)
+	updateRoutingAccounting(b.trace.Load(), b.RequestBudgetSnapshot)
+}
+
 func recordMidstreamRecoveryModeIfAbsent(ctx context.Context) {
 	b := requestBudgetFromContext(ctx)
 	if b == nil {

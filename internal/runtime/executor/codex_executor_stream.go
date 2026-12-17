@@ -202,7 +202,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			bootstrapStart = nowCodexBootstrap()
 		}
 	}
-	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, prepareHeaders, responseReady)
+	httpResp, err := helps.DoNativeStream(httpReq, auth, e.Identifier(), baseModel, helps.StreamResponses, func(r *http.Request) (*http.Response, error) {
+		return doCodexRequest(httpClient, r, upstreamBody, prepareHeaders, responseReady)
+	})
 	if err != nil {
 		recordError(err)
 		if pilot && ctx.Err() == nil && cliproxyexecutor.BusinessUpstreamAttempted(ctx) && !cliproxyexecutor.IsInferenceAdmissionError(err) && !cliproxyauth.IsPilotBusinessSendDenied(err) {

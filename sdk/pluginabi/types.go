@@ -168,6 +168,7 @@ const (
 	MethodQuotaReset      = "quota.reset"
 
 	MethodHostHTTPDo             = "host.http.do"
+	MethodHostInternalStreaming  = "host.http.internal_streaming"
 	MethodHostHTTPDoStream       = "host.http.do_stream"
 	MethodHostHTTPOperationOpen  = "host.http.operation_open"
 	MethodHostHTTPCancel         = "host.http.cancel"

@@ -104,6 +104,9 @@ func validateStartupConfig(data []byte, optional bool, retryMode startupRetryCon
 		return nil, fmt.Errorf("parse config payload: %w", err)
 	}
 
+	if err := cfg.InternalStreaming.Validate(); err != nil {
+		return nil, err
+	}
 	if errValidate := validateTrustedProxies(cfg.TrustedProxies); errValidate != nil {
 		return nil, errValidate
 	}

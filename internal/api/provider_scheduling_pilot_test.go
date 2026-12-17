@@ -726,6 +726,13 @@ func updatePilotAuth(t *testing.T, f *inventoryHarness, id string, update func(*
 	t.Fatalf("missing upstream fixture %s", id)
 }
 
+// Chat correlation is independent of the provider scheduling rollout.
+func ordinaryChatWithoutTrace(f *inventoryHarness, w *httptest.ResponseRecorder) bool {
+	id := w.Header().Get("X-Request-ID")
+	_, tracked := f.manager.RoutingTrace(id)
+	return id != "" && !tracked
+}
+
 func TestProviderSchedulingPersistentPilotFirstSendAfterOrdinaryCooldown(t *testing.T) {
 	const path = "/v1/chat/completions"
 	ctx, cancel := context.WithCancel(t.Context())
@@ -762,7 +769,7 @@ func TestProviderSchedulingPersistentPilotFirstSendAfterOrdinaryCooldown(t *test
 	}
 	useUniformProviderRetry(t, f, 0, 3, 0, 0)
 	a := awaitPilotResult(t, guard, ordinary())
-	if a.Code != http.StatusBadGateway || sends.Load() != 1 || a.Header().Get("Retry-After") != "" || a.Header().Get("X-Request-ID") != "" {
+	if a.Code != http.StatusBadGateway || sends.Load() != 1 || a.Header().Get("Retry-After") != "" || !ordinaryChatWithoutTrace(f, a) {
 		t.Fatalf("ordinary A did not return its unhinted 502: status=%d sends=%d headers=%v body=%s", a.Code, sends.Load(), a.Header(), a.Body)
 	}
 	// An ordinary caller arriving during the same cooldown must still fail fast.
@@ -770,7 +777,7 @@ func TestProviderSchedulingPersistentPilotFirstSendAfterOrdinaryCooldown(t *test
 	case <-clock.timers:
 		t.Fatal("ordinary caller entered a pilot recovery wait")
 	case w := <-ordinary():
-		if w.Code != http.StatusServiceUnavailable || sends.Load() != 1 || w.Header().Get("X-Request-ID") != "" {
+		if w.Code != http.StatusServiceUnavailable || sends.Load() != 1 || !ordinaryChatWithoutTrace(f, w) {
 			t.Fatalf("ordinary caller did not keep its legacy response: status=%d sends=%d headers=%v body=%s", w.Code, sends.Load(), w.Header(), w.Body)
 		}
 	case <-guard.Done():
@@ -1936,7 +1943,7 @@ func TestProviderSchedulingPersistentPilotUnmatchedCaller(t *testing.T) {
 	defer cancel()
 	w := httptest.NewRecorder()
 	servePersistentPilot(ctx, f, w, "/v1/chat/completions", persistentPilotChat, "outside-pilot")
-	if w.Code != http.StatusBadGateway || attempts.Load() != 1 || len(clock.waits) != 0 || w.Header().Get("X-Request-ID") != "" {
+	if w.Code != http.StatusBadGateway || attempts.Load() != 1 || len(clock.waits) != 0 || !ordinaryChatWithoutTrace(f, w) {
 		t.Fatalf("unmatched caller entered the pilot: status=%d sends=%d waits=%d body=%s", w.Code, attempts.Load(), len(clock.waits), w.Body)
 	}
 }

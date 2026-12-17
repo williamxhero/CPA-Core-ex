@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -144,6 +145,16 @@ func RoutingTraceID(ctx context.Context) string {
 	return ""
 }
 
+type chatRoutingIDKey struct{}
+
+// WithChatRoutingID reserves the host-generated entry ID for this HTTP chat
+// before a heartbeat can commit the response. Other protocols and websocket
+// turns continue to allocate independent routing IDs.
+func WithChatRoutingID(ctx context.Context) context.Context {
+	id, _ := uuid.Parse(logging.GetRequestID(ctx))
+	return context.WithValue(ctx, chatRoutingIDKey{}, id)
+}
+
 func (m *Manager) StartRoutingTrace(ctx context.Context, requestedModel, routingModel string) string {
 	if m == nil {
 		return ""
@@ -160,9 +171,12 @@ func (m *Manager) StartRoutingTrace(ctx context.Context, requestedModel, routing
 		return ""
 	}
 
-	id, err := uuid.NewV7()
-	if err != nil {
-		return ""
+	id, _ := ctx.Value(chatRoutingIDKey{}).(uuid.UUID)
+	if id == uuid.Nil {
+		var err error
+		if id, err = uuid.NewV7(); err != nil {
+			return ""
+		}
 	}
 	if !safeRoutingModel(requestedModel) {
 		requestedModel = ""
@@ -448,7 +462,7 @@ func updateRoutingAccounting(t *routingTrace, accounting RequestBudgetSnapshot) 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.data.SendCount, t.data.Round, t.data.RoundSends = accounting.Attempts, accounting.Round, accounting.RoundAttempts
-	t.data.WaitMS = accounting.ActiveWait.Milliseconds()
+	t.data.WaitMS = (accounting.ActiveWait + accounting.SameCredentialWait).Milliseconds()
 	t.data.OutputCommitted, t.data.ReplayUnsafe = accounting.OutputCommitted, accounting.ReplayUnsafe
 	t.data.UpstreamCode = accounting.UpstreamCode
 	t.data.UpstreamCategory = accounting.UpstreamCategory
@@ -458,6 +472,37 @@ func updateRoutingAccounting(t *routingTrace, accounting RequestBudgetSnapshot) 
 }
 
 func FinishRoutingTrace(ctx context.Context, status int, err error) {
+	// Record the end of a chat only at the lifecycle boundary:
+	// transient intermediate attempts must not set a final stop reason.
+	if b := requestBudgetFromContext(ctx); b != nil && ctx.Value(chatRoutingIDKey{}) != nil && (err != nil || status >= 400) {
+		err = pilotLifecycleError(ctx, err)
+		s, _ := RequestBudgetSnapshotFromContext(ctx)
+		reason := retryStopNonTransientFailure
+		var failure *RoutingFailure
+		var unavailable localNoAvailableRoute
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			reason = retryStopDeadlineExceeded
+		case errors.Is(err, context.Canceled):
+			reason = retryStopCanceled
+		case s.ReplayUnsafe:
+			reason = retryStopReplayUnsafe
+		case errors.As(err, &unavailable) || isCredentialSelectionFailure(err) || (errors.As(err, &failure) && failure.Code == "no_available_route"):
+			reason = retryStopNoAvailableRoute
+		case s.Attempts == 0:
+			reason = retryStopLocalDispatch
+		case clienterror.IsTransientFailure(status, err):
+			reason = retryStopNoRecoveryRoute
+		}
+		b.mu.Lock()
+		if reason == retryStopNoRecoveryRoute && (b.retryLimitReached || (b.persistentRetry && b.persistentLimit >= 0 && b.Round >= b.persistentLimit)) {
+			reason = retryStopRetryLimit
+		}
+		if b.RetryStopReason == "" {
+			b.RetryStopReason = string(reason)
+		}
+		b.mu.Unlock()
+	}
 	t := routingTraceFromContext(ctx)
 	if t == nil || !t.collect {
 		return

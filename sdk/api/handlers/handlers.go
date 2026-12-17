@@ -825,7 +825,7 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 		if requestCtx != nil && requestCtx.Err() != nil {
 			cancelWithCause(requestCtx.Err())
 		}
-		if c != nil {
+		if c != nil && logging.GetResponseStatus(cancelCtx) == 0 {
 			logging.SetResponseStatus(cancelCtx, c.Writer.Status())
 		}
 		if cfg := h.CurrentConfig(); cfg != nil && cfg.RequestLog && len(params) == 1 && !coreauth.PersistentRetryPilot(newCtx) {
@@ -874,14 +874,27 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 	}
 }
 
-// StartNonStreamingKeepAlive emits blank lines every 5 seconds while waiting for a non-streaming response.
+// StartNonStreamingKeepAlive emits blank lines at the configured global interval.
 // It returns a stop function that must be called before writing the final response.
 func (h *BaseAPIHandler) StartNonStreamingKeepAlive(c *gin.Context, ctx context.Context) func() {
 	if h == nil || c == nil {
 		return func() {}
 	}
-	interval := NonStreamingKeepAliveInterval(h.CurrentConfig())
-	if interval <= 0 {
+	return startNonStreamingKeepAlive(c, ctx, NonStreamingKeepAliveInterval(h.CurrentConfig()))
+}
+
+// StartNonStreamingChatKeepAlive keeps other endpoints on the global interval.
+func (h *BaseAPIHandler) StartNonStreamingChatKeepAlive(c *gin.Context, ctx context.Context) func() {
+	cfg := h.CurrentConfig()
+	interval := NonStreamingKeepAliveInterval(cfg)
+	if cfg != nil && cfg.NonStreamChatKeepAliveInterval > 0 {
+		interval = time.Duration(cfg.NonStreamChatKeepAliveInterval) * time.Second
+	}
+	return startNonStreamingKeepAlive(c, ctx, interval)
+}
+
+func startNonStreamingKeepAlive(c *gin.Context, ctx context.Context, interval time.Duration) func() {
+	if c == nil || interval <= 0 {
 		return func() {}
 	}
 	flusher, ok := c.Writer.(http.Flusher)
@@ -907,7 +920,12 @@ func (h *BaseAPIHandler) StartNonStreamingKeepAlive(c *gin.Context, ctx context.
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_, _ = c.Writer.Write([]byte("\n"))
+				if ctx.Err() != nil {
+					return
+				}
+				if _, err := c.Writer.Write([]byte("\n")); err != nil {
+					return
+				}
 				flusher.Flush()
 			}
 		}

@@ -253,6 +253,15 @@ func markUpstreamExecutionAttemptFromContext(ctx context.Context, err error) err
 	if err == nil || !cliproxyexecutor.UpstreamAttempted(ctx) || (RequestBudgetEnforced(ctx) && !cliproxyexecutor.BusinessUpstreamAttempted(ctx)) {
 		return err
 	}
+	// A child HTTP deadline can wrap context.DeadlineExceeded while the
+	// caller is still waiting. Normalize only a dispatched business attempt,
+	// never an admission error or the request's own lifecycle event.
+	if errors.Is(err, context.DeadlineExceeded) && !cliproxyexecutor.IsConfiguredTLSHandshakeTimeoutError(err) && ctx.Err() == nil && cliproxyexecutor.BusinessUpstreamAttempted(ctx) &&
+		clienterror.HTTPStatusFromError(err) == http.StatusGatewayTimeout && !isRequestStopError(err) && !isRequestTerminatedError(err) {
+		if deadline, ok := ctx.Deadline(); !ok || time.Now().Before(deadline) {
+			err = &Error{Code: "upstream_attempt_timeout", HTTPStatus: http.StatusGatewayTimeout, Message: "upstream attempt timed out", Retryable: true}
+		}
+	}
 	return markUpstreamExecutionAttemptWithProvider(err, upstreamAttemptProviderFromContext(ctx))
 }
 
@@ -589,6 +598,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if errExec == nil {
 			continuitySession.priorAttemptSeen = true
 			return resp, nil
+		}
+		if !budgetCanRepeat(ctx) {
+			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
 		if isTerminalRequestStopError(errExec) {
 			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
@@ -2228,7 +2240,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		if pin := gate.pinnedAuth(); pin != "" {
 			pickOpts = pinProviderRetryAuth(pickOpts, pin)
 		}
+		pickStarted := time.Now()
 		auth, executor, provider, errPick := m.pickNextMixedForInference(ctx, pickProviders, routeModel, pickOpts, tried)
+		pickElapsed := time.Since(pickStarted)
 		if errPick == nil {
 			routeReservation = takeRouteReservation(pickOpts)
 			updateInFlightScopeProvider(ctx, provider)
@@ -2247,7 +2261,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		entry := logEntryWithRequestID(ctx)
 		debugLogAuthSelection(entry, auth, provider, routeModel)
 		tried[auth.ID] = struct{}{}
-		execCtx := ctx
+		execCtx := logging.WithChatPick(ctx, pickElapsed)
 		execCtx = m.WithAuthTransport(execCtx, auth)
 		execCtx = m.withAntigravityModelState(execCtx, auth)
 		execCtx = contextWithRequestedModelAlias(execCtx, pickOpts, routeModel)
@@ -2397,7 +2411,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			businessCtx := m.withBusinessInferenceBudget(execCtx, auth, execReq, execOpts, routeModel)
 			businessCtx = m.withCodexQuotaFallback(businessCtx, auth, providers, routeModel, req, pickOpts, tried, len(attempted), maxRetryCredentials)
 			if errExec == nil {
-				resp, errExec = m.executeGateAttempt(businessCtx, executor, auth, execReq, execOpts)
+				resp, errExec = m.executeTransportAttempt(businessCtx, gate, executor, auth, execReq, execOpts)
 				syncActiveAuth()
 				errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			}
@@ -2429,7 +2443,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					startRetry := time.Now()
 					businessCtx = m.withBusinessInferenceBudget(execCtx, auth, execReq, execOpts, routeModel)
 					businessCtx = m.withCodexQuotaFallback(businessCtx, auth, providers, routeModel, req, pickOpts, tried, len(attempted), maxRetryCredentials)
-					resp, errExec = m.executeGateAttempt(businessCtx, executor, auth, execReq, execOpts)
+					resp, errExec = m.executeTransportAttempt(businessCtx, gate, executor, auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					if !executorReportsAntigravityBusinessAttempt(executor) && (errExec == nil || hasUpstreamExecutionAttempt(errExec)) {
@@ -5773,7 +5787,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 				opts.Stream = false
 				for {
 					activeVerifyAuth.Store(auth)
-					resp, errExec := m.executeGateAttempt(verifyRefreshCtx(execCtx), executor, auth, req, opts)
+					resp, errExec := m.executeGateAttempt(m.transportContext(verifyRefreshCtx(execCtx), true), executor, auth, req, opts)
 					syncVerifyAuth()
 					if errExec != nil {
 						if errors.Is(errExec, errVerifyCredentialRemoved) {

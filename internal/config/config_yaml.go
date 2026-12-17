@@ -154,6 +154,15 @@ func renderConfigSave(data []byte, persistCfg *Config, managementJSON, legacyMan
 	}
 	removeLegacyOpenAICompatAPIKeys(original.Content[0])
 
+	// This policy is a complete snapshot. Deleted exclusions and provider
+	// overrides must not be resurrected by the comment-preserving merge.
+	if n := yamlPath(generated.Content[0], "internal-streaming"); n != nil {
+		if old := yamlPath(original.Content[0], "internal-streaming"); old != nil {
+			old.Content = deepCopyNode(n).Content
+		}
+	} else {
+		deleteYAMLPath(original.Content[0], "internal-streaming")
+	}
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-excluded-models")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-model-alias")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-request-scoped-errors")

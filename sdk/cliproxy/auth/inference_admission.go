@@ -343,7 +343,7 @@ func (m *Manager) streamGateAttempt(ctx context.Context, e ProviderExecutor, a *
 	if err := cliproxyexecutor.AdmitInference(ctx); err != nil {
 		return nil, err
 	}
-	return e.ExecuteStream(ctx, a, req, opts)
+	return e.ExecuteStream(m.transportContext(ctx, false), a, req, opts)
 }
 func (m *Manager) countGateAttempt(ctx context.Context, e ProviderExecutor, a *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	ctx = m.withInferenceAdmission(ctx, a, req.Model)

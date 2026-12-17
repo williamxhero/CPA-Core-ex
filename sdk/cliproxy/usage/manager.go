@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/internalstream"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -747,6 +748,8 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	if m == nil {
 		return
 	}
+	d := record.Detail
+	internalstream.ObserveUsage(ctx, d.InputTokens, d.OutputTokens, d.ReasoningTokens, max(d.CachedTokens, d.CacheReadTokens))
 	if strings.TrimSpace(record.RequestID) == "" {
 		if reqID := ExecutionRequestIDFromContext(ctx); reqID != "" {
 			record.RequestID = reqID

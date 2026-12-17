@@ -498,7 +498,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				if countTokens {
 					return executor.CountTokens(executorCtx, preparedAuth, execReq, execOpts)
 				}
-				return executor.Execute(m.withBusinessInferenceBudget(execCtx, preparedAuth, execReq, execOpts, routeModel), preparedAuth, execReq, execOpts)
+				return executor.Execute(m.withBusinessInferenceBudget(m.transportContext(execCtx, true), preparedAuth, execReq, execOpts, routeModel), preparedAuth, execReq, execOpts)
 			}
 			attemptedAuthID := strings.TrimSpace(preparedAuth.ID)
 			if attemptedAuthID == "" {

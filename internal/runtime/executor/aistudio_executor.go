@@ -174,6 +174,7 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	})
 
 	reporter.StartResponseTTFT()
+	helps.RecordOriginal(ctx, auth, e.Identifier(), endpoint, "websocket-relay", baseModel, false, false)
 	wsResp, err := e.relay.NonStream(ctx, authID, wsReq)
 	if err != nil {
 		if wsResp != nil {

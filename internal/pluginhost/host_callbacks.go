@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -158,6 +159,8 @@ func (h *Host) callFromPlugin(ctx context.Context, method string, request []byte
 		return h.callHostModelStreamClose(ctx, request)
 	case pluginabi.MethodHostHTTPDo:
 		return h.callHostHTTPDo(ctx, request)
+	case pluginabi.MethodHostInternalStreaming:
+		return h.callHostInternalStreaming(ctx, request)
 	case pluginabi.MethodHostHTTPDoStream:
 		return h.callHostHTTPDoStream(ctx, request)
 	case pluginabi.MethodHostHTTPOperationOpen:
@@ -204,6 +207,27 @@ func (h *Host) callbackCallerPluginID(ctx context.Context, callbackID string) st
 	return h.callbackContextPluginID(callbackID)
 }
 
+type chatPathKey struct{}
+
+// Keep plugin diagnostics on the local callback. Never forward them as HTTP headers.
+func withChatPath(ctx context.Context, request []byte) context.Context {
+	if plan := currentPluginPlan(ctx); plan != nil {
+		return context.WithValue(ctx, chatPathKey{}, plan.reason)
+	}
+	reason := ojson.GetBytesNoCopy(request, "chat_path_reason").String()
+	switch reason {
+	case "allowlisted", "model_unverified", "incompatible":
+		return context.WithValue(ctx, chatPathKey{}, strings.Clone(reason))
+	}
+	return ctx
+}
+func chatPathReason(ctx context.Context) string {
+	if reason, ok := ctx.Value(chatPathKey{}).(string); ok {
+		return reason
+	}
+	return "native"
+}
+
 func (h *Host) callHostHTTPDo(ctx context.Context, request []byte) ([]byte, error) {
 	httpReq, callbackID, operationID, errDecode := decodeHostHTTPRequestWithOperationID(request)
 	if errDecode != nil {
@@ -214,7 +238,7 @@ func (h *Host) callHostHTTPDo(ctx context.Context, request []byte) ([]byte, erro
 		return nil, errAcquire
 	}
 	defer operation.finish()
-	resp, errDo := h.newHTTPClientWithProxy(nil, oauthProxyURLFromContext(operation.ctx)).Do(operation.ctx, httpReq)
+	resp, errDo := h.newHTTPClientWithProxy(nil, oauthProxyURLFromContext(operation.ctx)).Do(withChatPath(operation.ctx, request), httpReq)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -234,7 +258,7 @@ func (h *Host) callHostHTTPDoStream(ctx context.Context, request []byte) ([]byte
 	if errAcquire != nil {
 		return nil, errAcquire
 	}
-	streamCtx := operation.ctx
+	streamCtx := withChatPath(operation.ctx, request)
 	streamID := ""
 	keepStream := false
 	defer func() {

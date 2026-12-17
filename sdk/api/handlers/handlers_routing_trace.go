@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"golang.org/x/net/context"
 )
@@ -22,13 +23,30 @@ func (h *BaseAPIHandler) startRoutingTrace(ctx context.Context, requested, norma
 	if selection == "" {
 		selection = normalized
 	}
-	if id := h.AuthManager.StartRoutingTrace(ctx, requested, selection); id != "" && !websocket.IsWebSocketUpgrade(c.Request) && !c.Writer.Written() {
+	if id := h.AuthManager.StartRoutingTrace(ctx, requested, selection); id != "" && c.GetString(ginRoutingIDKey) == "" && !websocket.IsWebSocketUpgrade(c.Request) && !c.Writer.Written() {
 		c.Set(ginRoutingIDKey, id)
 		c.Header("X-Request-ID", id)
 	}
 }
 
 const ginRoutingIDKey = "trusted-scheduler-routing-request-id"
+
+// PrepareChatRequestID runs before the first heartbeat, including when routing
+// tracing is disabled. Never trust an inbound or upstream correlation header.
+func PrepareChatRequestID(c *gin.Context, ctx context.Context) context.Context {
+	id := logging.GetRequestID(ctx)
+	if id == "" {
+		var err error
+		if id, err = logging.GenerateRequestID(); err != nil {
+			return ctx
+		}
+		logging.SetGinRequestID(c, id)
+		ctx = logging.WithRequestID(ctx, id)
+	}
+	c.Set(ginRoutingIDKey, id)
+	c.Header("X-Request-ID", id)
+	return coreauth.WithChatRoutingID(ctx)
+}
 
 func IsRoutingCorrelationHeader(c *gin.Context, key string) bool {
 	return strings.EqualFold(key, "X-Request-ID") && c.GetString(ginRoutingIDKey) != ""

@@ -590,6 +590,9 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 		AuthType:  authType,
 		AuthValue: authValue,
 	})
+	if !opts.Stream {
+		helps.RecordOriginal(ctx, auth, e.Identifier(), upstreamURL, prepared.route.Format.String(), prepared.route.Info.ID, false, false)
+	}
 	resp, errDo := e.doHTTPRequest(authorizedReq.Context(), auth, authorizedReq, reporter)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
