@@ -260,7 +260,7 @@ func TestProviderSchedulingPersistentPilotCleanupCapture(t *testing.T) {
 	}
 }
 
-func TestProviderSchedulingPersistentPilotIgnoresPostConnectBootstrapTimer(t *testing.T) {
+func TestProviderSchedulingPersistentPilotTimesOutBeforeBusinessOutput(t *testing.T) {
 	for _, buffering := range []bool{false, true} {
 		t.Run(fmt.Sprint(buffering), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
@@ -286,6 +286,13 @@ func TestProviderSchedulingPersistentPilotIgnoresPostConnectBootstrapTimer(t *te
 			case <-started:
 			case <-ctx.Done():
 				t.Fatal("upstream did not start")
+			}
+			if buffering {
+				w := awaitPilotResult(t, ctx, result)
+				if sends.Load() != 1 || w.Code != http.StatusGatewayTimeout || !strings.Contains(w.Body.String(), "upstream_unavailable") {
+					t.Fatalf("buffered Codex stream did not time out: status=%d sends=%d body=%s", w.Code, sends.Load(), w.Body)
+				}
+				return
 			}
 			select {
 			case w := <-result:
@@ -727,9 +734,15 @@ func updatePilotAuth(t *testing.T, f *inventoryHarness, id string, update func(*
 }
 
 // Chat correlation is independent of the provider scheduling rollout.
+// A stream diagnostic trace observes SSE health for the same request ID; it is
+// not provider-scheduling tracking, so an ordinary chat still counts as
+// untracked when the only retained trace is diagnostic-only.
 func ordinaryChatWithoutTrace(f *inventoryHarness, w *httptest.ResponseRecorder) bool {
 	id := w.Header().Get("X-Request-ID")
-	_, tracked := f.manager.RoutingTrace(id)
+	trace, tracked := f.manager.RoutingTrace(id)
+	if tracked && trace.StreamDiagnostic && len(trace.Stages) == 0 {
+		tracked = false
+	}
 	return id != "" && !tracked
 }
 

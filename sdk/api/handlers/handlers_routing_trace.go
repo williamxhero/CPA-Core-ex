@@ -29,6 +29,23 @@ func (h *BaseAPIHandler) startRoutingTrace(ctx context.Context, requested, norma
 	}
 }
 
+func (h *BaseAPIHandler) startStreamRoutingTrace(ctx context.Context, requested, normalized, selection string, internal bool) {
+	if internal || h.AuthManager == nil {
+		return
+	}
+	c, _ := ctx.Value("gin").(*gin.Context)
+	if c == nil || c.Request == nil {
+		return
+	}
+	if selection == "" {
+		selection = normalized
+	}
+	if id := h.AuthManager.StartStreamRoutingTrace(ctx, requested, selection); id != "" && c.GetString(ginRoutingIDKey) == "" && !websocket.IsWebSocketUpgrade(c.Request) && !c.Writer.Written() {
+		c.Set(ginRoutingIDKey, id)
+		c.Header("X-Request-ID", id)
+	}
+}
+
 const ginRoutingIDKey = "trusted-scheduler-routing-request-id"
 
 // PrepareChatRequestID runs before the first heartbeat, including when routing

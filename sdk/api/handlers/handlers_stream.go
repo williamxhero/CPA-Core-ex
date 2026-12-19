@@ -534,7 +534,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return nil, nil, errChan
 	}
 	if routeDecision.ExecutorPluginID != "" {
-		h.startRoutingTrace(ctx, originalRequestedModel, modelName, execOptions.AuthSelectionModel, execOptions.InternalSource)
+		h.startStreamRoutingTrace(ctx, originalRequestedModel, modelName, execOptions.AuthSelectionModel, execOptions.InternalSource)
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
@@ -545,7 +545,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return nil, nil, errChan
 	}
 	providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
-	h.startRoutingTrace(ctx, originalRequestedModel, normalizedModel, execOptions.AuthSelectionModel, execOptions.InternalSource)
+	h.startStreamRoutingTrace(ctx, originalRequestedModel, normalizedModel, execOptions.AuthSelectionModel, execOptions.InternalSource)
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path

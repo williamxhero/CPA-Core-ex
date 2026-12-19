@@ -573,16 +573,18 @@ upstream:
     # proxy_read_timeout, is what bounds them.
     # Default: false
     stream-bootstrap-buffering: false
-    # Optional maximum duration to wait for the provider's first generated token during bootstrap
-    # buffering. When set (e.g. "20s"), if the time ceiling is reached before business output,
-    # CPA closes the upstream connection and retries the request on another credential. This
-    # prevents a provider that never answers from holding the client request indefinitely.
+    # Maximum duration to wait for the first business output during Codex stream bootstrap.
+    # On timeout CPA closes the attempt and treats it as a transient failure. If replay is safe,
+    # routing.retry.provider-transient-retries controls the additional attempts on the same
+    # credential before CPA tries another eligible credential. This value is configurable.
+    # Handshake and metadata events do not satisfy the deadline. Once business output begins,
+    # this deadline is stopped and does not limit the remaining generation time.
     # Recommendation: If your CPA is deployed behind a reverse proxy with a strict read timeout
     # (e.g. Nginx default proxy_read_timeout 60s or Cloudflare 100s timeout), setting this to "20s"
     # is strongly recommended to guarantee headers commit well before proxy timeouts while retaining
     # a comfortable 20s window to fail over early scheduling overloads.
     # Note: handshake and metadata frames do not count as business output. The timeout remains
-    # active after those frames and aborts the attempt when no generated payload arrives. Downstream
+    # active after those frames and aborts the attempt when no business payload arrives. Downstream
     # headers are committed as soon as the downstream translator emits chunks
     # (for formats that render handshake/heartbeats, headers commit immediately on release; for
     # formats like Chat Completions and Gemini that render nothing until the first text token, headers

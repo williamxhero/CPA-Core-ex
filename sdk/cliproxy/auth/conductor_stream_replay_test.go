@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -205,6 +206,57 @@ func TestExecuteStreamAbortsSilentProviderAtBootstrapTimeout(t *testing.T) {
 	if len(gotAttempts) != 2 || gotAttempts[0] != authA || gotAttempts[1] != authB {
 		t.Fatalf("attempts = %v, want [%s %s]", gotAttempts, authA, authB)
 	}
+}
+
+func TestExecuteStreamBootstrapTimeoutUsesConfiguredSameCredentialRetriesThenSwitches(t *testing.T) {
+	const (
+		model = "stream-bootstrap-timeout-retry-model"
+		authA = "stream-bootstrap-timeout-retry-a"
+		authB = "stream-bootstrap-timeout-retry-b"
+	)
+
+	manager := newProviderRetryManager(2, 0, 0, time.Hour)
+	manager.runtimeConfig.Store(&internalconfig.Config{ProviderTransientRetries: 2, Codex: internalconfig.CodexConfig{StreamBootstrapTimeout: "10ms"}})
+	for _, id := range []string{authA, authB} {
+		if _, errRegister := manager.Register(context.Background(), &Auth{ID: id, Provider: "codex", Status: StatusActive}); errRegister != nil {
+			t.Fatalf("Register(%s): %v", id, errRegister)
+		}
+		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+
+	var mu sync.Mutex
+	var attempts []string
+	manager.RegisterExecutor(&customStreamMockExecutor{
+		identifier: "codex",
+		streamFn: func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			mu.Lock()
+			attempts = append(attempts, auth.ID)
+			mu.Unlock()
+			if auth.ID == authA {
+				chunks := make(chan cliproxyexecutor.StreamChunk)
+				go func() {
+					<-ctx.Done()
+					close(chunks)
+				}()
+				return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+			}
+			return providerRetryCompletedStream(auth.ID), nil
+		},
+	})
+
+	stream, errExecute := manager.ExecuteStream(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if errExecute != nil {
+		t.Fatalf("ExecuteStream(): %v", errExecute)
+	}
+	payload, streamErr := drainProviderRetryStream(t, stream)
+	if streamErr != nil || !strings.Contains(payload, authB) {
+		t.Fatalf("payload=%q, stream error=%v", payload, streamErr)
+	}
+	mu.Lock()
+	gotAttempts := append([]string(nil), attempts...)
+	mu.Unlock()
+	requireCallOrder(t, gotAttempts, []string{authA, authA, authA, authB})
 }
 
 func TestExecuteStreamAbortsProviderBeforeStreamCreationAtBootstrapTimeout(t *testing.T) {

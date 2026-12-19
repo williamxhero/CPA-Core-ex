@@ -79,23 +79,26 @@ type RoutingProviderCall struct {
 }
 
 type RoutingTrace struct {
-	RequestID             string               `json:"request_id"`
-	Model                 string               `json:"model"`
-	Mode                  string               `json:"mode"`
-	StartedAt             time.Time            `json:"started_at"`
-	Stages                []SchedulingDecision `json:"stages"`
-	OmittedStages         int                  `json:"omitted_stages,omitempty"`
-	SendCount             int                  `json:"send_count"`
-	Round                 int                  `json:"round"`
-	RoundSends            int                  `json:"round_sends"`
-	WaitMS                int64                `json:"wait_ms"`
-	OutputCommitted       bool                 `json:"output_committed"`
-	ReplayUnsafe          bool                 `json:"replay_unsafe"`
-	UpstreamCode          string               `json:"upstream_code,omitempty"`
-	UpstreamCategory      string               `json:"upstream_category,omitempty"`
-	UpstreamRetrySource   string               `json:"upstream_retry_source,omitempty"`
-	RetryStopReason       string               `json:"retry_stop_reason,omitempty"`
-	MidstreamRecoveryMode string               `json:"midstream_recovery_mode,omitempty"`
+	RequestID                   string               `json:"request_id"`
+	Model                       string               `json:"model"`
+	Mode                        string               `json:"mode"`
+	StartedAt                   time.Time            `json:"started_at"`
+	Stages                      []SchedulingDecision `json:"stages"`
+	OmittedStages               int                  `json:"omitted_stages,omitempty"`
+	SendCount                   int                  `json:"send_count"`
+	Round                       int                  `json:"round"`
+	RoundSends                  int                  `json:"round_sends"`
+	WaitMS                      int64                `json:"wait_ms"`
+	OutputCommitted             bool                 `json:"output_committed"`
+	ReplayUnsafe                bool                 `json:"replay_unsafe"`
+	UpstreamCode                string               `json:"upstream_code,omitempty"`
+	UpstreamCategory            string               `json:"upstream_category,omitempty"`
+	UpstreamRetrySource         string               `json:"upstream_retry_source,omitempty"`
+	RetryStopReason             string               `json:"retry_stop_reason,omitempty"`
+	MidstreamRecoveryMode       string               `json:"midstream_recovery_mode,omitempty"`
+	StreamDiagnostic            bool                 `json:"stream_diagnostic,omitempty"`
+	StreamBootstrapTimeoutCount int                  `json:"stream_bootstrap_timeout_count,omitempty"`
+	StreamTerminalEvent         string               `json:"stream_terminal_event,omitempty"`
 	// ProviderTransientRetries is n frozen for this request. Zero is a real
 	// configuration, so the pointer stays set when a sweep has started.
 	ProviderTransientRetries *int                  `json:"provider_transient_retries,omitempty"`
@@ -138,7 +141,28 @@ func routingTraceFromContext(ctx context.Context) *routingTrace {
 	return nil
 }
 
+// suppressRoutingTraceIDKey marks a derived execution that must not adopt an
+// ancestor request's routing trace identity. Nested host model callbacks share
+// the caller's request budget for accounting, but they are independent requests
+// and need their own request IDs.
+type suppressRoutingTraceIDKey struct{}
+
+// WithoutRoutingTraceID returns a context whose RoutingTraceID is empty even
+// when the shared request budget still carries an ancestor's trace. Stream
+// diagnostics and retry accounting on the budget are unaffected.
+func WithoutRoutingTraceID(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, suppressRoutingTraceIDKey{}, true)
+}
+
 func RoutingTraceID(ctx context.Context) string {
+	if ctx != nil {
+		if suppressed, _ := ctx.Value(suppressRoutingTraceIDKey{}).(bool); suppressed {
+			return ""
+		}
+	}
 	if trace := routingTraceFromContext(ctx); trace != nil {
 		return trace.data.RequestID
 	}
@@ -156,6 +180,16 @@ func WithChatRoutingID(ctx context.Context) context.Context {
 }
 
 func (m *Manager) StartRoutingTrace(ctx context.Context, requestedModel, routingModel string) string {
+	return m.startRoutingTrace(ctx, requestedModel, routingModel, false)
+}
+
+// StartStreamRoutingTrace records request-level stream diagnostics even when
+// provider scheduling is disabled for the requested model.
+func (m *Manager) StartStreamRoutingTrace(ctx context.Context, requestedModel, routingModel string) string {
+	return m.startRoutingTrace(ctx, requestedModel, routingModel, true)
+}
+
+func (m *Manager) startRoutingTrace(ctx context.Context, requestedModel, routingModel string, streamDiagnostic bool) string {
 	if m == nil {
 		return ""
 	}
@@ -167,11 +201,14 @@ func (m *Manager) StartRoutingTrace(ctx context.Context, requestedModel, routing
 		return previous.data.RequestID
 	}
 	mode := m.providerSchedulingMode(ctx, routingModel)
-	if mode != internalconfig.ProviderSchedulingShadow && mode != internalconfig.ProviderSchedulingEnforce {
+	if !streamDiagnostic && mode != internalconfig.ProviderSchedulingShadow && mode != internalconfig.ProviderSchedulingEnforce {
 		return ""
 	}
 
 	id, _ := ctx.Value(chatRoutingIDKey{}).(uuid.UUID)
+	if id == uuid.Nil {
+		id, _ = uuid.Parse(logging.GetRequestID(ctx))
+	}
 	if id == uuid.Nil {
 		var err error
 		if id, err = uuid.NewV7(); err != nil {
@@ -181,9 +218,9 @@ func (m *Manager) StartRoutingTrace(ctx context.Context, requestedModel, routing
 	if !safeRoutingModel(requestedModel) {
 		requestedModel = ""
 	}
-	t := &routingTrace{collect: providerSchedulingCaller(ctx) != "", store: &m.routingTraces, now: m.getContinuityClock().Now, data: RoutingTrace{
+	t := &routingTrace{collect: streamDiagnostic || providerSchedulingCaller(ctx) != "", store: &m.routingTraces, now: m.getContinuityClock().Now, data: RoutingTrace{
 		RequestID: id.String(), Mode: mode, Model: requestedModel,
-		StartedAt: m.getContinuityClock().Now().UTC(), Stages: make([]SchedulingDecision, 0),
+		StartedAt: m.getContinuityClock().Now().UTC(), Stages: make([]SchedulingDecision, 0), StreamDiagnostic: streamDiagnostic,
 	}}
 	if !b.trace.CompareAndSwap(nil, t) {
 		return b.trace.Load().data.RequestID
@@ -198,6 +235,33 @@ func (m *Manager) StartRoutingTrace(ctx context.Context, requestedModel, routing
 	}
 	s.mu.Unlock()
 	return t.data.RequestID
+}
+
+// RecordStreamBootstrapTimeout records one retryable attempt that exceeded the
+// configured first-business-output deadline.
+func RecordStreamBootstrapTimeout(ctx context.Context) {
+	t := routingTraceFromContext(ctx)
+	if t == nil || !t.collect {
+		return
+	}
+	t.mu.Lock()
+	t.data.StreamBootstrapTimeoutCount++
+	t.mu.Unlock()
+}
+
+// RecordStreamTerminalEvent records a normalized Responses stream terminal
+// event without retaining upstream payload data.
+func RecordStreamTerminalEvent(ctx context.Context, event string) {
+	if event != "completed" && event != "incomplete" && event != "failed" {
+		return
+	}
+	t := routingTraceFromContext(ctx)
+	if t == nil || !t.collect {
+		return
+	}
+	t.mu.Lock()
+	t.data.StreamTerminalEvent = event
+	t.mu.Unlock()
 }
 
 func (m *Manager) retainPilotTrace(t *routingTrace) bool {

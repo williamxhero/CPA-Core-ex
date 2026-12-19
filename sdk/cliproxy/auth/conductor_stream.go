@@ -186,6 +186,28 @@ func validateStreamResult(result *cliproxyexecutor.StreamResult, err error) (*cl
 
 const maxStreamBootstrapChunks = 256
 
+type streamBootstrapDeadlineKey struct{}
+
+func withStreamBootstrapDeadline(ctx context.Context, timeout time.Duration) context.Context {
+	if ctx == nil || timeout <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, streamBootstrapDeadlineKey{}, time.Now().Add(timeout))
+}
+
+func streamBootstrapTimeoutRemaining(ctx context.Context, fallback time.Duration) time.Duration {
+	if ctx != nil {
+		if deadline, ok := ctx.Value(streamBootstrapDeadlineKey{}).(time.Time); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return -1
+			}
+			return remaining
+		}
+	}
+	return fallback
+}
+
 func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamChunk) ([]cliproxyexecutor.StreamChunk, bool, error) {
 	return readStreamBootstrapWithTimeout(ctx, ch, 0)
 }
@@ -202,6 +224,13 @@ func readStreamBootstrapWithTimeout(ctx context.Context, ch <-chan cliproxyexecu
 		defer timer.Stop()
 		timeoutCh = timer.C
 	}
+	bootstrapTimeoutError := func() error {
+		RecordStreamBootstrapTimeout(ctx)
+		return &Error{Code: "stream_bootstrap_timeout", Message: "upstream stream produced no payload before bootstrap timeout", Retryable: true, HTTPStatus: http.StatusGatewayTimeout}
+	}
+	if timeout < 0 {
+		return nil, false, bootstrapTimeoutError()
+	}
 	for {
 		var (
 			chunk cliproxyexecutor.StreamChunk
@@ -217,7 +246,7 @@ func readStreamBootstrapWithTimeout(ctx context.Context, ch <-chan cliproxyexecu
 				case <-ctx.Done():
 					return nil, false, ctx.Err()
 				case <-timeoutCh:
-					return nil, false, &Error{Code: "stream_bootstrap_timeout", Message: "upstream stream produced no payload before bootstrap timeout", Retryable: true, HTTPStatus: http.StatusGatewayTimeout}
+					return nil, false, bootstrapTimeoutError()
 				case chunk, ok = <-ch:
 				}
 			}
@@ -227,7 +256,7 @@ func readStreamBootstrapWithTimeout(ctx context.Context, ch <-chan cliproxyexecu
 			} else {
 				select {
 				case <-timeoutCh:
-					return nil, false, &Error{Code: "stream_bootstrap_timeout", Message: "upstream stream produced no payload before bootstrap timeout", Retryable: true, HTTPStatus: http.StatusGatewayTimeout}
+					return nil, false, bootstrapTimeoutError()
 				case chunk, ok = <-ch:
 				}
 			}
@@ -335,8 +364,8 @@ func (m *Manager) recordCanceledUpstreamCooldownWithStateOnly(ctx context.Contex
 	m.recordPilotStreamResult(context.WithoutCancel(ctx), result, auth, ephemeral, err, okAction)
 }
 
-func (m *Manager) streamBootstrapTimeout() time.Duration {
-	if m == nil {
+func (m *Manager) streamBootstrapTimeoutForProvider(provider string) time.Duration {
+	if m == nil || !strings.EqualFold(strings.TrimSpace(provider), "codex") {
 		return 0
 	}
 	cfg := m.runtimeConfigSnapshot()
@@ -347,8 +376,9 @@ func (m *Manager) streamBootstrapTimeout() time.Duration {
 }
 
 // defaultStreamFirstPayloadStall is the SPEC #192 first-real-payload wait.
-// It must stay shorter than common client read timeouts (~120s). The longer
-// codex stream-bootstrap-timeout only gates stream creation, not PING-only idle.
+// It must stay shorter than common client read timeouts (~120s). The Codex
+// stream-bootstrap-timeout bounds stream creation and first business output,
+// then stops protecting the established stream.
 const defaultStreamFirstPayloadStall = 45 * time.Second
 
 func (m *Manager) firstPayloadStallTimeout() time.Duration {
@@ -377,7 +407,11 @@ func (m *Manager) streamGateAttemptWithTimeout(ctx context.Context, executor Pro
 			return m.streamGateAttempt(ctx, executor, auth, req, opts)
 		})
 	}
-	timeout := m.streamBootstrapTimeout()
+	timeout := streamBootstrapTimeoutRemaining(ctx, m.streamBootstrapTimeoutForProvider(auth.Provider))
+	if timeout < 0 {
+		RecordStreamBootstrapTimeout(ctx)
+		return nil, &Error{Code: "stream_bootstrap_timeout", Message: "provider did not create a stream before bootstrap timeout", Retryable: true, HTTPStatus: http.StatusGatewayTimeout}
+	}
 	if timeout <= 0 {
 		return m.streamGateAttempt(ctx, executor, auth, req, opts)
 	}
@@ -398,6 +432,7 @@ func (m *Manager) streamGateAttemptWithTimeout(ctx context.Context, executor Pro
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-timer.C:
+		RecordStreamBootstrapTimeout(ctx)
 		return nil, &Error{Code: "stream_bootstrap_timeout", Message: "provider did not create a stream before bootstrap timeout", Retryable: true, HTTPStatus: http.StatusGatewayTimeout}
 	}
 }
@@ -794,9 +829,11 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			completedChunk, incompleteChunk := completionTracker.Observe(chunk.Payload)
 			if completedChunk {
 				sawCompleted = true
+				RecordStreamTerminalEvent(ctx, "completed")
 			}
 			if incompleteChunk {
 				sawIncomplete = true
+				RecordStreamTerminalEvent(ctx, "incomplete")
 				if downstreamDuplex && streamPayloadWasInterrupted(chunk.Payload) {
 					sawInterrupted = true
 				}
@@ -1921,7 +1958,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 	var upstreamErr error
 	didRefreshOnUnauthorized := false
 	readBootstrap := func(attemptCtx context.Context, cancelAttempt context.CancelFunc, ch <-chan cliproxyexecutor.StreamChunk) ([]cliproxyexecutor.StreamChunk, bool, error) {
-		timeout := m.streamBootstrapTimeout()
+		timeout := streamBootstrapTimeoutRemaining(attemptCtx, m.streamBootstrapTimeoutForProvider(provider))
 		buffered, closed, errBootstrap := readStreamBootstrapWithTimeout(attemptCtx, ch, timeout)
 		var timeoutErr *Error
 		if errors.As(errBootstrap, &timeoutErr) && timeoutErr != nil && timeoutErr.Code == "stream_bootstrap_timeout" {
@@ -1975,6 +2012,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			attemptActiveAuth := &atomic.Pointer[Auth]{}
 			activeAuth = attemptActiveAuth
 			attemptCtx, cancel := context.WithCancel(ctx)
+			attemptCtx = withStreamBootstrapDeadline(attemptCtx, m.streamBootstrapTimeoutForProvider(provider))
 			attemptCtx = m.withExecutionAuthRefresh(attemptCtx, executionAuthRefreshOptions{
 				ephemeral: ephemeralResult,
 				onAuthUpdated: func(updated *Auth) {

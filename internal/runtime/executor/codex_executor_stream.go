@@ -193,7 +193,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time
-	if buffering && !pilot {
+	if buffering {
 		bootstrapTimeout = e.cfg.Codex.StreamBootstrapTimeoutDuration()
 	}
 	// Start the bootstrap clock at response headers, before decoding may read body bytes.
@@ -307,6 +307,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			if bootstrapTimedOut.Load() {
 				closeBootstrapBody()
 				errTimeout := newCodexBootstrapTimeoutError()
+				cliproxyauth.RecordStreamBootstrapTimeout(ctx)
 				helps.RecordAPIResponseError(ctx, e.cfg, errTimeout)
 				reporter.PublishFailure(ctx, errTimeout)
 				return nil, errTimeout
@@ -315,12 +316,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			if bootstrapTimeout > 0 && nowCodexBootstrap().Sub(bootstrapStart) >= bootstrapTimeout {
 				closeBootstrapBody()
 				errTimeout := newCodexBootstrapTimeoutError()
+				cliproxyauth.RecordStreamBootstrapTimeout(ctx)
 				helps.RecordAPIResponseError(ctx, e.cfg, errTimeout)
 				reporter.PublishFailure(ctx, errTimeout)
 				return nil, errTimeout
 			}
 			if budgetExhausted {
 				// Resume the scanner's partially assembled SSE event in the live stream.
+				stopBootstrapTimeout()
 				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhaustedReason, bufferedFrames, bufferedBytes, nowCodexBootstrap().Sub(bootstrapStart))
 				streamStarted = true
 				break
@@ -339,6 +342,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				translatedLine = append([]byte("data: "), data...)
 				eventType := ojson.GetBytesNoCopy(data, "type").String()
 				if streamErr, terminalBody, ok := codexTerminalFailureErrWithHeaders(data, httpResp.Header, e.modelLevelCooling()); ok {
+					cliproxyauth.RecordStreamTerminalEvent(ctx, "failed")
 					if pilot {
 						streamErr = codexPilotFailureFacts(ctx, streamErr, httpResp.Header, terminalBody, line[5:], 0)
 					}
@@ -380,7 +384,6 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 				if helps.HasMeaningfulCodexOutputDelta(data) {
 					sawOutputDelta = true
-					stopBootstrapTimeout()
 				}
 				if helps.IsCodexTerminalEmptyIncomplete(data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
 					closeBootstrapBody()
@@ -433,6 +436,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				translatedLine = bytes.Clone(line)
 				isHandshake = true
 			}
+			// The bootstrap deadline protects only the wait for the first business
+			// event. It must not close a healthy stream after output has begun.
+			if !isHandshake || terminalSuccess {
+				stopBootstrapTimeout()
+			}
 
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
 			if isHandshake && !terminalSuccess {
@@ -476,6 +484,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			closeBootstrapBody()
 			if bootstrapTimedOut.Load() {
 				errTimeout := newCodexBootstrapTimeoutError()
+				cliproxyauth.RecordStreamBootstrapTimeout(ctx)
 				helps.RecordAPIResponseError(ctx, e.cfg, errTimeout)
 				reporter.PublishFailure(ctx, errTimeout)
 				return nil, errTimeout
@@ -570,6 +579,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				translatedLine = append([]byte("data: "), data...)
 				eventType := ojson.GetBytesNoCopy(data, "type").String()
 				if streamErr, terminalBody, ok := codexTerminalFailureErrWithHeaders(data, httpResp.Header, e.modelLevelCooling()); ok {
+					cliproxyauth.RecordStreamTerminalEvent(ctx, "failed")
 					if pilot {
 						streamErr = codexPilotFailureFacts(ctx, streamErr, httpResp.Header, terminalBody, line[5:], 0)
 					}
