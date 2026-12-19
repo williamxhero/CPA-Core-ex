@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+
+	log "github.com/sirupsen/logrus"
 
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -232,11 +235,8 @@ func (c *Catalog) finishPublication(p *publication) error {
 		// No file was replaced. Keeping this journal makes every later
 		// reconcile treat the catalog as failed, including after a restart.
 		if len(p.Writes) == 0 {
-			if err = os.Remove(filepath.Join(c.stateDir, "journal.json")); err != nil {
-				return ErrUnavailable
-			}
-			if err = syncDirectory(c.stateDir); err != nil {
-				return ErrUnavailable
+			if err = removeJournalWithRetry(c.stateDir); err != nil {
+				return err
 			}
 			return ErrSuperseded
 		}
@@ -262,11 +262,81 @@ func (c *Catalog) finishPublication(p *publication) error {
 			return ErrUnavailable
 		}
 	}
-	if err = os.Remove(filepath.Join(c.stateDir, "journal.json")); err != nil {
-		return ErrUnavailable
-	}
-	return syncDirectory(c.stateDir)
+	return removeJournalWithRetry(c.stateDir)
 }
+
+// journalRemoveAttempts bounds transient Windows file-lock retries when deleting
+// journal.json. A short pause covers AV/indexer holds without masking real errors.
+const (
+	journalRemoveAttempts = 3
+	journalRemoveDelay    = 75 * time.Millisecond
+)
+
+// removeJournalWithRetry deletes journal.json, retrying transient locks. An absent
+// journal is success; any persistent failure keeps the catalog fail-closed because
+// a leftover journal still blocks storageCurrentLocked.
+//
+// On Windows, os.Remove can report ERROR_FILE_NOT_FOUND for a file that still
+// exists: a delete-pending directory entry (an open handle without
+// FILE_SHARE_DELETE) or an AV/filter-driver hold makes DeleteFile fail while the
+// name stays resolvable. os.IsNotExist alone cannot distinguish "already gone"
+// from "still present but not removable", so a not-exist error is confirmed with
+// os.Stat before it is treated as success.
+func removeJournalWithRetry(stateDir string) error {
+	journal := filepath.Join(stateDir, "journal.json")
+	var err error
+	for attempt := 0; attempt < journalRemoveAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(journalRemoveDelay)
+		}
+		err = os.Remove(journal)
+		if err == nil {
+			if syncErr := syncDirectory(stateDir); syncErr != nil {
+				log.WithError(syncErr).WithField("journal", journal).Error("resource catalog journal removal: directory sync failed")
+				return syncErr
+			}
+			return nil
+		}
+		stillThere := false
+		if os.IsNotExist(err) {
+			// The remove reported the file missing; only trust that if a stat
+			// agrees the name is really gone. A surviving directory entry means
+			// the delete did not take effect.
+			if _, statErr := os.Stat(journal); statErr == nil {
+				stillThere = true
+			} else if !os.IsNotExist(statErr) {
+				log.WithError(statErr).WithField("journal", journal).Error("resource catalog journal removal: stat after not-exist failed")
+				return ErrUnavailable
+			}
+		}
+		log.WithError(err).WithField("journal", journal).WithField("attempt", attempt+1).WithField("isNotExist", os.IsNotExist(err)).WithField("stillThere", stillThere).Error("resource catalog journal removal attempt failed")
+		if os.IsNotExist(err) && !stillThere {
+			return nil
+		}
+	}
+	log.WithError(err).Warn("resource catalog journal removal failed after retries")
+	// Last resort: rename the journal aside so its directory entry is gone. Delete
+	// can fail on Windows while rename still succeeds (delete-pending or a filter
+	// driver that blocks DeleteFile but permits MoveFile). The catalog only requires
+	// journal.json to be absent; the renamed leftover is overwritten next cycle.
+	// Only a regular file is renamed aside — a directory or other non-file entry at
+	// the journal path is genuine corruption and must stay fail-closed.
+	if info, statErr := os.Stat(journal); statErr == nil && info.Mode().IsRegular() {
+		aside := journal + ".removed"
+		// A prior cycle may have left an aside file; clear it so the rename can land.
+		if errRemoveAside := os.Remove(aside); errRemoveAside != nil && !os.IsNotExist(errRemoveAside) {
+			log.WithError(errRemoveAside).WithField("aside", aside).Warn("resource catalog journal removal: could not clear prior aside file")
+		}
+		if renameErr := os.Rename(journal, aside); renameErr == nil {
+			if _, statErrRename := os.Stat(journal); os.IsNotExist(statErrRename) {
+				log.WithField("journal", journal).WithField("aside", aside).Warn("resource catalog journal removal: delete failed, renamed aside")
+				return nil
+			}
+		}
+	}
+	return ErrUnavailable
+}
+
 func backupSource(path string, data []byte) error {
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() {

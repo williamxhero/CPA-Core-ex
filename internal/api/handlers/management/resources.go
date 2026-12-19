@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -53,6 +54,7 @@ func (h *Handler) initializeResourceCatalog() {
 	h.resourceCatalog = catalog
 	h.codexQuotaContext, h.cancelCodexQuota = context.WithCancel(context.Background())
 	h.resourceCatalogDone = make(chan struct{})
+	h.startResourceCatalogReconcile()
 	h.authManager.SetSchedulingInventory(catalog.Snapshot)
 	h.authManager.SetPluginQuotaRejectionObserver(h.observePluginQuotaRejection)
 	h.authManager.SetQuotaExhaustionObserver(h.observeQuotaExhaustion)
@@ -151,6 +153,8 @@ func (h *Handler) Resources(c *gin.Context) {
 }
 
 // ReconcileResourceInventory is a local source-write hook, not a management action API.
+// It is also the periodic self-heal entry point: Reconcile now recovers a latched
+// failure once the durable store re-verifies clean, so callers need no special path.
 func (h *Handler) ReconcileResourceInventory() error {
 	if h.resourceCatalog != nil && h.resourceModeReason() != "" {
 		return resourcecatalog.ErrUnavailable
@@ -163,6 +167,25 @@ func (h *Handler) ReconcileResourceInventory() error {
 	}
 	h.bindRuntimeIdentities()
 	return nil
+}
+
+// startResourceCatalogReconcile launches a safety-net ticker that periodically
+// reconciles the catalog so an orphaned journal or latched failure self-heals
+// without depending on fsnotify events or a restart. It stops with codexQuotaContext.
+func (h *Handler) startResourceCatalogReconcile() {
+	ctx := h.codexQuotaContext
+	go func() {
+		ticker := time.NewTicker(resourceCatalogReconcileInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = h.ReconcileResourceInventory()
+			}
+		}
+	}()
 }
 
 // resourceModeReason takes no upstream action and does not infer manual ownership.

@@ -35,6 +35,10 @@ type attemptInfo struct {
 // attemptCleanupInterval controls how often stale IP entries are purged
 const attemptCleanupInterval = 1 * time.Hour
 
+// resourceCatalogReconcileInterval is the safety-net cadence that re-verifies the
+// catalog journal and clears a latched failure without waiting for fsnotify events.
+const resourceCatalogReconcileInterval = 30 * time.Second
+
 // attemptMaxIdleTime controls how long an IP can be idle before cleanup
 const attemptMaxIdleTime = 2 * time.Hour
 

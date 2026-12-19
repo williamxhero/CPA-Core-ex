@@ -138,8 +138,17 @@ func (c *Catalog) Version() resource.Version {
 func (c *Catalog) Reconcile(expected resource.Version) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.failed {
+	return c.reconcileExpectedLocked(expected)
+}
+
+// reconcileExpectedLocked is the shared body of Reconcile. It runs under c.mu;
+// callers must already hold the lock and have checked c.closed.
+func (c *Catalog) reconcileExpectedLocked(expected resource.Version) error {
+	if c.closed {
 		return ErrUnavailable
+	}
+	if c.failed {
+		return c.recoverLocked(expected)
 	}
 	if expected != c.versionLocked() {
 		return ErrConflict
@@ -164,6 +173,41 @@ func (c *Catalog) Reconcile(expected resource.Version) error {
 		}
 	}
 	return err
+}
+
+// recoverLocked is the only path that may clear the failed latch. It replays the
+// journal-finish step, then re-verifies the durable store directly — never trusting
+// the latched flag — before allowing publication again. If storage is still not
+// clean the latch stays set and the catalog remains fail-closed.
+func (c *Catalog) recoverLocked(expected resource.Version) error {
+	if expected != c.versionLocked() {
+		return ErrConflict
+	}
+	if err := c.finishOutstandingJournal(); err != nil {
+		return err
+	}
+	if !c.storageHealthyLocked() {
+		return ErrUnavailable
+	}
+	c.failed = false
+	return c.reconcileExpectedLocked(expected)
+}
+
+// storageHealthyLocked verifies the durable store without consulting the failed
+// latch, so recovery can prove health before clearing it.
+func (c *Catalog) storageHealthyLocked() bool {
+	if c.closed {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(c.stateDir, "journal.json")); !os.IsNotExist(err) {
+		return false
+	}
+	key, err := os.ReadFile(filepath.Join(c.stateDir, "seal.key"))
+	if err != nil || !bytes.Equal(key, c.key) {
+		return false
+	}
+	persisted, err := loadState(c.stateDir)
+	return err == nil && persisted != nil && sealValue(c.key, persisted) == sealValue(c.key, c.state)
 }
 
 // finishOutstandingJournal completes a journal left by an interrupted publish.
