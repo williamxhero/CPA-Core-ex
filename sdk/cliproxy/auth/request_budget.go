@@ -356,17 +356,30 @@ func requestMayRunHostedTools(payload []byte) bool {
 	if root.Get("previous_response_id").Exists() || root.Get("web_search_options").IsObject() {
 		return true
 	}
-	for _, tool := range root.Get("tools").Array() {
-		// Function declarations do not run server-side. Unknown tool kinds
-		// may run remotely; don't assume they have verifiable idempotency.
-		switch tool.Get("type").String() {
-		case "function":
-		case "":
-			if !tool.Get("name").Exists() && !tool.Get("functionDeclarations").Exists() && !tool.Get("function_declarations").Exists() {
+	inspectTools := func(tools ojson.Result) bool {
+		if !tools.IsArray() {
+			return false
+		}
+		for _, tool := range tools.Array() {
+			switch tool.Get("type").String() {
+			case "function":
+			case "image_generation":
+			default:
+				if tool.Get("type").String() != "" || (!tool.Get("name").Exists() && !tool.Get("functionDeclarations").Exists() && !tool.Get("function_declarations").Exists()) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if inspectTools(root.Get("tools")) {
+		return true
+	}
+	if input := root.Get("input"); input.IsArray() {
+		for _, item := range input.Array() {
+			if item.Get("type").String() == "additional_tools" && inspectTools(item.Get("tools")) {
 				return true
 			}
-		default:
-			return true
 		}
 	}
 	return false

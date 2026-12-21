@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/MoeForge/moego/ojson"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -56,6 +57,34 @@ type streamReplayDisabledKey struct{}
 type streamReplayAttemptKey struct{}
 type streamReplayExcludedAuthIDsKey struct{}
 type streamReplayStateKey struct{}
+
+func imageGenerationRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	return requestHasImageGenerationTool(req.Payload) || requestHasImageGenerationTool(opts.OriginalRequest)
+}
+
+func requestHasImageGenerationTool(payload []byte) bool {
+	root := ojson.ParseBytes(payload)
+	if root.Get("tools").IsArray() {
+		for _, tool := range root.Get("tools").Array() {
+			if tool.Get("type").String() == "image_generation" {
+				return true
+			}
+		}
+	}
+	if input := root.Get("input"); input.IsArray() {
+		for _, item := range input.Array() {
+			if item.Get("type").String() != "additional_tools" || !item.Get("tools").IsArray() {
+				continue
+			}
+			for _, tool := range item.Get("tools").Array() {
+				if tool.Get("type").String() == "image_generation" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // streamReplayStateMetadataKey keeps the request-wide recovery state on
 // Options.Metadata so HTTP bootstrap retries reuse forceUnbuffered / exclusions

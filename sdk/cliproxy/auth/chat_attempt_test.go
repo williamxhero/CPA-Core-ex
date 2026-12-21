@@ -23,6 +23,8 @@ func TestChatAttemptDeadlineAndReplay(t *testing.T) {
 			unsafe        bool
 		}{
 			{"safe", `{"tools":[{"type":"function"}]}`, false},
+			{"image_generation", `{"tools":[{"type":"image_generation"}]}`, false},
+			{"image_generation_with_hosted_tool", `{"tools":[{"type":"image_generation"},{"type":"web_search"}]}`, true},
 			{"hosted", `{"tools":[{"type":"web_search"}]}`, true},
 			{"search", `{"web_search_options":{}}`, true},
 		} {

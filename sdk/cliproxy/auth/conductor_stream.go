@@ -793,6 +793,15 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			if err == nil || activeReplay == nil || !budgetCanRepeat(ctx) || (ctx != nil && ctx.Err() != nil) {
 				return false
 			}
+			if imageGenerationRequest(cliproxyexecutor.Request{Payload: opts.OriginalRequest}, opts) {
+				var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError
+				if errors.As(err, &turnErr) {
+					return turnErr.NotSent
+				}
+				if isConnectionLifecycleError(err) || !clienterror.IsTransientFailure(statusCodeFromError(err), err) {
+					return false
+				}
+			}
 			action, okAction := matchRequestScopedErrorAction(auth, err, m.requestScopedErrorConfig(ctx))
 			if isRequestStopError(err) || isRequestScopedStop(action, okAction) || isTOSViolationError(err) {
 				return false

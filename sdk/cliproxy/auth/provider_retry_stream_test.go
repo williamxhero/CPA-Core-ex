@@ -215,6 +215,35 @@ func TestExecuteStream_ReplayUnsafeDoesNotStayOnProvider(t *testing.T) {
 	requireCallOrder(t, log.snapshot(), []string{authA.ID, authB.ID})
 }
 
+func TestExecuteStream_ImageGenerationTransientRetriesSameProvider(t *testing.T) {
+	disableTransientCooldown(t)
+	const model = "stream-provider-retry-image-generation"
+	manager := newProviderRetryManager(1, 0, 0, time.Hour)
+	provider := "stream-retry-image-generation"
+	auth := &Auth{ID: "stream-image-generation-auth", Provider: provider, Status: StatusActive}
+	registerProviderRetryAuth(t, manager, auth, model)
+	log := &providerRetryLog{}
+	manager.RegisterExecutor(&providerRetryStreamExecutor{
+		providerRetryScriptExecutor: providerRetryScriptExecutor{
+			provider:      provider,
+			log:           log,
+			failRemaining: map[string]int{auth.ID: 1},
+		},
+	})
+
+	stream, err := manager.ExecuteStream(context.Background(), []string{provider}, cliproxyexecutor.Request{
+		Model:   model,
+		Payload: []byte(`{"tools":[{"type":"image_generation"}]}`),
+	}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v, calls %v", err, log.snapshot())
+	}
+	if _, err := drainProviderRetryStream(t, stream); err != nil {
+		t.Fatalf("stream error = %v, calls %v", err, log.snapshot())
+	}
+	requireCallOrder(t, log.snapshot(), []string{auth.ID, auth.ID})
+}
+
 func TestExecuteStream_CommittedTextUsesMidstreamContinue(t *testing.T) {
 	disableTransientCooldown(t)
 	const model = "stream-provider-retry-committed"
