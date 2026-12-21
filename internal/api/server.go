@@ -77,7 +77,9 @@ type Server struct {
 	loggerToggle  func(bool)
 
 	// configFilePath is the absolute path to the YAML config file for persistence.
-	configFilePath string
+	configFilePath        string
+	codexHeaderDefaultsMu sync.Mutex
+	configReloadHook      func(context.Context, *config.Config)
 
 	// currentPath is the absolute path to the current working directory.
 	currentPath string
@@ -253,6 +255,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.mgmt = managementHandlers.NewHandler(cfg, configFilePath, authManager)
 	s.mgmtV8 = managementv8.NewHandler(authManager)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
+	s.configReloadHook = optionState.configReloadHook
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
 	s.mgmt.SetQuotaNetwork(optionState.quotaNetwork)
 	s.mgmt.SetCodexCatalogPublisher(optionState.codexCatalogPublisher)

@@ -175,7 +175,7 @@ func TestCodexImageResolvedModelOnWire(t *testing.T) {
 					if gotPath != wantPath {
 						t.Fatalf("upstream path = %q, want %q", gotPath, wantPath)
 					}
-					if gotContentType != "application/json" || !json.Valid(gotBody) {
+					if !strings.HasPrefix(gotContentType, "application/json") || !json.Valid(gotBody) {
 						t.Fatalf("invalid upstream JSON: Content-Type=%q body=%s", gotContentType, gotBody)
 					}
 					if got := ojson.GetBytes(gotBody, "model").String(); got != tc.want {
@@ -203,6 +203,27 @@ func TestCodexImageResolvedModelOnWire(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestCodexDirectImagePayloadPreservesUTF8Prompt(t *testing.T) {
+	prompt := "一只橘猫正在抓一只灰色小老鼠。"
+	payload := []byte(`{"model":"gpt-image-2.6-flare","prompt":"` + prompt + `"}`)
+	req := cliproxyexecutor.Request{Model: "gpt-image-2.6-flare", Payload: payload}
+	opts := codexOpenAIImageTestOptions(codexImagesGenerationsPath, false)
+	opts.Headers = http.Header{"Content-Type": []string{"application/json"}}
+	body, contentType, errPrepare := codexPrepareDirectOpenAIImagePayload(req, opts, "gpt-image-2.6-flare", false)
+	if errPrepare != nil {
+		t.Fatal(errPrepare)
+	}
+	if contentType != "application/json; charset=utf-8" {
+		t.Fatalf("content type = %q, want explicit UTF-8 JSON", contentType)
+	}
+	if !json.Valid(body) {
+		t.Fatalf("prepared body is invalid JSON: %s", body)
+	}
+	if got := ojson.GetBytes(body, "prompt").String(); got != prompt {
+		t.Fatalf("prompt = %q, want %q", got, prompt)
 	}
 }
 

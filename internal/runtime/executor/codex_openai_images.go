@@ -574,7 +574,17 @@ func codexPrepareDirectOpenAIImagePayload(req cliproxyexecutor.Request, opts cli
 	if strings.HasSuffix(path, codexImagesEditsPath) {
 		return codexPrepareDirectOpenAIImageEditPayload(req.Payload, model, contentType, stream)
 	}
-	return prepareOpenAICompatImagesPayload(req.Payload, model, contentType, stream)
+	body, preparedContentType, errPrepare := prepareOpenAICompatImagesPayload(req.Payload, model, contentType, stream)
+	if errPrepare != nil {
+		return nil, "", errPrepare
+	}
+	// The Codex image endpoint is fronted by a JSON decoder that has rejected
+	// raw non-ASCII prompt bytes when the media type omitted its charset. Keep
+	// the prompt unchanged, but make the UTF-8 wire encoding explicit.
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(preparedContentType)), "application/json") {
+		preparedContentType = "application/json; charset=utf-8"
+	}
+	return body, preparedContentType, nil
 }
 
 func codexPrepareDirectOpenAIImageEditPayload(payload []byte, model string, contentType string, stream bool) ([]byte, string, error) {
