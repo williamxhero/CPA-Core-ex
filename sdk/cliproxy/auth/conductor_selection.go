@@ -2045,7 +2045,7 @@ func (m *Manager) closestEligibleCooldownWait(ctx context.Context, providers []s
 			continue
 		}
 		if transientOnly {
-			if next.IsZero() || (excludeZeroWeight && authWeight(auth) <= 0) || slices.Contains(replayExcluded, auth.ID) || hasLiveQuotaCooldown(auth, checkModel, now) {
+			if !scheduledTrustedRecovery(auth, checkModel, next, now) || (excludeZeroWeight && authWeight(auth) <= 0) || slices.Contains(replayExcluded, auth.ID) || hasLiveQuotaCooldown(auth, checkModel, now) {
 				continue
 			}
 			lastErr := auth.LastError
@@ -2490,18 +2490,7 @@ func observeHomeCooldownRetryLimit(cooldown *homeDispatchRetryAfterError, retryL
 }
 
 func isCredentialRetryRoundStatus(status int) bool {
-	switch status {
-	case http.StatusForbidden,
-		http.StatusRequestTimeout,
-		http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
+	return status == http.StatusForbidden || status == http.StatusTooManyRequests || isTransientCooldownStatus(status)
 }
 
 func isRequestRetryRoundError(err error) bool {

@@ -1085,6 +1085,21 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			// outer bootstrap retries cannot replay an explicitly stopped request.
 			return nil, unwrapStoppedStreamError(errStream)
 		}
+		// A new image request may arrive during another request's Retry-After.
+		// Wait once before the first send, then run normal selection again.
+		if !m.HomeEnabled() && attempt == 0 && defaultRequestRetry != 0 && len(roundAttempted) == 0 &&
+			isAuthUnavailableError(errStream) && !isSchedulerRejectError(errStream) && imageGenerationRequest(req, opts) &&
+			budgetCanRepeat(ctx) {
+			wait, found := m.closestEligibleCooldownWait(ctx, normalized, retryModel, attempt, authSelectionEligibilityForRequest(ctx, opts),
+				pinnedAuthIDFromMetadata(opts.Metadata), defaultRequestRetry, 0, nil, true, opts.Headers)
+			if found && wait > 0 && (continuitySession.deadline.IsZero() || m.getContinuityClock().Now().Add(wait).Before(continuitySession.deadline)) {
+				if errWait := m.waitForSameCredentialRetry(ctx, wait); errWait != nil {
+					return nil, errWait
+				}
+				attempt++
+				continue
+			}
+		}
 		// A retry round may have no immediately eligible credential after the
 		// previous upstream attempt put every credential into cooldown. Preserve
 		// that real upstream error instead of replacing it with the selector's
