@@ -15,6 +15,7 @@ func TestIsResponsesBootstrapEvent(t *testing.T) {
 		{"keepalive", "keepalive", `{"type":"keepalive"}`, true},
 		{"metadata", "response.metadata", `{"type":"response.metadata"}`, true},
 		{"empty text delta", "response.output_text.delta", `{"type":"response.output_text.delta","delta":""}`, true},
+		{"whitespace text delta", "response.output_text.delta", `{"type":"response.output_text.delta","delta":" \t"}`, true},
 		{"visible text delta", "response.output_text.delta", `{"type":"response.output_text.delta","delta":"x"}`, false},
 		{"reasoning item added", "response.output_item.added", `{"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}`, true},
 		{"reasoning item added encrypted", "response.output_item.added", `{"type":"response.output_item.added","item":{"type":"reasoning","summary":[],"encrypted_content":"sig"}}`, true},

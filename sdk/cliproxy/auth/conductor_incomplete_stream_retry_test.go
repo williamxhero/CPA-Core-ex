@@ -182,6 +182,7 @@ func TestClaudeStreamOutputCommitBoundary(t *testing.T) {
 		{"encrypted signature", `{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"synthetic-replay-state"}}`, false},
 		{"empty thinking delta", `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}`, false},
 		{"empty text delta", `{"type":"content_block_delta","delta":{"type":"text_delta","text":""}}`, false},
+		{"whitespace Responses text delta", `{"type":"response.output_text.delta","delta":" \t"}`, false},
 		{"block end", `{"type":"content_block_stop","index":0}`, false},
 		{"visible thinking", `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"visible reasoning"}}`, true},
 		{"initial text", `{"type":"content_block_start","content_block":{"type":"text","text":"hello"}}`, true},

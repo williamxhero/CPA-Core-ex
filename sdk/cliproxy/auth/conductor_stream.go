@@ -1539,7 +1539,12 @@ func streamPayloadCommitsOutput(payload []byte) bool {
 			continue
 		case "response.completed", "response.done":
 			return true
-		case "response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.refusal.delta":
+		case "response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.refusal.delta":
+			if delta, ok := obj["delta"].(string); ok && strings.TrimSpace(delta) == "" {
+				continue
+			}
+			return true
+		case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
 			if delta, ok := obj["delta"].(string); ok && delta == "" {
 				continue
 			}

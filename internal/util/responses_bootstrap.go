@@ -32,10 +32,13 @@ func IsResponsesBootstrapEvent(eventType string, payload []byte) bool {
 	// the rejection to the client instead of failing over (issue #6856).
 	case "response.created", "response.in_progress", "codex.rate_limits", "codex.response.metadata", "response.metadata", "keepalive", "rate_limits.updated":
 		return true
-	case "response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
-		"response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.refusal.delta":
-		// Only explicit empty string deltas are safe to retain. Missing, null,
+	case "response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.refusal.delta":
+		// Only empty text-like deltas are safe to retain. Providers may emit a
+		// whitespace placeholder during stream bootstrap. Missing, null,
 		// structured or non-empty deltas and server-side tool events still commit.
+		delta := ojson.GetBytes(payload, "delta")
+		return delta.Type == ojson.String && len(bytes.TrimSpace([]byte(delta.String()))) == 0
+	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
 		delta := ojson.GetBytes(payload, "delta")
 		return delta.Type == ojson.String && delta.String() == ""
 	case "response.output_item.added", "response.output_item.done":
