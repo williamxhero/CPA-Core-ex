@@ -176,6 +176,8 @@ func TestIsRequestFaultStructuredIdentifiers(t *testing.T) {
 		"unsupported_value",
 		"invalid_request_error",
 		"previous_response_not_found",
+		"invalid_encrypted_content",
+		"thinking_signature_invalid",
 	} {
 		t.Run("code/"+code, func(t *testing.T) {
 			err := errors.New(`{"error":{"code":"` + code + `"}}`)
@@ -370,6 +372,12 @@ func TestIsRequestFault(t *testing.T) {
 			status: http.StatusBadRequest,
 			err:    errors.New(`{"error":{"type":"invalid_request_error","code":"model_not_in_accessible_catalog","param":"model","message":"The model gpt-5.5 is not in the accessible catalog."}}`),
 			want:   false,
+		},
+		{
+			name:   "thinking signature remains request fault despite capacity text",
+			status: http.StatusBadGateway,
+			err:    errors.New(`{"error":{"type":"invalid_request_error","code":"thinking_signature_invalid","message":"The encrypted content could not be verified. The server is busy."}}`),
+			want:   true,
 		},
 		{
 			name:   "rate limit status overrides generic request error code",

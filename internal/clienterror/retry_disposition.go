@@ -43,6 +43,12 @@ func ClassifyRetryDisposition(status int, err error) RetryDisposition {
 	if status == 0 && err != nil {
 		status = HTTPStatusFromError(err)
 	}
+	// An explicit encrypted-reasoning validation failure is terminal even if
+	// the same error envelope also contains generic capacity wording. A 429
+	// remains authoritative as an upstream rate-limit response.
+	if status != http.StatusTooManyRequests && IsThinkingSignatureInvalid(err) {
+		return RetryDispositionTerminal
+	}
 	text := failureText(err)
 	lower := strings.ToLower(text)
 	if isCredentialDisabledText(lower) || strings.Contains(lower, "invalid_grant") {

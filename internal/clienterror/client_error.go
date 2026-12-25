@@ -30,6 +30,8 @@ var requestFaultCodes = map[string]struct{}{
 	"unsupported_value":              {},
 	"invalid_request_error":          {},
 	"previous_response_not_found":    {},
+	"invalid_encrypted_content":      {},
+	"thinking_signature_invalid":     {},
 }
 
 var requestFaultTypes = map[string]struct{}{
@@ -95,6 +97,9 @@ func IsRequestFault(status int, err error) bool {
 	if status == http.StatusPaymentRequired || status == http.StatusTooManyRequests {
 		return false
 	}
+	if IsThinkingSignatureInvalid(err) {
+		return true
+	}
 	// Specific request codes outrank diagnostic text mentioning capacity.
 	// Generic invalid_request_error envelopes can still carry real overloads.
 	if err != nil {
@@ -159,6 +164,31 @@ func IsRequestFault(status int, err error) bool {
 	default:
 		return false
 	}
+}
+
+// IsThinkingSignatureInvalid reports a Codex rejection of encrypted reasoning
+// content. Retrying the same payload cannot repair the signature.
+func IsThinkingSignatureInvalid(err error) bool {
+	if err == nil {
+		return false
+	}
+	return forEachErrorJSONBody(err, func(body string) bool {
+		for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+			code := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
+			if code == "invalid_encrypted_content" || code == "thinking_signature_invalid" {
+				return true
+			}
+		}
+		for _, path := range []string{"error.message", "message", "response.error.message", "body.error.message"} {
+			message := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
+			if strings.Contains(message, "invalid signature in thinking block") ||
+				strings.Contains(message, "encrypted content could not be verified") {
+				return true
+			}
+		}
+		return false
+	}) || strings.Contains(strings.ToLower(err.Error()), "invalid signature in thinking block") ||
+		strings.Contains(strings.ToLower(err.Error()), "encrypted content could not be verified")
 }
 
 // IsItemNotPersisted matches the upstream 404 raised when a request references a
