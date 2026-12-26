@@ -24,7 +24,7 @@ func (m *Manager) executeTransportAttempt(ctx context.Context, g *providerRetryG
 	after, _ := RequestBudgetSnapshotFromContext(ctx)
 	sends := after.Attempts - before.Attempts
 	status := internalstream.Finish(ctx, err != nil, sends)
-	if err == nil || status == 0 || statusCodeFromError(err) != status || sends != 1 || a == nil || opts.Stream || ctx.Err() != nil ||
+	if err == nil || status == 0 || executor.IsCodexRepairRejection(err) || statusCodeFromError(err) != status || sends != 1 || a == nil || opts.Stream || ctx.Err() != nil ||
 		after.OutputCommitted || after.ReplayUnsafe || replayUnsafeRequest(req, opts) || !budgetCanRepeat(ctx) || !g.canRetryAfterTransient(a.ID) {
 		return out, err
 	}

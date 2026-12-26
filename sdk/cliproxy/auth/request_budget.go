@@ -60,6 +60,7 @@ type requestBudget struct {
 	RequestBudgetSnapshot
 	enforced                       bool
 	protectChatReplay              bool
+	hostedToolRiskOnly             bool
 	retryLimitReached              bool
 	persistentRetry                bool
 	persistentLimit                int
@@ -127,7 +128,7 @@ func WithFreshRequestBudget(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, requestBudgetKey{}, &requestBudget{credentials: make(map[string]struct{}), routes: make(map[string]struct{})})
+	return context.WithValue(executor.WithFreshCodexRepair(ctx), requestBudgetKey{}, &requestBudget{credentials: make(map[string]struct{}), routes: make(map[string]struct{})})
 }
 
 // RequestBudgetSnapshotFromContext exposes the accounting to trusted host diagnostics.
@@ -153,7 +154,7 @@ func RequestBudgetEnforced(ctx context.Context) bool {
 }
 
 func (m *Manager) setupRequestBudget(ctx context.Context, req executor.Request, opts executor.Options) (context.Context, executor.Options) {
-	ctx = WithRequestBudget(ctx)
+	ctx = executor.WithCodexRepair(WithRequestBudget(ctx))
 	b := requestBudgetFromContext(ctx)
 	model := authSelectionModelFromOptions(opts, req.Model)
 	enforce := m.ProviderSchedulingEnforced(ctx, model)
@@ -289,7 +290,8 @@ func (m *Manager) BindPluginInferenceBudget(ctx context.Context, pluginID string
 
 func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity string, req executor.Request, opts executor.Options) context.Context {
 	b := requestBudgetFromContext(ctx)
-	unsafe := replayUnsafeRequest(req, opts)
+	forbidden := streamReplayForbidden(opts)
+	unsafe := forbidden || requestMayRunHostedTools(req.Payload) || requestMayRunHostedTools(opts.OriginalRequest)
 	return executor.WithBusinessAttemptRecorder(ctx, func(sendCtx context.Context) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -345,6 +347,9 @@ func bindBusinessInferenceBudget(ctx context.Context, auth *Auth, routeIdentity 
 		}
 		b.routes[routeIdentity] = struct{}{}
 		unsafeDispatch, _ := sendCtx.Value(unsafePilotDispatchKey{}).(bool)
+		// Only an explicit pre-execution rejection can discharge a risk
+		// inferred solely from the presence of hosted tools on this send.
+		b.hostedToolRiskOnly = !b.ReplayUnsafe && !forbidden && (unsafe || unsafeDispatch)
 		b.ReplayUnsafe = b.ReplayUnsafe || unsafe || unsafeDispatch
 		updateRoutingAccounting(b.trace.Load(), b.RequestBudgetSnapshot)
 		return nil
@@ -847,7 +852,10 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 		pacedPilotFailure := b.pilotTransientSweep == s.Round+1
 		b.mu.Unlock()
 		if b.persistentRetry && (persistentTransient(roundCause) || pilotCodexFailure(roundCause) != "" || pacedPilotFailure) {
-			fact := pilotCodexFailure(roundCause)
+			routeStop := retryStopReason(pilotCodexFailure(roundCause))
+			if codexRepairRouteRejected(roundCause) {
+				routeStop = retryStopNoRecoveryRoute
+			}
 			recoverable := persistentTransient(roundCause) || pacedPilotFailure
 			canAdvance := persistentRoundPending || (recoverable && (defaultRetry < 0 || s.Round < defaultRetry))
 			nextRound := s.Round + 1
@@ -892,7 +900,7 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 				break
 			}
 			if !room && !canAdvance {
-				b.setRetryStop(retryStopReason(fact))
+				b.setRetryStop(routeStop)
 				break
 			}
 			// A route-local rejection does not authorize reusing that route in
@@ -923,8 +931,8 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 				} else {
 					if opportunity.stop != "" && opportunity.stop != retryStopNoAvailableRoute {
 						b.setRetryStop(opportunity.stop)
-					} else if !recoverable && fact != "" {
-						b.setRetryStop(retryStopReason(fact))
+					} else if !recoverable && routeStop != "" {
+						b.setRetryStop(routeStop)
 					} else {
 						b.setRetryStop(retryStopNoRecoveryRoute)
 					}
@@ -938,7 +946,7 @@ func runScheduledExecution[T any](m *Manager, ctx context.Context, providers []s
 				// In a route-local stop, the cap-full alternate above must
 				// advance the round at the next real send, not clear exclusions.
 				if !room {
-					b.setRetryStop(retryStopReason(fact))
+					b.setRetryStop(routeStop)
 					break
 				}
 				first = true

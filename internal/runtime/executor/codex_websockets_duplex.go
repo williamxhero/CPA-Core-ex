@@ -34,8 +34,8 @@ func (e *codexDuplexConnectionError) IsRequestScoped() bool { return true }
 // streamCodexDuplex owns the already authenticated socket until downstream
 // disconnect. A response terminal event is not a connection terminal event:
 // accepted steering may produce a successor or wait for client tool results.
-// There is no redial, credential selection, local acknowledgement, or replay
-// in this path. Only the upstream can take ownership of a steering submission.
+// Rejected explicit creates may be repaired on this socket before output.
+// Steering submissions are never replayed, nor is a bound turn moved off socket.
 func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead,
@@ -507,7 +507,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Lock()
 				localCompactionDeliveredAny = false
 				metadataMu.Unlock()
-				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(writerFollowupCtx, auth, nextReq, nextOpts)
+				compactCtx := cliproxyexecutor.WithFreshCodexRepair(writerFollowupCtx)
+				compactionResp, errCompact := e.CodexExecutor.executeCodexResponsesCompaction(compactCtx, auth, nextReq, nextOpts)
+				if !cliproxyauth.CodexRepairForbidden(nextOpts) && cliproxyexecutor.BeginCodexRepair(compactCtx, errCompact) && cliproxyexecutor.WebsocketAuthEnabled(compactCtx, auth.ID) {
+					compactionResp, errCompact = e.CodexExecutor.executeCodexResponsesCompaction(compactCtx, auth, nextReq, nextOpts)
+				}
 				if errCompact != nil {
 					if streamCtx.Err() != nil {
 						return false
@@ -584,7 +588,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				consumedPayload = nil
 				return true
 			}
-			prepared, errPrepare := e.prepareCodexWebsocketStream(streamCtx, auth, nextReq, nextOpts, sess)
+			turnCtx := cliproxyexecutor.WithFreshCodexRepair(streamCtx)
+			prepared, errPrepare := e.prepareCodexWebsocketStream(turnCtx, auth, nextReq, nextOpts, sess)
 			if errPrepare != nil {
 				if cliproxyexecutor.IsUpstreamWebsocketTurnError(errPrepare) {
 					return rejectPreviousResponseNotFound(eventID)
@@ -614,6 +619,14 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if prepared.wsURL != initial.wsURL {
 				fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
 				return false
+			}
+			if cliproxyexecutor.CodexRepairEnabled(ctx) && !cliproxyauth.CodexRepairForbidden(nextOpts) && codexInputHasValidReasoningEncryptedContent(prepared.clientBody) {
+				prepared.repairCreate = func(rejection error) (*codexWebsocketPrepared, error) {
+					if !cliproxyexecutor.BeginCodexRepair(turnCtx, rejection) {
+						return nil, nil
+					}
+					return e.prepareCodexWebsocketStream(turnCtx, auth, nextReq, nextOpts, sess)
+				}
 			}
 			payload = frameCodexWebsocketRequestBody(prepared.clientBody)
 			if errGate := cliproxyexecutor.AdmitInference(streamCtx); errGate != nil {
@@ -864,8 +877,59 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		var outputFallback [][]byte
 		// A business rejection followed by EOF with nothing outstanding stays terminal.
 		terminalBusinessRejection := false
+		// Do not publish a rejected response ID. Defer processing the bounded
+		// preamble of a single unambiguous create until its first business event.
+		var preamble, ready [][]byte
+		var preambleBytes int
+		var released *codexWebsocketPrepared
+		repairPendingCreate := func(candidate *codexWebsocketPrepared, rejection error) (bool, error) {
+			if errClear := clearCodexReasoningReplayOnInvalidSignature(streamCtx, candidate.replayScope, http.StatusBadRequest, []byte(rejection.Error())); errClear != nil {
+				return false, errClear
+			}
+			repaired, errPrepare := candidate.repairCreate(rejection)
+			if errPrepare != nil || repaired == nil || repaired.wsURL != initial.wsURL || bytes.Equal(repaired.clientBody, candidate.clientBody) {
+				return false, nil
+			}
+			if repaired.sessionInstructions.OnConnection(conn) != nil || !cliproxyexecutor.WebsocketAuthEnabled(streamCtx, auth.ID) || streamCtx.Err() != nil {
+				return false, nil
+			}
+			// As for an ordinary follow-up create, recheck admission without
+			// charging this turn to the already committed first response.
+			if errGate := cliproxyexecutor.AdmitInference(streamCtx); errGate != nil {
+				return false, nil
+			}
+			// A concurrent create or steering submission can invalidate the
+			// attribution while preparing the request. Never reorder their writes.
+			metadataMu.Lock()
+			defer metadataMu.Unlock()
+			if len(pending) != 1 || pending[0] != candidate || len(unacknowledgedSteers) > 0 || len(acceptedSteers) > 0 {
+				return false, nil
+			}
+			repaired.sessionReceipt = sess.sessionInstructions.Sent(conn, repaired.sessionInstructions)
+			pending[0] = repaired
+			if !sess.beginDuplexCreate(conn) {
+				extendCodexWebsocketReadDeadline(conn)
+			}
+			frame := frameCodexWebsocketRequestBody(repaired.clientBody)
+			if errWrite := writeCodexWebsocketMessage(sess, conn, frame); errWrite != nil {
+				return false, &codexDuplexConnectionError{cause: errWrite}
+			}
+			helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
+				URL: initial.wsURL, Method: "WEBSOCKET", Body: repaired.sessionInstructions.LogBody(frame), Provider: e.Identifier(), AuthID: auth.ID,
+			})
+			return true, nil
+		}
+		initialRepair := cliproxyexecutor.CodexRepairEnabled(ctx) && (cliproxyexecutor.CodexRepairActive(ctx) || codexInputHasValidReasoningEncryptedContent(initial.clientBody))
 		for {
-			kind, payload, errRead := readCodexWebsocketMessage(streamCtx, sess, conn, readCh)
+			kind := websocket.TextMessage
+			var payload []byte
+			var errRead error
+			draining := len(ready) > 0
+			if draining {
+				payload, ready = ready[0], ready[1:]
+			} else {
+				kind, payload, errRead = readCodexWebsocketMessage(streamCtx, sess, conn, readCh)
+			}
 			if errRead != nil {
 				preserveClassification := false
 				select {
@@ -957,7 +1021,49 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			}
 			metadataMu.Lock()
 			establishing := firstResponse && eventType == "response.created"
+			var candidate *codexWebsocketPrepared
+			if !draining && len(pending) == 1 && !responseActive && !automaticActive && len(acceptedSteers) == 0 && len(unacknowledgedSteers) == 0 {
+				candidate = pending[0]
+			}
 			metadataMu.Unlock()
+			if candidate != nil && candidate != released && (candidate.repairCreate != nil || candidate == initial && initialRepair) {
+				if isCodexBootstrapBufferableEvent(eventType, payload) && len(preamble) < codexBootstrapMaxBufferedFrames && preambleBytes+len(payload) <= codexBootstrapMaxBufferedBytes {
+					preamble = append(preamble, payload)
+					preambleBytes += len(payload)
+					continue
+				}
+				released = candidate
+				if eventType == "error" || eventType == "response.failed" {
+					rejection, parsed := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling())
+					if !parsed {
+						if failure, _, ok := codexTerminalFailureErrWithCooling(payload, e.modelLevelCooling()); ok {
+							rejection = failure
+						}
+					}
+					rejection = helps.CodexRepairEventError(streamCtx, rejection, candidate.clientBody, payload)
+					if cliproxyexecutor.IsCodexRepairRejection(rejection) {
+						if candidate == initial {
+							// The conductor owns selection and accounting for the first create.
+							preamble, preambleBytes = nil, 0
+						} else {
+							retried, errRepair := repairPendingCreate(candidate, rejection)
+							if errRepair != nil {
+								send(cliproxyexecutor.StreamChunk{Err: errRepair})
+								return
+							}
+							if retried {
+								preamble, preambleBytes = nil, 0
+								continue
+							}
+						}
+					}
+				}
+			}
+			if len(preamble) > 0 {
+				ready = append(preamble, payload)
+				preamble, preambleBytes = nil, 0
+				continue
+			}
 			if eventType == "response.created" {
 				metadataMu.Lock()
 				parent := strings.Clone(ojson.GetBytesNoCopy(payload, "response.previous_response_id").String())
@@ -995,6 +1101,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				automaticActive = automatic
 				if len(pending) > 0 {
 					current, pending = pending[0], pending[1:]
+					current.repairCreate = nil
 				}
 				responseID = createdResponseID
 				latestTurnResponseID = createdResponseID
@@ -1160,6 +1267,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", terminalErr)
 				eventReporter.PublishFailure(ctx, terminalErr)
 				if isInitialResponse {
+					terminalErr = helps.CodexRepairEventError(ctx, terminalErr, eventPrepared.clientBody, payload)
 					send(cliproxyexecutor.StreamChunk{Err: terminalErr})
 					return
 				}

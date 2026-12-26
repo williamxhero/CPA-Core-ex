@@ -2418,6 +2418,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				})
 			}
 			execCtx = refreshExecCtx(withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider))
+		retryCodexRequest:
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
 			var preRefreshExecErr error
@@ -2477,6 +2478,14 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					warnLogUpstreamFailure(execCtx, entry, provider, upstreamModel, auth, durationExec, errExec)
 				}
 			}
+			if cliproxyexecutor.IsCodexRepairRejection(errExec) {
+				var retry bool
+				retry, errExec = m.resolveCodexRepair(execCtx, gate, auth, execOpts, errExec)
+				if retry {
+					execCtx = m.newUpstreamAttemptContext(execCtx)
+					goto retryCodexRequest
+				}
+			}
 			if errCancel := claudeOAuthRequestCancellation(execCtx, auth, errExec); errCancel != nil {
 				return cliproxyexecutor.Response{}, errCancel
 			}
@@ -2514,7 +2523,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
-				neutralResult := isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error)
+				neutralResult := codexRepairRouteRejected(errExec) || isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error)
 				if neutralResult {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
@@ -2535,7 +2544,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if !budgetCanRepeat(execCtx) {
 					return cliproxyexecutor.Response{}, preferredExecutionAttemptError(errExec, upstreamErr)
 				}
-				if !neutralResult {
+				if !neutralResult || codexRepairRouteRejected(errExec) {
 					retryModel = resultModel
 					stopModels := gate.Observe(provider, auth.ID, errExec)
 					recordProviderRetryGate(ctx, gate)

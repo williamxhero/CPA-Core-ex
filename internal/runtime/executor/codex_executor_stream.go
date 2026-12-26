@@ -190,10 +190,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
-	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
+	configuredBuffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
+	// Hold the SSE preamble so a rejected request can be repaired before
+	// its headers and response ID reach the caller.
+	buffering := configuredBuffering || cliproxyexecutor.CodexRepairEnabled(ctx) && (cliproxyexecutor.CodexRepairActive(ctx) || codexInputHasValidReasoningEncryptedContent(upstreamBody))
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time
-	if buffering {
+	if configuredBuffering {
 		bootstrapTimeout = e.cfg.Codex.StreamBootstrapTimeoutDuration()
 	}
 	// Start the bootstrap clock at response headers, before decoding may read body bytes.
@@ -234,7 +237,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		// Status only. The body can echo upstream secrets, for every model.
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d", httpResp.StatusCode)
 		businessErr := e.codexHTTPBusinessError(ctx, auth, httpResp, data, upstreamBody, baseModel)
-		return nil, codexPilotFailureFacts(ctx, businessErr, httpResp.Header, data, data, httpResp.StatusCode)
+		businessErr = codexPilotFailureFacts(ctx, businessErr, httpResp.Header, data, data, httpResp.StatusCode)
+		return nil, helps.CodexRepairError(ctx, businessErr, upstreamBody)
 	}
 
 	bufferedFrames := 0
@@ -354,12 +358,15 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 					recordError(streamErr)
 					reporter.PublishFailure(ctx, streamErr)
+					if repairErr := helps.CodexRepairEventError(ctx, streamErr, upstreamBody, data); cliproxyexecutor.IsCodexRepairRejection(repairErr) {
+						return nil, repairErr
+					}
 					if pilot {
 						return nil, streamErr
 					}
 					overloadFailover := isCodexOverloadBootstrapFailure(terminalBody)
 					accountQuotaFailover := isCodexAccountQuotaError(terminalBody)
-					if overloadFailover || accountQuotaFailover {
+					if configuredBuffering && (overloadFailover || accountQuotaFailover) {
 						timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
 						timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
 						if !timeoutReached || clienterror.IsHiddenClientRetry(string(terminalBody)) {

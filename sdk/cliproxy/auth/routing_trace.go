@@ -86,6 +86,9 @@ type RoutingTrace struct {
 	Stages                      []SchedulingDecision `json:"stages"`
 	OmittedStages               int                  `json:"omitted_stages,omitempty"`
 	SendCount                   int                  `json:"send_count"`
+	RepairReason                string               `json:"repair_reason,omitempty"`
+	RepairRemoved               int                  `json:"repair_removed,omitempty"`
+	RepairRejectedRoutes        int                  `json:"repair_rejected_routes,omitempty"`
 	Round                       int                  `json:"round"`
 	RoundSends                  int                  `json:"round_sends"`
 	WaitMS                      int64                `json:"wait_ms"`

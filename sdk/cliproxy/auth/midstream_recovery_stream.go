@@ -169,6 +169,7 @@ func stopMidstreamReplayAfterToolCompletion(ctx context.Context) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.hostedToolRiskOnly = false
 	b.ReplayUnsafe = true
 	b.RetryStopReason = string(retryStopReplayUnsafe)
 	updateRoutingAccounting(b.trace.Load(), b.RequestBudgetSnapshot)

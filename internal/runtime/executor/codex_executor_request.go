@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -228,6 +229,7 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 		helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cacheID)
 	}
 	helps.SanitizeCodexInputItemIDsDoc(doc)
+	helps.ApplyCodexRepair(ctx, doc)
 	helps.FinalizePayloadDoc(ctx, doc)
 	var rawJSON []byte
 	if doc != nil {
@@ -372,6 +374,20 @@ func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte,
 	}
 	if !compressed || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
 		return resp, nil
+	}
+	// A signature rejection identifies the request content as the problem.
+	// Let the caller repair it before sending another business request.
+	if resp.StatusCode == http.StatusBadRequest && cliproxyexecutor.CodexRepairEnabled(req.Context()) {
+		const maxRejectionBytes = 1 << 20
+		rejected, errRead := io.ReadAll(io.LimitReader(resp.Body, maxRejectionBytes+1))
+		if errRead == nil && len(rejected) <= maxRejectionBytes {
+			rejection := newCodexStatusErr(resp.StatusCode, rejected)
+			if clienterror.IsThinkingSignatureInvalid(rejection) {
+				_ = resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(rejected))
+				return resp, nil
+			}
+		}
 	}
 	if errClose := resp.Body.Close(); errClose != nil {
 		log.Errorf("codex executor: close rejected response body error: %v", errClose)

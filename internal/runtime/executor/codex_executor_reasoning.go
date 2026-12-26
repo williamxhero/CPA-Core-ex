@@ -924,7 +924,8 @@ func cacheCodexReasoningReplayFromCompleted(scope codexReasoningReplayScope, com
 }
 
 func clearCodexReasoningReplayOnInvalidSignature(ctx context.Context, scope codexReasoningReplayScope, statusCode int, body []byte) error {
-	if !scope.valid() {
+	if !scope.valid() || statusCode == http.StatusTooManyRequests || statusCode == http.StatusPaymentRequired ||
+		statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 		return nil
 	}
 	code, _, ok := codexStatusErrorClassification(statusCode, body)

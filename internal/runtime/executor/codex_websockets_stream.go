@@ -340,6 +340,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	}
 
 	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
+	// Retain a bounded handshake for repair even with overload probing disabled.
+	// Keep the configured timeout and overload behavior independent.
+	repairBootstrap := cliproxyexecutor.CodexRepairEnabled(ctx) && (cliproxyexecutor.CodexRepairActive(ctx) || codexInputHasValidReasoningEncryptedContent(clientBody))
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time
 	var exhaustionLogged bool
@@ -385,7 +388,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	}
 	defer stopBootstrapTimeout()
 
-	if buffering {
+	if buffering || repairBootstrap {
 		for {
 			if ctx != nil && ctx.Err() != nil {
 				if sess != nil {
@@ -542,7 +545,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				if isEphemeralSession {
 					closeCodexWebsocketSession(sess, "upstream_error")
 				}
-				return nil, wsErr
+				return nil, helps.CodexRepairEventError(ctx, wsErr, clientBody, payload)
 			}
 			if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(payload, e.modelLevelCooling()); ok {
 				// A transient capacity or usage-limit rejection during bootstrap is retried on
@@ -553,7 +556,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				overloadFailover := isCodexOverloadBootstrapFailure(terminalBody)
 				usageLimitFailover := isCodexUsageLimitError(terminalBody)
 				accountQuotaFailover := isCodexAccountQuotaError(terminalBody)
-				failoverPending := overloadFailover || usageLimitFailover || accountQuotaFailover
+				rejection := helps.CodexRepairEventError(ctx, streamErr, clientBody, payload)
+				repair := cliproxyexecutor.IsCodexRepairRejection(rejection)
+				failoverPending := repair || buffering && (overloadFailover || usageLimitFailover || accountQuotaFailover)
 				notifyDisconnect := !failoverPending && len(bufferedChunks) > 0
 				if sess != nil {
 					e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "terminal_failure", streamErr)
@@ -579,6 +584,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				if failoverPending {
 					if isEphemeralSession {
 						closeCodexWebsocketSession(sess, "bootstrap_overload")
+					}
+					if repair {
+						return nil, rejection
 					}
 					// Fail the attempt before the downstream headers are committed so the
 					// conductor can transparently retry on another credential, and report the
@@ -1010,6 +1018,8 @@ type codexWebsocketPrepared struct {
 	multiAgentV2Conflict bool
 	sessionInstructions  helps.CodexInstructionTurn
 	sessionReceipt       helps.CodexInstructionReceipt
+	// Retained only until this explicit duplex create starts or is rejected.
+	repairCreate func(error) (*codexWebsocketPrepared, error)
 
 	// Immutable pre-payload JSON value for duplex inheritance; never rebuild from clientBody.
 	// An empty Go string means absent, not an explicitly empty JSON string.
@@ -1130,6 +1140,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if errSession != nil {
 		return nil, errSession
 	}
+	helps.ApplyCodexRepair(ctx, doc)
 	helps.FinalizePayloadDoc(ctx, doc)
 	body = doc.Bytes()
 	if errMarker := helps.ValidateCodexSessionInstructionMarker(body, from); errMarker != nil {

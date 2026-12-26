@@ -171,6 +171,9 @@ func persistentTransient(err error) bool {
 type persistentReservationKey struct{}
 
 func isPilotRouteRejection(err error) bool {
+	if codexRepairRouteRejected(err) {
+		return true
+	}
 	if !hasUpstreamExecutionAttempt(err) {
 		return false
 	}
@@ -198,6 +201,18 @@ func notePilotRouteRejection(ctx context.Context, r *routeReservation, err error
 
 func (m *Manager) recordPilotStreamResult(ctx context.Context, result Result, auth *Auth, ephemeral bool, err error, matchedRule bool) {
 	reservation, _ := ctx.Value(persistentReservationKey{}).(*routeReservation)
+	if codexRepairRouteRejected(err) {
+		if reservation != nil {
+			reservation.validationFailed = true
+			notePilotRouteRejection(ctx, reservation, err)
+		}
+		if ephemeral {
+			m.reportHomeResult(ctx, result, auth)
+		} else {
+			m.recordAvailabilityNeutralResult(WithSkipPersist(ctx), result)
+		}
+		return
+	}
 	if reservation != nil && persistentTransient(err) && (!matchedRule || result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
 		// A matched request-scoped rule still paces the pilot in memory; the
 		// neutral result below keeps persistent cooldown/quota state untouched.
@@ -276,6 +291,7 @@ func markPilotReplayUnsafe(ctx context.Context) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.hostedToolRiskOnly = false
 	if b.ReplayUnsafe {
 		return
 	}

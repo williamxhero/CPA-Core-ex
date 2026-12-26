@@ -189,6 +189,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		_ = doc.Delete("stream")
 		sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDoc(ctx, "openai compat executor", doc, true, resolveResponsesSignatureTargetModel(baseModel, req, opts), baseURL)
 	}
+	helps.ApplyCodexRepair(ctx, doc)
 	url := helps.AppendInferencePath(baseURL, endpoint)
 	protocol := helps.StreamChat
 	if endpoint == "/responses" {
@@ -464,6 +465,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		helps.SetBoolIfDifferentDoc(doc, "stream_options.include_usage", true)
 	}
 
+	helps.ApplyCodexRepair(ctx, doc)
 	url := helps.AppendInferencePath(baseURL, endpoint)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	translated = doc.Bytes()

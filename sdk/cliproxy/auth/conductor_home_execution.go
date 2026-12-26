@@ -512,6 +512,17 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			errExecute = errIntercept
 			if errExecute == nil {
 				response, errExecute = execute()
+				if !countTokens && cliproxyexecutor.IsCodexRepairRejection(errExecute) {
+					var retry bool
+					retry, errExecute = m.resolveCodexRepair(execCtx, nil, preparedAuth, execOpts, errExecute)
+					if retry {
+						execCtx = m.newUpstreamAttemptContext(execCtx)
+						response, errExecute = execute()
+						if cliproxyexecutor.IsCodexRepairRejection(errExecute) {
+							_, errExecute = m.resolveCodexRepair(execCtx, nil, preparedAuth, execOpts, errExecute)
+						}
+					}
+				}
 			}
 			if currentAuth := activeAuth.Load(); currentAuth != nil && currentAuth != preparedAuth {
 				preparedAuth = currentAuth

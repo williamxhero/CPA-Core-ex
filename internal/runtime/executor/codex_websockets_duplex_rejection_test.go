@@ -140,8 +140,68 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 	}
 }
 
+func TestCodexWebsocketRepair(t *testing.T) {
+	const rejection = `{"type":"response.failed","response":{"id":"resp_1","error":{"code":"invalid_encrypted_content","message":"The encrypted content could not be verified."}}}`
+	const wsError = `{"type":"error","status":400,"error":{"code":"thinking_signature_invalid"}}`
+	const tool = `{"type":"response.output_item.added","item":{"type":"web_search_call","status":"in_progress"}}`
+	for _, mode := range []string{"execute", "stream", "buffered", "duplex"} {
+		for _, failure := range []string{rejection, wsError} {
+			for _, committed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/committed=%t", mode, ojson.Get(failure, "type").String(), committed), func(t *testing.T) {
+					frames := []string{codexCreatedEvent, codexInProgressEvent}
+					if committed {
+						frames = append(frames, tool)
+					}
+					server := codexWebsocketServer(t, append(frames, failure)...)
+					defer server.Close()
+					ctx, cancel := context.WithTimeout(core.WithCodexRepair(context.Background()), 5*time.Second)
+					defer cancel()
+					cfg := codexBufferingConfig(mode == "buffered")
+					if mode == "duplex" {
+						cfg.Codex.ResponseSteering = true
+						ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), make(chan core.WebsocketInput))
+					}
+					exec := NewCodexWebsocketsExecutor(cfg)
+					req, opts := codexWebsocketRequest()
+					req.Payload = []byte(`{"model":"gpt-5.6-terra","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"keep"}],"encrypted_content":"` + validCodexReasoningEncryptedContentForTest() + `"},{"type":"message","role":"user","content":"continue"}]}`)
+					credential := codexTestAuth(server.URL)
+					credential.ID = "ws-repair"
+					var err error
+					var output string
+					if mode == "execute" {
+						_, err = exec.Execute(ctx, credential, req, opts)
+					} else {
+						var result *core.StreamResult
+						result, err = exec.ExecuteStream(ctx, credential, req, opts)
+						if err == nil {
+							output, err = drainChunks(result)
+						}
+					}
+					if committed {
+						if core.IsCodexRepairRejection(err) {
+							t.Fatal("attempted to replay a server-side tool")
+						}
+						return
+					}
+					if output != "" || core.CodexRepairCount(err) != 1 || !core.BeginCodexRepair(ctx, err) {
+						t.Fatalf("output bytes=%d, repair count=%d err=%v", len(output), core.CodexRepairCount(err), err)
+					}
+					prepared, err := exec.prepareCodexWebsocketStream(ctx, credential, req, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					input := ojson.GetBytes(prepared.clientBody, "input")
+					if input.Get("0.encrypted_content").Exists() || input.Get("0.summary.0.text").String() != "keep" || input.Get("1.content").String() != "continue" || !ojson.GetBytes(req.Payload, "input.0.encrypted_content").Exists() {
+						t.Fatal("repair modified the original request or dropped visible input")
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
-	for _, kind := range []string{"response.failed", "error", "error_without_status", "typeless_error", "typeless_body", "string_error", "wrapped_string_error"} {
+	for _, kind := range []string{"response.failed", "error", "error_without_status", "typeless_error", "typeless_body", "string_error", "wrapped_string_error", "replay_disabled"} {
 		for _, started := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/started=%t", kind, started), func(t *testing.T) {
 				internalcache.ClearCodexReasoningReplayCache()
@@ -170,7 +230,10 @@ func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
 					read()
 					write(`{"type":"response.created","response":{"id":"first","output":[]}}`)
 					write(`{"type":"response.completed","response":{"id":"first","output":[]}}`)
-					read()
+					request := read()
+					if !bytes.Contains(request, []byte(encrypted)) {
+						t.Error("rejected request did not carry cached reasoning")
+					}
 					if started {
 						write(`{"type":"response.created","response":{"id":"rejected","output":[]}}`)
 					}
@@ -202,7 +265,15 @@ func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				input := make(chan core.WebsocketInput, 1)
-				ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+				ctx = core.WithCodexRepair(core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input))
+				firstSent := false
+				ctx = core.WithBusinessAttemptRecorder(ctx, func(context.Context) error {
+					if firstSent {
+						return errors.New("the initial turn already committed output")
+					}
+					firstSent = true
+					return nil
+				})
 				cfg := &config.Config{}
 				cfg.Codex.ResponseSteering = true
 				cfg.CodexResponseSteering = true
@@ -217,6 +288,9 @@ func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
 				}
 				first, rejected := request("first"), request("rejected")
 				opts := core.Options{SourceFormat: translator.FromString("claude"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}}
+				if kind == "replay_disabled" {
+					opts.Metadata["disable_stream_replay"] = true
+				}
 				for _, session := range []string{"first", "rejected", "unrelated"} {
 					scope := "claude:" + session + ":agent:main"
 					if !internalcache.CacheCodexReasoningReplayItem(model, scope, []byte(`{"type":"reasoning","summary":[],"encrypted_content":"`+encrypted+`"}`)) {
@@ -237,8 +311,13 @@ func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
 					if event == "response.completed" && id == "first" {
 						input <- core.WebsocketInput{Payload: rejected}
 					}
-					if event == "response.failed" || event == "error" {
+					if id == "rejected" || event == "response.failed" || event == "error" {
 						failed = true
+					}
+					if kind == "replay_disabled" && event == "error" {
+						input <- core.WebsocketInput{Payload: rejected}
+					}
+					if event == "response.completed" && id == "corrected" {
 						if _, ok := internalcache.GetCodexReasoningReplayItem(model, "claude:rejected:agent:main"); ok {
 							t.Error("rejected scope retained invalid reasoning")
 						}
@@ -247,14 +326,11 @@ func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
 								t.Errorf("cleared unrelated scope %s", session)
 							}
 						}
-						input <- core.WebsocketInput{Payload: rejected}
-					}
-					if event == "response.completed" && id == "corrected" {
 						completed = true
 						cancel()
 					}
 				}
-				if !failed || !completed {
+				if failed != (kind == "replay_disabled") || !completed {
 					t.Fatalf("failed=%t corrected=%t", failed, completed)
 				}
 			})

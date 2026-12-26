@@ -2042,6 +2042,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				}
 			}
 		}
+	retryCodexStream:
 		attemptCtx, cancelAttempt, syncActiveAuth := startAttempt()
 		abandonCanceledAttempt := func(res *cliproxyexecutor.StreamResult, err error) {
 			cancelAttempt()
@@ -2136,6 +2137,16 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 		}
 		errStream = markUpstreamExecutionAttemptFromContext(ctx, errStream)
+		if cliproxyexecutor.IsCodexRepairRejection(errStream) {
+			var retry bool
+			retry, errStream = m.resolveCodexRepair(ctx, providerRetryGateFromContext(ctx), auth, execOpts, errStream)
+			if retry {
+				ctx = m.newUpstreamAttemptContext(ctx)
+				executionSeq = m.nextExecutionSeq()
+				startStream = time.Now()
+				goto retryCodexStream
+			}
+		}
 		if ephemeralResult && isHomeExecutorPluginUnavailableError(errStream) {
 			return nil, errStream
 		}
@@ -2261,6 +2272,17 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			if errCancel := claudeOAuthRequestCancellation(ctx, auth, bootstrapErr); errCancel != nil {
 				discard(streamResult.Chunks)
 				return nil, errCancel
+			}
+		}
+		if cliproxyexecutor.IsCodexRepairRejection(bootstrapErr) {
+			var retry bool
+			retry, bootstrapErr = m.resolveCodexRepair(ctx, providerRetryGateFromContext(ctx), auth, execOpts, bootstrapErr)
+			if retry {
+				discard(streamResult.Chunks)
+				ctx = m.newUpstreamAttemptContext(ctx)
+				executionSeq = m.nextExecutionSeq()
+				startStream = time.Now()
+				goto retryCodexStream
 			}
 		}
 		if noteScheduledAntigravityFailure(ctx, bootstrapErr, auth, provider, execReq.Model) {

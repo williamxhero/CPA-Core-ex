@@ -4177,6 +4177,9 @@ func resultErrorFromError(err error) *Error {
 	if err == nil {
 		return nil
 	}
+	if codexRepairRouteRejected(err) {
+		return &Error{Code: ErrorCodeRequestScoped, Message: "Codex rejected encrypted reasoning", HTTPStatus: statusCodeFromError(err)}
+	}
 	if terminal, ok := errors.AsType[antigravity.TerminalOAuthGrantError](err); ok {
 		return &Error{Code: antigravityTerminalOAuthGrantCode, Message: terminal.Error(), HTTPStatus: http.StatusUnauthorized}
 	}
@@ -5765,7 +5768,7 @@ func isMissingModelPhrase(value string) bool {
 // error that should neither rotate nor penalize credentials. Model-support
 // errors remain eligible for alternate routing and keep their model-level state.
 func isRequestInvalidError(err error) bool {
-	if err == nil {
+	if err == nil || codexRepairRouteRejected(err) {
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), ErrorCodeTransientTransport) {

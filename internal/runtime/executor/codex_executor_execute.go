@@ -294,6 +294,9 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		// Status only. The body can echo upstream secrets, for every model.
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d", httpResp.StatusCode)
 		err = e.codexHTTPBusinessError(ctx, auth, httpResp, b, upstreamBody, baseModel)
+		if errRead == nil {
+			err = helps.CodexRepairError(ctx, err, upstreamBody)
+		}
 		return resp, err
 	}
 	data, errRead := exchange.Read(httpResp.Body, httpResp.Header)
@@ -306,6 +309,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
 	sawOutputDelta := false
+	sawBusinessEvent := false
 	for events.Scan() {
 		line := events.Bytes()
 		if !bytes.HasPrefix(line, dataTag) {
@@ -329,10 +333,16 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 				return resp, errClearReplay
 			}
 			err = streamErr
+			if !sawBusinessEvent {
+				err = helps.CodexRepairEventError(ctx, err, upstreamBody, eventData)
+			}
 			if detail, hasDetail := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); hasDetail {
 				reporter.PublishFailureWithDetail(ctx, detail, err)
 			}
 			return resp, err
+		}
+		if !isCodexBootstrapBufferableEvent(eventType, eventData) {
+			sawBusinessEvent = true
 		}
 
 		if eventType == "response.output_item.done" {
@@ -597,6 +607,9 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 		// Status only. The body can echo upstream secrets, for every model.
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d", httpResp.StatusCode)
 		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
+		if errRead == nil {
+			err = helps.CodexRepairError(ctx, err, upstreamBody)
+		}
 		return resp, err
 	}
 	data, err := io.ReadAll(httpResp.Body)

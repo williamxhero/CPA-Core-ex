@@ -99,8 +99,12 @@ func TestCodexCapacityPreamble_BareErrorEnvelope(t *testing.T) {
 }
 
 func TestCodexCapacityPreamble_OnlyKnownEmptyStringDeltasAreBufferable(t *testing.T) {
+	// Text placeholders follow the shared Responses bootstrap contract.
+	if !isCodexBootstrapBufferableEvent("response.output_text.delta", []byte(`{"type":"response.output_text.delta","delta":" "}`)) {
+		t.Fatal("whitespace placeholder committed the stream")
+	}
 	for _, payload := range []string{
-		`{"type":"response.output_text.delta","delta":" "}`,
+		`{"type":"response.output_text.delta","delta":" x"}`,
 		`{"type":"response.function_call_arguments.delta","delta":"{"}`,
 		`{"type":"response.custom_tool_call_input.delta","delta":"run"}`,
 		`{"type":"response.output_text.delta","delta":{"text":"hidden"}}`,
