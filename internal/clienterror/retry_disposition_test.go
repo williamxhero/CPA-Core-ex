@@ -5,8 +5,27 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"testing"
 )
+
+func TestHTTP2PeerProtocolError(t *testing.T) {
+	const msg = "stream error: stream ID 13; PROTOCOL_ERROR; received from peer"
+	post := &url.Error{Op: "Post", URL: "https://example.test/v1/responses", Err: errors.New(msg)}
+	for _, err := range []error{post, errors.New(post.Error()), errors.New(msg)} {
+		if got := ClassifyRetryDisposition(0, err); got != RetryDispositionTransient {
+			t.Errorf("%v: got %v, want transient", err, got)
+		}
+	}
+	for _, err := range []error{errors.New("PROTOCOL_ERROR"), errors.New(msg + " (local)"),
+		errors.New("stream error: stream ID x; PROTOCOL_ERROR; received from peer"),
+		errors.Join(context.Canceled, post), errors.Join(context.DeadlineExceeded, post),
+		dispositionError{status: 400, msg: msg}, dispositionError{status: 401, msg: msg}} {
+		if IsTransientFailure(0, err) {
+			t.Errorf("unexpected transient: %v", err)
+		}
+	}
+}
 
 type bodyQuotaError struct {
 	status int

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -79,6 +80,95 @@ func drainProviderRetryStream(t *testing.T, stream *cliproxyexecutor.StreamResul
 		}
 	}
 	return payload.String(), streamErr
+}
+
+func TestExecuteStreamHTTP2PeerProtocolError(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	reset := errors.New(`Post "https://example.test/v1/responses": stream error: stream ID 1; PROTOCOL_ERROR; received from peer`)
+	for _, tc := range []struct {
+		name     string
+		failures int
+		want     []string
+	}{
+		{"recover", 1, []string{"a", "a"}},
+		{"switch", 7, []string{"a", "a", "a", "a", "a", "a", "a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(nil, &FillFirstSelector{}, nil)
+			cfg := &internalconfig.Config{ProviderTransientRetries: 6, MinRetryInterval: 3}
+			cfg.Routing.ProviderScheduling.Mode = internalconfig.ProviderSchedulingEnforce
+			m.SetConfig(cfg)
+			m.SetRetryConfig(0, time.Hour, 0)
+			m.SetMinRetryInterval(3 * time.Second)
+			clock := &recordingContinuityClock{base: newFakeContinuityClock(time.Now())}
+			m.SetContinuityClockForTest(clock)
+			for id, priority := range map[string]string{"a": "100", "b": "10"} {
+				registerProviderRetryAuth(t, m, &Auth{ID: id, Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": priority}}, model)
+			}
+			log := &providerRetryLog{}
+			m.RegisterExecutor(&providerRetryBudgetStreamExecutor{providerRetryStreamExecutor: providerRetryStreamExecutor{
+				providerRetryScriptExecutor: providerRetryScriptExecutor{provider: "codex", log: log},
+				stream: func(id string, call int) (*cliproxyexecutor.StreamResult, error) {
+					if id == "a" && call <= tc.failures {
+						return nil, reset
+					}
+					return providerRetryCompletedStream(id), nil
+				},
+			}})
+			ctx := WithFreshRequestBudget(t.Context())
+			stream, err := m.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{
+				Stream: true, SourceFormat: sdktranslator.FormatOpenAIResponse,
+				Metadata: map[string]any{cliproxyexecutor.RequestPathMetadataKey: "/v1/responses"},
+			})
+			if err != nil {
+				t.Fatalf("%v, calls %v", err, log.snapshot())
+			}
+			if payload, err := drainProviderRetryStream(t, stream); err != nil || strings.Count(payload, "response.completed") != 1 {
+				t.Fatalf("payload %q, err %v", payload, err)
+			}
+			requireCallOrder(t, log.snapshot(), tc.want)
+			waits := make([]time.Duration, min(tc.failures, 6))
+			for i := range waits {
+				waits[i] = 3 * time.Second
+			}
+			requireNearWaits(t, clock.waits(), waits...)
+			if b, ok := RequestBudgetSnapshotFromContext(ctx); !ok || b.Attempts != len(tc.want) || b.SameCredentialWait != time.Duration(len(waits))*3*time.Second {
+				t.Fatalf("unexpected retry accounting: %+v", b)
+			}
+		})
+	}
+}
+
+func TestHTTP2PeerProtocolErrorImageOutcomeUnknown(t *testing.T) {
+	disableTransientCooldown(t)
+	for _, streaming := range []bool{false, true} {
+		name := "nonstream"
+		if streaming {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			const model = "image-peer-reset"
+			m := newProviderRetryManager(6, 0, 0, time.Hour)
+			registerProviderRetryAuth(t, m, &Auth{ID: "img", Provider: "codex", Status: StatusActive}, model)
+			exec := &transportThenSuccessExecutor{identifier: "codex", fail: errors.New("stream error: stream ID 1; PROTOCOL_ERROR; received from peer")}
+			m.RegisterExecutor(exec)
+			req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"tools":[{"type":"image_generation"}]}`)}
+			opts := cliproxyexecutor.Options{Stream: streaming, OriginalRequest: req.Payload}
+			var err error
+			if streaming {
+				var stream *cliproxyexecutor.StreamResult
+				stream, err = m.ExecuteStream(t.Context(), []string{"codex"}, req, opts)
+				if err == nil {
+					_, err = drainProviderRetryStream(t, stream)
+				}
+			} else {
+				_, err = m.Execute(t.Context(), []string{"codex"}, req, opts)
+			}
+			if err == nil || exec.callCount() != 1 {
+				t.Fatalf("expected one failed send, got %d, err %v", exec.callCount(), err)
+			}
+		})
+	}
 }
 
 func TestExecuteStream_FirstChunkFailureN2CallsProviderThreeTimesThenSwitches(t *testing.T) {

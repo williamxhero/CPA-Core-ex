@@ -2535,6 +2535,10 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				} else if preRefreshExecErr != nil {
 					syncPreferredUpstreamError(&upstreamErr, preRefreshExecErr)
 				}
+				if ambiguousImagePeerReset(errExec, execReq, execOpts) {
+					markPilotReplayUnsafe(execCtx)
+					return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
+				}
 				if isRequestStopError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}

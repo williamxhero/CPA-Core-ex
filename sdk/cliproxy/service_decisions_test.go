@@ -32,7 +32,7 @@ func TestOpenAICompatibleModelCannotEnableDecisions(t *testing.T) {
 			t.Errorf("unexpected upstream request: %s %s", r.URL.Path, body)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"chat","choices":[]}`)
+		_, _ = io.WriteString(w, `{"id":"chat","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`)
 	}))
 	defer upstream.Close()
 	cfg, err := config.ParseConfigBytes(fmt.Appendf(nil, `config-version: 8

@@ -4387,7 +4387,8 @@ func isConnectionLifecycleMessage(message string) bool {
 	// text such as `Post "https://example": EOF`, and only that Go/url.Error
 	// colon suffix is the same failure. Unrelated messages that mention EOF
 	// stay on the normal cooldown path.
-	if strings.Contains(lower, "unexpected eof") || wrappedTransportSuffix(lower, "eof") || isHTTP2ClosedConnectionMessage(lower) {
+	if strings.Contains(lower, "unexpected eof") || wrappedTransportSuffix(lower, "eof") ||
+		isHTTP2ClosedConnectionMessage(lower) || clienterror.IsHTTP2PeerProtocolError(lower) {
 		return true
 	}
 	return false
@@ -4516,7 +4517,8 @@ func isTransientTransportMessage(message string) bool {
 		// Same colon suffix as isConnectionLifecycleMessage: native io.EOF is
 		// both a lifecycle drop and a transient transport error.
 		wrappedTransportSuffix(lower, "eof"),
-		isHTTP2ClosedConnectionMessage(lower):
+		isHTTP2ClosedConnectionMessage(lower),
+		clienterror.IsHTTP2PeerProtocolError(lower):
 		return true
 	default:
 		return false

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -57,6 +58,11 @@ type streamReplayDisabledKey struct{}
 type streamReplayAttemptKey struct{}
 type streamReplayExcludedAuthIDsKey struct{}
 type streamReplayStateKey struct{}
+
+// A reset before headers does not prove the peer never accepted an image job.
+func ambiguousImagePeerReset(err error, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	return statusCodeFromError(err) == 0 && clienterror.IsHTTP2PeerProtocolError(err.Error()) && imageGenerationRequest(req, opts)
+}
 
 func imageGenerationRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
 	return requestHasImageGenerationTool(req.Payload) || requestHasImageGenerationTool(opts.OriginalRequest)

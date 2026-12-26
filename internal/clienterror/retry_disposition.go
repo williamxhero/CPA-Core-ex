@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -186,6 +187,16 @@ func isCredentialDisabledText(lower string) bool {
 		strings.Contains(lower, "auth disabled")
 }
 
+// net/http uses an internal HTTP/2 StreamError. Match its complete peer
+// diagnostic, including when a transport plugin flattens a url.Error.
+var http2PeerProtocolError = regexp.MustCompile(`(?i)(^|: )stream error: stream ID [1-9][0-9]*; PROTOCOL_ERROR; received from peer$`)
+
+// IsHTTP2PeerProtocolError matches a peer reset. Callers must separately
+// check for an HTTP response and enforce replay safety.
+func IsHTTP2PeerProtocolError(message string) bool {
+	return http2PeerProtocolError.MatchString(strings.TrimSpace(message))
+}
+
 func isPreHTTPTransportFailure(status int, err error) bool {
 	if err == nil || status != 0 {
 		return false
@@ -193,7 +204,7 @@ func isPreHTTPTransportFailure(status int, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || IsHTTP2PeerProtocolError(err.Error()) {
 		return true
 	}
 	var dnsErr *net.DNSError

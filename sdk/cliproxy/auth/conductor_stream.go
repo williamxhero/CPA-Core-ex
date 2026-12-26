@@ -2164,6 +2164,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 			applyRequestScopedActionToResult(errStream, action, okAction, &result)
 			m.recordPilotStreamResult(ctx, result, auth, ephemeralResult, errStream, okAction)
+			if ambiguousImagePeerReset(errStream, execReq, execOpts) {
+				markPilotReplayUnsafe(ctx)
+				return nil, wrapRequestStopError(errStream)
+			}
 			errStream = annotateTrustedRetryAfterByHint(errStream)
 			if shouldWrapRequestScopedContinueError(provider, errStream, action, okAction) {
 				errStream = wrapRequestScopedContinueError(errStream)
