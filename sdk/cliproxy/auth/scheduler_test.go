@@ -913,7 +913,7 @@ func TestManager_PickNextMixed_UsesWeightedProviderRotationBeforeCredentialRotat
 	}
 }
 
-func TestManager_PickNextMixed_DisallowFreeAuthSkipsCodexFreePlan(t *testing.T) {
+func TestManager_PickNextMixed_AllowsCodexFreePlan(t *testing.T) {
 	t.Parallel()
 
 	model := "gpt-5.4-mini"
@@ -928,10 +928,12 @@ func TestManager_PickNextMixed_DisallowFreeAuthSkipsCodexFreePlan(t *testing.T) 
 		t.Fatalf("Register(codex-b-plus) error = %v", errRegister)
 	}
 
-	opts := cliproxyexecutor.Options{
-		Metadata: map[string]any{cliproxyexecutor.DisallowFreeAuthMetadataKey: true},
-	}
-	got, _, provider, errPick := manager.pickNextMixed(context.Background(), []string{"codex"}, model, opts, map[string]struct{}{})
+	got, _, provider, errPick := manager.pickNextMixed(context.Background(), []string{"codex"}, model, cliproxyexecutor.Options{
+		Metadata: map[string]any{
+			cliproxyexecutor.RequestPathMetadataKey:            "/v1/images/edits",
+			cliproxyexecutor.RequireImageGenerationMetadataKey: true,
+		},
+	}, map[string]struct{}{})
 	if errPick != nil {
 		t.Fatalf("pickNextMixed() error = %v", errPick)
 	}
@@ -941,8 +943,8 @@ func TestManager_PickNextMixed_DisallowFreeAuthSkipsCodexFreePlan(t *testing.T) 
 	if provider != "codex" {
 		t.Fatalf("pickNextMixed() provider = %q, want %q", provider, "codex")
 	}
-	if got.ID != "codex-b-plus" {
-		t.Fatalf("pickNextMixed() auth.ID = %q, want %q", got.ID, "codex-b-plus")
+	if got.ID != "codex-a-free" {
+		t.Fatalf("pickNextMixed() auth.ID = %q, want %q", got.ID, "codex-a-free")
 	}
 }
 
@@ -1334,56 +1336,6 @@ func TestManagerSelectAuthByKindWeightedRoundRobinIgnoresIneligibleAPIKeyWeight(
 	}
 	if counts["oauth-heavy"] != 500 || counts["oauth-light"] != 100 || counts["api-high"] != 0 {
 		t.Fatalf("weighted OAuth picks = %#v, want oauth-heavy:oauth-light=500:100 and no API key", counts)
-	}
-}
-
-func TestManagerWeightedRoundRobinDisallowFreeAuthIgnoresFreeWeight(t *testing.T) {
-	tests := []struct {
-		name  string
-		mixed bool
-	}{
-		{name: "single provider"},
-		{name: "mixed providers", mixed: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			manager := NewManager(nil, &WeightedRoundRobinSelector{}, nil)
-			manager.executors["codex"] = schedulerTestExecutor{}
-			lightProvider := "codex"
-			if tt.mixed {
-				lightProvider = "gemini"
-				manager.executors["gemini"] = schedulerTestExecutor{provider: "gemini"}
-			}
-			for _, candidate := range []*Auth{
-				{ID: "free-high", Provider: "codex", Attributes: map[string]string{"plan_type": "free", AttributeWeight: "100"}, Metadata: map[string]any{"access_token": "free-token"}},
-				{ID: "paid-heavy", Provider: "codex", Attributes: map[string]string{"plan_type": "plus", AttributeWeight: "5"}, Metadata: map[string]any{"access_token": "heavy-token"}},
-				{ID: "paid-light", Provider: lightProvider, Attributes: map[string]string{"plan_type": "plus", AttributeWeight: "1"}, Metadata: map[string]any{"access_token": "light-token"}},
-			} {
-				if _, errRegister := manager.Register(context.Background(), candidate); errRegister != nil {
-					t.Fatalf("Register(%s) error = %v", candidate.ID, errRegister)
-				}
-			}
-
-			opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.DisallowFreeAuthMetadataKey: true}}
-			counts := make(map[string]int)
-			for index := 0; index < 600; index++ {
-				var selected *Auth
-				var errPick error
-				if tt.mixed {
-					selected, _, _, errPick = manager.pickNextMixed(context.Background(), []string{"codex", "gemini"}, "", opts, nil)
-				} else {
-					selected, _, errPick = manager.pickNext(context.Background(), "codex", "", opts, nil)
-				}
-				if errPick != nil {
-					t.Fatalf("weighted pick #%d error = %v", index, errPick)
-				}
-				counts[selected.ID]++
-			}
-			if counts["paid-heavy"] != 500 || counts["paid-light"] != 100 || counts["free-high"] != 0 {
-				t.Fatalf("weighted non-free picks = %#v, want paid-heavy:paid-light=500:100 and no free auth", counts)
-			}
-		})
 	}
 }
 

@@ -130,7 +130,6 @@ type authSelectionEligibility struct {
 	decisions                 bool
 	requiredKind              string
 	credentialPolicy          string
-	disallowFreeAuth          bool
 	requireImageGeneration    bool
 	globalImageGenDisabledAll bool
 }
@@ -188,7 +187,6 @@ func (m *Manager) HasImageGenerationEnabledOverride() bool {
 func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	eligibility := authSelectionEligibility{
 		decisions:                 opts.SourceFormat == translator.FormatOpenAIDecisions,
-		disallowFreeAuth:          disallowFreeAuthFromMetadata(opts.Metadata),
 		requireImageGeneration:    requireImageGenerationFromMetadata(opts.Metadata),
 		globalImageGenDisabledAll: globalDisableImageGenerationAllFromMetadata(opts.Metadata),
 	}
@@ -224,9 +222,6 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 		return false
 	}
 	if e.credentialPolicy != "" && !CredentialPolicyAllows(e.credentialPolicy, auth) {
-		return false
-	}
-	if e.disallowFreeAuth && isFreeCodexAuth(auth) {
 		return false
 	}
 	if e.disallowsForImageGeneration(auth) {

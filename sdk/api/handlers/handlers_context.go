@@ -24,8 +24,6 @@ type preparedModelRouteContextKey struct{}
 
 type executionSessionContextKey struct{}
 
-type disallowFreeAuthContextKey struct{}
-
 type imageGenerationEligibilityContextKey struct{}
 
 type imageGenerationEligibilityContextValue struct {
@@ -293,14 +291,6 @@ func withoutOuterTurnState(ctx context.Context) context.Context {
 	return ctx
 }
 
-// WithDisallowFreeAuth returns a child context that requests skipping known free-tier credentials.
-func WithDisallowFreeAuth(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, disallowFreeAuthContextKey{}, true)
-}
-
 // WithImageGenerationEligibility returns a child context marking the request as an
 // image generation endpoint request and recording whether global disable-image-generation
 // is set to all (true).
@@ -411,14 +401,6 @@ func executionSessionIDFromContext(ctx context.Context) string {
 	default:
 		return ""
 	}
-}
-
-func disallowFreeAuthFromContext(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	raw, ok := ctx.Value(disallowFreeAuthContextKey{}).(bool)
-	return ok && raw
 }
 
 func imageGenerationEligibilityFromContext(ctx context.Context) (required bool, globalDisabledAll bool) {

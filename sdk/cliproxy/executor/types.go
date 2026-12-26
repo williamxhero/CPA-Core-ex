@@ -21,9 +21,6 @@ const RequestIDMetadataKey = "request_id"
 // TraceIDMetadataKey stores the inbound request trace identifier in Options.Metadata.
 const TraceIDMetadataKey = "trace_id"
 
-// DisallowFreeAuthMetadataKey instructs auth selection to skip known free-tier credentials.
-const DisallowFreeAuthMetadataKey = "disallow_free_auth"
-
 // RequireImageGenerationMetadataKey marks /v1/images/* requests so auth selection
 // enforces per-credential disable-image-generation eligibility.
 const RequireImageGenerationMetadataKey = "require_image_generation"

@@ -4788,10 +4788,6 @@ func metadataBoolFlag(meta map[string]any, key string) bool {
 	}
 }
 
-func disallowFreeAuthFromMetadata(meta map[string]any) bool {
-	return metadataBoolFlag(meta, cliproxyexecutor.DisallowFreeAuthMetadataKey)
-}
-
 func isImagesEndpointRequestPath(requestPath string) bool {
 	path := strings.TrimSpace(requestPath)
 	if path == "" {
@@ -4830,16 +4826,6 @@ func requireImageGenerationFromMetadata(meta map[string]any) bool {
 
 func globalDisableImageGenerationAllFromMetadata(meta map[string]any) bool {
 	return metadataBoolFlag(meta, cliproxyexecutor.GlobalDisableImageGenerationAllMetadataKey)
-}
-
-func isFreeCodexAuth(auth *Auth) bool {
-	if auth == nil || auth.Attributes == nil {
-		return false
-	}
-	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(auth.Attributes["plan_type"]), "free")
 }
 
 func publishSelectedAuthMetadata(meta map[string]any, auth *Auth) {
