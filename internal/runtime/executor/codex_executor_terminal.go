@@ -418,7 +418,7 @@ func codexTerminalStreamErrShouldHandle(body []byte) bool {
 		return true
 	}
 	code, _, ok := codexStatusErrorClassification(http.StatusBadRequest, body)
-	return ok && code == "thinking_signature_invalid"
+	return (ok && code == "thinking_signature_invalid") || clienterror.IsContextValidationBody(string(body))
 }
 
 func codexTerminalErrorBody(eventData []byte, path string) *ojson.Doc {

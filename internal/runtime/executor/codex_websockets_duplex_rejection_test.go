@@ -145,7 +145,7 @@ func TestCodexWebsocketRepair(t *testing.T) {
 	const wsError = `{"type":"error","status":400,"error":{"code":"thinking_signature_invalid"}}`
 	const tool = `{"type":"response.output_item.added","item":{"type":"web_search_call","status":"in_progress"}}`
 	for _, mode := range []string{"execute", "stream", "buffered", "duplex"} {
-		for _, failure := range []string{rejection, wsError} {
+		for _, failure := range []string{rejection, wsError, contextFailedEvent, `{"type":"error","status":400,` + contextRejection[1:]} {
 			for _, committed := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/committed=%t", mode, ojson.Get(failure, "type").String(), committed), func(t *testing.T) {
 					frames := []string{codexCreatedEvent, codexInProgressEvent}

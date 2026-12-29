@@ -97,7 +97,7 @@ func IsRequestFault(status int, err error) bool {
 	if status == http.StatusPaymentRequired || status == http.StatusTooManyRequests {
 		return false
 	}
-	if IsThinkingSignatureInvalid(err) {
+	if IsThinkingSignatureInvalid(err) || (status != http.StatusUnauthorized && status != http.StatusForbidden && IsContextValidationFailed(err)) {
 		return true
 	}
 	// Specific request codes outrank diagnostic text mentioning capacity.
@@ -164,6 +164,62 @@ func IsRequestFault(status int, err error) bool {
 	default:
 		return false
 	}
+}
+
+// IsContextValidationFailed identifies a gateway's specific conversation rejection.
+// A generic availability code alone is never evidence of invalid context.
+func IsContextValidationFailed(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch HTTPStatusFromError(err) {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+		return false
+	}
+	var provider interface{ ResponseBody() []byte }
+	if errors.As(err, &provider) {
+		if body := provider.ResponseBody(); len(body) > 0 {
+			return IsContextValidationBody(string(body))
+		}
+	}
+	return IsContextValidationBody(err.Error())
+}
+
+// IsContextValidationBody accepts one error envelope, optionally wrapped by a gateway.
+func IsContextValidationBody(raw string) bool {
+	for depth := 0; depth < 3; depth++ {
+		body := strings.TrimSpace(strings.TrimPrefix(unwrapKnownErrorWrapper(raw), "data:"))
+		if !strings.Contains(body, "upstream_unavailable") || !ojson.Valid(body) {
+			return false
+		}
+		for _, path := range []string{"status", "status_code", "response.status", "response.status_code", "error.status", "body.status"} {
+			switch ojson.Get(body, path).Int() {
+			case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+				return false
+			}
+		}
+		nested := ""
+		for _, prefix := range []string{"error.", "response.error.", "body.error.", ""} {
+			message := strings.TrimSpace(ojson.Get(body, prefix+"message").String())
+			if message == "" {
+				continue
+			}
+			code := strings.TrimSpace(ojson.Get(body, prefix+"code").String())
+			if code == "upstream_unavailable" {
+				const marker = "对话上下文校验失败"
+				return message == marker || strings.HasPrefix(message, marker+"。")
+			}
+			if code == "" && ojson.Get(body, prefix+"type").String() == "invalid_request_error" {
+				nested = message
+			}
+			break
+		}
+		if nested == "" {
+			return false
+		}
+		raw = nested
+	}
+	return false
 }
 
 // IsThinkingSignatureInvalid reports a Codex rejection of encrypted reasoning

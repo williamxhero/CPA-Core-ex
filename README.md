@@ -6,6 +6,8 @@
 
 [基础用法（中文）](README_CN.md) · [配置示例](config.example.yaml) · [管理面板](https://github.com/williamxhero/CPA-Manager-Plus-ex) · [用量与成本](https://github.com/williamxhero/CPA-Usage-Keeper-ex)
 
+**Codex 对话恢复**　从 `8.1.27+1.23.0` 起，网关返回 `upstream_unavailable` 并提示“对话上下文校验失败”时，Core 会在安全条件下移除请求副本中的推理密文并重发一次。若仍被同类错误拒绝，则尝试其他合格接入。见 [#240](https://github.com/williamxhero/CPA/issues/240)。
+
 ## Chat 长请求诊断
 
 从 `8.1.27+1.19.0` 起，`requests.internal-streaming.mode` 默认 `auto`。客户端仍可发送非流式请求。Core 根据实际协议和请求内容选择可无损聚合的路径，客户端收到一份完整响应。未知接入和不兼容请求沿用原路径。原生流式照常逐段交付。

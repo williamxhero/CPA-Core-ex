@@ -34,7 +34,7 @@ func ApplyCodexRepair(ctx context.Context, doc *ojson.Doc) {
 
 // CodexRepairError is called only for upstream rejections before output or side effects.
 func CodexRepairError(ctx context.Context, err error, body []byte) error {
-	if err == nil || ctx == nil || ctx.Err() != nil || !clienterror.IsThinkingSignatureInvalid(err) {
+	if err == nil || ctx == nil || ctx.Err() != nil || (!clienterror.IsThinkingSignatureInvalid(err) && !clienterror.IsContextValidationFailed(err)) {
 		return err
 	}
 	switch clienterror.HTTPStatusFromError(err) {

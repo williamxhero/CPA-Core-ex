@@ -15,6 +15,8 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
+const contextRejection = `{"error":{"code":"upstream_unavailable","message":"对话上下文校验失败。请保留原对话，另开新对话并提供必要的上下文后重试。 (request id: example)","type":"server_error"},"request_id":"example"}`
+const contextFailedEvent = `{"type":"response.failed","response":` + contextRejection + `}`
 const codexRepairTestFailure = `{"type":"response.failed","response":{"id":"resp_rejected","status":"failed","error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"The encrypted content could not be verified. Retry without the invalid encrypted items."}}}`
 
 func codexHTTPRepairTestRequest() cliproxyexecutor.Request {
@@ -37,6 +39,8 @@ func TestCodexHTTPRepairRejectsAndRebuildsRequest(t *testing.T) {
 		httpRejection bool
 		codeLess      bool
 	}{
+		{name: "context_http", httpRejection: true},
+		{name: "context_stream", stream: true},
 		{name: "http_json", httpRejection: true},
 		{name: "nonstream_response_failed"},
 		{name: "stream_response_failed", stream: true},
@@ -58,11 +62,18 @@ func TestCodexHTTPRepairRejectsAndRebuildsRequest(t *testing.T) {
 					if test.httpRejection {
 						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(http.StatusBadRequest)
+						if test.name == "context_http" {
+							_, _ = io.WriteString(w, "data: "+contextRejection)
+							return
+						}
 						_, _ = io.WriteString(w, `{"error":{"code":"thinking_signature_invalid","message":"The encrypted content could not be verified."}}`)
 						return
 					}
 					w.Header().Set("Content-Type", "text/event-stream")
 					rejection := codexRepairTestFailure
+					if test.name == "context_stream" {
+						rejection = contextFailedEvent
+					}
 					if test.codeLess {
 						rejection = strings.ReplaceAll(rejection, `"code":"invalid_encrypted_content",`, "")
 					}
@@ -186,6 +197,7 @@ func TestCodexHTTPRepairSeparatesCompressionFallback(t *testing.T) {
 		rejection string
 		wantSends int
 	}{
+		{"context", "data: " + contextRejection, 1},
 		{"signature", `{"error":{"code":"invalid_encrypted_content"}}`, 1},
 		{"compression", `{"error":{"code":"bad_request"}}`, 2},
 	} {

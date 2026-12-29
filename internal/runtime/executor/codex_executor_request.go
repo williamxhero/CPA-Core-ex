@@ -382,7 +382,7 @@ func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte,
 		rejected, errRead := io.ReadAll(io.LimitReader(resp.Body, maxRejectionBytes+1))
 		if errRead == nil && len(rejected) <= maxRejectionBytes {
 			rejection := newCodexStatusErr(resp.StatusCode, rejected)
-			if clienterror.IsThinkingSignatureInvalid(rejection) {
+			if clienterror.IsThinkingSignatureInvalid(rejection) || clienterror.IsContextValidationFailed(rejection) {
 				_ = resp.Body.Close()
 				resp.Body = io.NopCloser(bytes.NewReader(rejected))
 				return resp, nil

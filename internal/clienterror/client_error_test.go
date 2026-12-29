@@ -524,3 +524,28 @@ func TestIsDevinContentPolicyError(t *testing.T) {
 		})
 	}
 }
+
+func TestContextValidationFailed(t *testing.T) {
+	const rejection = `{"error":{"code":"upstream_unavailable","message":"对话上下文校验失败。请保留原对话。 (request id: abc)"}}`
+	for _, body := range []string{rejection, "data: " + rejection + "\n\n", fmt.Sprintf(`{"error":{"type":"invalid_request_error","message":%q}}`, "data: "+rejection)} {
+		err := statusError{400, body}
+		if !IsContextValidationFailed(err) || IsThinkingSignatureInvalid(err) || !IsRequestFault(400, err) {
+			t.Errorf("missed or conflated %s", body)
+		}
+		for _, status := range []int{401, 402, 403, 429} {
+			if IsContextValidationFailed(statusError{status, body}) {
+				t.Errorf("status %d", status)
+			}
+		}
+	}
+	for _, body := range []string{
+		`{"error":{"code":"upstream_unavailable","message":"服务器繁忙"}}`,
+		`{"error":{"code":"context_length_exceeded","message":"对话上下文校验失败。"}}`,
+		`{"error":{"code":"upstream_unavailable","message":"上下文长度超限"}}`,
+		`{"status":429,` + rejection[1:], "quoted: " + rejection, "data: " + rejection + "\n\ndata: [DONE]", `{"message":"对话上下文校验失败。"}`,
+	} {
+		if IsContextValidationFailed(statusError{400, body}) {
+			t.Errorf("unexpected match %s", body)
+		}
+	}
+}

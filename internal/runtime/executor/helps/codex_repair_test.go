@@ -74,3 +74,21 @@ func TestCodexRepairFailureWithOutput(t *testing.T) {
 		t.Fatal("replayed a failure carrying tool output")
 	}
 }
+
+func TestContextRepairSafety(t *testing.T) {
+	cause := repairTestError{errors.New(`data: {"error":{"code":"upstream_unavailable","message":"对话上下文校验失败。"}}`), 400}
+	ctx, cancel := context.WithCancel(ex.WithCodexRepair(t.Context()))
+	defer cancel()
+	body := []byte(`{"input":[{"type":"reasoning","encrypted_content":"private"}]}`)
+	if err := CodexRepairEventError(ctx, cause, body, []byte(`{"response":{"output":[{"type":"message"}]}}`)); err != cause {
+		t.Fatal("replayed committed output")
+	}
+	err := CodexRepairError(ctx, cause, []byte(`{"input":[{"type":"compaction","encrypted_content":"keep"}]}`))
+	if !ex.IsCodexRepairRejection(err) || ex.BeginCodexRepair(ctx, err) || !ex.CodexRepairActive(ctx) {
+		t.Fatal("expected rotation without identical retry")
+	}
+	cancel()
+	if CodexRepairError(ctx, cause, body) != cause {
+		t.Fatal("replayed cancelled request")
+	}
+}

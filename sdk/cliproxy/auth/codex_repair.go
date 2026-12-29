@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -43,7 +45,12 @@ func (m *Manager) resolveCodexRepair(ctx context.Context, gate *providerRetryGat
 	}
 	if trace := b.trace.Load(); trace != nil && trace.collect {
 		trace.mu.Lock()
-		trace.data.RepairReason = "thinking_signature_invalid"
+		if trace.data.RepairReason == "" {
+			trace.data.RepairReason = "thinking_signature_invalid"
+			if clienterror.IsContextValidationFailed(err) {
+				trace.data.RepairReason = "context_validation_failed"
+			}
+		}
 		if retry {
 			trace.data.RepairRemoved = executor.CodexRepairCount(err)
 		} else {
