@@ -164,6 +164,8 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 }
 
 func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countTokens bool, maxRetryCredentials int, homeRetryLimit *int, retryRounds ...int) (cliproxyexecutor.Response, error) {
+	var lengths outputLimitRecovery
+	lengthGate := m.newProviderRetrySweep(ctx)
 	retryRound := 0
 	if len(retryRounds) > 0 {
 		retryRound = retryRounds[0]
@@ -190,8 +192,12 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 	var lastErr error
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
+homeSweep:
 	for homeAuthCount := 1; ; homeAuthCount++ {
 		if !countTokens && roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) || countTokens && maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
+			if lengths.partial.Payload != nil && ctx.Err() == nil {
+				return lengths.partial, nil
+			}
 			if lastErr != nil {
 				preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 				if isCredentialTerminatedError(preferredErr) {
@@ -218,6 +224,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		pickOpts = withHomeAffinityProvider(pickOpts, providers)
 		selection, errSelection := m.pickHomeDispatchSelection(ctx, routeModel, pickOpts)
 		if errSelection != nil {
+			if lengths.partial.Payload != nil && ctx.Err() == nil && (isCredentialSelectionFailure(errSelection) || isSchedulerRejectError(errSelection)) {
+				return lengths.partial, nil
+			}
 			if !countTokens {
 				recordHomeRoutingPickFailure(ctx, errSelection)
 			}
@@ -508,6 +517,8 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				attempted[attemptedAuthID] = struct{}{}
 				recordRequestAttemptedAuth(ctx, attemptedAuthID)
 			}
+			var outputCap int64
+		retryOutputLimit:
 			startHomeExec := time.Now()
 			errExecute = errIntercept
 			if errExecute == nil {
@@ -537,6 +548,27 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				selection.End("attempt_canceled")
 				return cliproxyexecutor.Response{}, errCtx
 			}
+			if !countTokens && (errExecute == nil || (outputCap > 0 && rejectedOutputLimit(errExecute))) {
+				rotate := errExecute != nil
+				if errExecute == nil {
+					rewriteForceMappedResponse(&response, resolveAttemptAliasResult(routing, preparedAuth, routeModel, upstreamModel, aliasResult))
+					next, capNext, exhausted := lengths.next(execCtx, execReq, &execOpts, response, selection.Provider, outputCap, lengthGate.n-lengthGate.calls[attemptedAuthID])
+					if capNext > 0 {
+						lengthGate.calls[attemptedAuthID]++
+						execReq, outputCap = next, capNext
+						execCtx = m.newUpstreamAttemptContext(execCtx)
+						goto retryOutputLimit
+					}
+					rotate = exhausted
+				}
+				if rotate {
+					releaseAttempt()
+					if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "output_limit"); errEnd != nil {
+						return cliproxyexecutor.Response{}, errEnd
+					}
+					continue homeSweep
+				}
+			}
 			if isHomeExecutorPluginUnavailableError(errExecute) {
 				releaseAttempt()
 				selection.End("executor_plugin_unavailable")
@@ -564,8 +596,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if errExecute == nil {
 				m.reportHomeResult(execCtx, result, preparedAuth)
 				releaseAttempt()
-				attemptAliasResult := resolveAttemptAliasResult(routing, preparedAuth, routeModel, upstreamModel, aliasResult)
-				rewriteForceMappedResponse(&response, attemptAliasResult)
+				if countTokens {
+					rewriteForceMappedResponse(&response, resolveAttemptAliasResult(routing, preparedAuth, routeModel, upstreamModel, aliasResult))
+				}
 				if !m.retainHomeWebsocketSelection(ctx, opts, routeModel, selection) {
 					selection.End("completed")
 				}

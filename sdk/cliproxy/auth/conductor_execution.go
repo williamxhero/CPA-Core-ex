@@ -2164,6 +2164,7 @@ func (m *Manager) afterCredentialLimit(ctx context.Context, gate *providerRetryG
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
+	var lengths outputLimitRecovery
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
@@ -2214,6 +2215,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			// Fall through: rearm already waited, deleted tried, and pinned.
 		}
 		if !gate.consumeBypass() && roundCredentialLimitReached(ctx, attempted, maxRetryCredentials) {
+			if lengths.partial.Payload != nil && ctx.Err() == nil {
+				return lengths.partial, nil
+			}
 			if again, errLimit := m.afterCredentialLimit(ctx, gate, tried, retryModel, lastErr, upstreamErr); errLimit != nil {
 				return cliproxyexecutor.Response{}, errLimit
 			} else if again {
@@ -2264,6 +2268,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			gate.clearPin()
 		}
 		if errPick != nil {
+			if lengths.partial.Payload != nil && ctx.Err() == nil && (isCredentialSelectionFailure(errPick) || isSchedulerRejectError(errPick)) {
+				return lengths.partial, nil
+			}
 			if gate.skipUnavailablePin(errPick, tried) {
 				continue
 			}
@@ -2418,6 +2425,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				})
 			}
 			execCtx = refreshExecCtx(withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider))
+			var outputCap int64
 		retryCodexRequest:
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
@@ -2438,6 +2446,11 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			durationExec := time.Since(startExec)
 			if isBudgetReplayStop(errExec) {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(errExec, upstreamErr)
+			}
+			if outputCap > 0 && rejectedOutputLimit(errExec) && execCtx.Err() == nil {
+				gate.noteTraceCall(provider)
+				recordProviderRetryGate(ctx, gate)
+				continue
 			}
 			if errExec != nil {
 				if errCtx := execCtx.Err(); errCtx != nil {
@@ -2576,10 +2589,24 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				continue
 			}
-			m.MarkResult(execCtx, result)
 			noteUpstreamSuccess(ctx, gate, provider)
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
+			remaining := 0
+			if gate.canRetryAfterTransient(auth.ID) {
+				remaining = gate.n - gate.calls[auth.ID]
+			}
+			next, capNext, rotate := lengths.next(execCtx, execReq, &execOpts, resp, provider, outputCap, remaining)
+			if capNext > 0 {
+				gate.calls[auth.ID]++
+				execReq, outputCap = next, capNext
+				execCtx = m.newUpstreamAttemptContext(execCtx)
+				goto retryCodexRequest
+			}
+			if rotate {
+				continue
+			}
+			m.MarkResult(execCtx, result)
 			return resp, nil
 		}
 		if authErr != nil {

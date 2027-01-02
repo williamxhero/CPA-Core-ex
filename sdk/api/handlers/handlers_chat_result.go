@@ -16,8 +16,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-// Check only the final downstream chat envelope. A completed, truncated
-// generation is still a billable result and must never be replayed here.
+// Validate the final envelope after the scheduler has handled implicit output limits.
 func chatResultError(ctx context.Context, internal bool, body []byte) *interfaces.ErrorMessage {
 	if _, chat := logging.ChatStart(ctx); !chat || internal || logging.ChatClientStream(ctx) {
 		return nil
